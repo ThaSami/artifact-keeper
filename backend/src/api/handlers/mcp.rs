@@ -2243,7 +2243,8 @@ pub(super) async fn insert_server_rows(
     upload_hold_until: Option<DateTime<Utc>>,
     resolve_for: Option<Uuid>,
 ) -> Result<(Uuid, Vec<(Uuid, Uuid)>), Response> {
-    use crate::services::quarantine_service::{HoldSource, QuarantineState};
+    use crate::models::security::QuarantineStatus;
+    use crate::services::quarantine_service::HoldSource;
     let repository_id = artifact.repository_id;
     let path = artifact.path.to_string();
     let name = artifact.name.to_string();
@@ -2257,6 +2258,7 @@ pub(super) async fn insert_server_rows(
     // A hosted publish never adds a case-only twin of a recorded name
     // (#5434); `insert_server_rows` is the hosted publish's insert only.
     refuse_case_only_twin_in(&mut tx, repository_id, &name).await?;
+    // NO-PUBLISH-LOCK: the key contains the SHA-256 of the document (#6972).
     let artifact_id = match proxy_helpers::insert_artifact_row(&mut tx, artifact).await {
         Ok(id) => id,
         Err(resp) => {
@@ -2303,7 +2305,7 @@ pub(super) async fn insert_server_rows(
              quarantine_source = $4 WHERE id = $1",
         )
         .bind(artifact_id)
-        .bind(QuarantineState::Quarantined.as_str())
+        .bind(QuarantineStatus::Quarantined.as_str())
         .bind(until)
         .bind(HoldSource::Upload.as_str())
         .execute(&mut *tx)

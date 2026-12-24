@@ -180,6 +180,61 @@ pub struct ApiTokenValidation {
     /// credential's own expiry — an exchanged JWT must not outlive the token
     /// it came from (#3460).
     pub expires_at: Option<DateTime<Utc>>,
+    /// The API token's row id. An exchange stamps it as the
+    /// `root_family_id` of the JWT it mints, so revoking the token ends that
+    /// JWT too. A token minted with this token as the presenting credential
+    /// records it as its parent, so revoking this token revokes that child
+    /// too (GHSA-756c-4f93-5cmr).
+    pub token_id: Uuid,
+}
+
+/// The credential that presented an API-token mint, as far as it bounds the
+/// minted token (GHSA-756c-4f93-5cmr): the new token expires no later than
+/// the presenter, and is revoked with it.
+///
+/// Only two things build one, so a mint cannot go ahead unbounded by
+/// accident: [`AuthService::mint_presenter_for_credential`], from a
+/// validated credential, and [`MintPresenter::interactive_session`], the one
+/// audited unbounded constructor, which only
+/// `middleware::auth::mint_presenter` calls. The fields are private and
+/// there is no `Default`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MintPresenter {
+    /// The presenting credential's expiry; the new token's `expires_at` is
+    /// capped at it. `None`: no cap (an interactive session, a password, a
+    /// non-expiring API token, or a token the server issues itself).
+    expires_at: Option<DateTime<Utc>>,
+    /// The presenting API token, recorded as the new token's
+    /// `parent_token_id` so revoking it revokes the new token too.
+    parent_token_id: Option<Uuid>,
+}
+
+impl MintPresenter {
+    /// No presenting credential bounds the mint. Private: a token the server
+    /// issues for its own use ([`AuthService::generate_api_token`]).
+    const UNBOUNDED: Self = Self {
+        expires_at: None,
+        parent_token_id: None,
+    };
+
+    /// The mint was presented by an interactive login: a web or CLI session
+    /// or a username and password, which issue long-lived tokens on purpose.
+    /// Unbounded. Only `middleware::auth::mint_presenter` may call this, after
+    /// checking the principal is not an API token or a token-derived JWT
+    /// (`every_request_api_token_mint_passes_its_presenter` enforces it).
+    pub fn interactive_session() -> Self {
+        Self::UNBOUNDED
+    }
+
+    /// The presenting credential's expiry, which caps the new token's.
+    pub fn expires_at(&self) -> Option<DateTime<Utc>> {
+        self.expires_at
+    }
+
+    /// The presenting API token, recorded as the new token's parent.
+    pub fn parent_token_id(&self) -> Option<Uuid> {
+        self.parent_token_id
+    }
 }
 
 /// Result of an API token mint, including how the expiration policy (#3460)
@@ -218,6 +273,11 @@ pub struct Claims {
     pub email: String,
     /// Is admin
     pub is_admin: bool,
+    /// Whether this subject is a service account. Carried so registry rate
+    /// limiting can honor the service-account exemption without an extra users
+    /// lookup on every verified OCI request (#6401 review).
+    #[serde(default)]
+    pub is_service_account: bool,
     /// Repository IDs this token is restricted to (None = unrestricted).
     ///
     /// Stamped on refresh tokens too, so a refresh re-mints the access token
@@ -247,9 +307,22 @@ pub struct Claims {
     /// Refresh-token family identifier. All tokens minted from the same login
     /// share a `family_id`; replay of a consumed token revokes the whole
     /// family. Set on refresh tokens and on the access token minted with
-    /// them (#4831); `None` on access-only mints.
+    /// them (#4831), and on the pair a credential exchange mints, where it
+    /// is a family of its own; `None` on access-only mints. Logout revokes
+    /// the family of the access token it is presented with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family_id: Option<Uuid>,
+    /// On a JWT a credential exchange minted (Conan `users/authenticate`,
+    /// `/v2/token`), the credential at the root of the exchange chain: the
+    /// presented API token's id, or the presented session's `family_id`. A
+    /// JWT exchanged from such a JWT keeps it. The family check refuses the
+    /// JWT when this family is signed out, or is a revoked or expired API
+    /// token, so the JWT ends with its root credential (GHSA-r977-7gg9-r3gc).
+    /// Kept apart from `family_id` so a logout presenting the exchanged JWT
+    /// ends that JWT alone, not the session or API token it came from.
+    /// `None` on every other token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_family_id: Option<Uuid>,
     /// Repository routing key this token is authorized to *pull* from, and
     /// ONLY that repository (#2093). Present only on scanner-minted tokens
     /// (see [`AuthService::generate_scan_token`]); enforced by
@@ -272,6 +345,18 @@ pub struct Claims {
     /// deserialize unchanged (and remain full, matching prior behaviour).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<String>>,
+    /// Whether this token comes from an interactive sign-in (GHSA-6fww-xrgr-9gpp):
+    /// a password login at `POST /auth/login`, a TOTP verify or forced
+    /// enrolment, an SSO login, or a refresh of such a session. Every
+    /// credential exchange (Conan `users/authenticate`, OCI `/v2/token` and
+    /// its refresh grant, CI OIDC, device flow, Basic on a format route) mints
+    /// `false`, and a refresh keeps the value of the refresh token it rotates.
+    /// Account-security routes (TOTP setup, enable, disable) accept only
+    /// `true`. Absent on tokens minted before the claim existed, which decode
+    /// as `false`: such a session signs in again once before it can change
+    /// its second factor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session: bool,
 }
 
 impl Claims {
@@ -281,6 +366,18 @@ impl Claims {
     /// conservative/secure side: a legacy same-second token is treated as
     /// minted at the *start* of its second, so a same-second credential change
     /// (full-ms watermark) still rejects it.
+    /// The families whose revocation ends this token: its own `family_id`
+    /// and, on an exchanged JWT, its `root_family_id`.
+    pub fn session_families(&self) -> impl Iterator<Item = Uuid> {
+        self.family_id.into_iter().chain(self.root_family_id)
+    }
+
+    /// The root an exchange of this JWT chains the minted JWT to: the root
+    /// of the chain it is already in, or else its own family.
+    pub fn exchange_root(&self) -> Option<Uuid> {
+        self.root_family_id.or(self.family_id)
+    }
+
     pub fn effective_iat_ms(&self) -> i64 {
         self.iat_ms.unwrap_or_else(|| self.iat.saturating_mul(1000))
     }
@@ -358,11 +455,196 @@ fn revoked_api_token_set() -> &'static RwLock<HashMap<Uuid, Instant>> {
 
 /// Record an API token as revoked so cached validations are rejected immediately.
 pub fn mark_api_token_revoked(token_id: Uuid) {
+    mark_api_tokens_revoked(&[token_id]);
+}
+
+/// [`mark_api_token_revoked`] for a batch: one write lock and one prune of
+/// the set for the whole batch, so a cascade of k tokens does not prune the
+/// set k times while every API-token validation on this replica waits for
+/// the read side.
+pub fn mark_api_tokens_revoked(token_ids: &[Uuid]) {
+    if token_ids.is_empty() {
+        return;
+    }
     if let Ok(mut set) = revoked_api_token_set().write() {
-        set.insert(token_id, Instant::now());
+        let now = Instant::now();
+        for id in token_ids {
+            set.insert(*id, now);
+        }
         let cutoff_secs = API_TOKEN_CACHE_TTL_SECS * 2;
         set.retain(|_, recorded_at| recorded_at.elapsed().as_secs() < cutoff_secs);
     }
+}
+
+/// How many times one pass of [`revoke_descendants`] is tried when Postgres
+/// aborts it as a deadlock or a serialization failure.
+const CASCADE_PASS_ATTEMPTS: u32 = 3;
+
+/// A pass aborted with one of these SQLSTATEs changed nothing and can run
+/// again: `40P01` (deadlock, two cascades over overlapping subtrees locking
+/// rows in different orders) and `40001` (serialization failure).
+fn is_retryable_cascade_code(code: Option<&str>) -> bool {
+    matches!(code, Some("40P01" | "40001"))
+}
+
+/// Revoke every live API token minted, directly or through other tokens,
+/// with one of `roots` as the presenting credential (`parent_token_id`,
+/// GHSA-756c-4f93-5cmr), mark them revoked on this replica, and write an
+/// `API_TOKEN_REVOKED` audit row for each. Returns the ids it revoked.
+///
+/// Each audit row names `actor`, the principal whose request revoked the
+/// root (`None` for the background sweep), as the actor, the revoked token
+/// as the resource, and the token's owner in the details; `surface` is
+/// `parent_revoked`, or `parent_revoked_sweep` for the sweep. A pass's rows
+/// are written by one task with one multi-row INSERT.
+///
+/// No depth limit: one recursive statement walks the whole tree, through
+/// tokens already revoked, so a cascade an earlier call did not finish is
+/// finished by running this again (see [`sweep_unfinished_revocations`]).
+/// It repeats until a pass revokes nothing. A pass Postgres aborts as a
+/// deadlock or serialization failure is retried. Each pass has a fresh
+/// snapshot, so a child whose mint was waiting on its parent's row lock
+/// (see [`AuthService::generate_api_token_with_value`]) and committed during
+/// a pass is found by the next one; a mint that commits after the last pass
+/// found its parent live, which means the parent was not in the tree. The
+/// loop ends: `parent_token_id` is written only on insert and points at an
+/// existing row, so there are no cycles, and every pass that does not end it
+/// revokes at least one live row.
+pub(crate) async fn revoke_descendants(
+    db: &PgPool,
+    roots: Vec<Uuid>,
+    actor: Option<Uuid>,
+    surface: &'static str,
+) -> Result<Vec<Uuid>> {
+    let mut revoked: Vec<Uuid> = Vec::new();
+    if roots.is_empty() {
+        return Ok(revoked);
+    }
+    #[cfg(test)]
+    if take_injected_cascade_failure(&roots) {
+        return Err(AppError::Database("injected cascade failure".to_string()));
+    }
+    loop {
+        let mut attempt = 1;
+        let pass: Vec<(Uuid, Uuid)> = loop {
+            let result = sqlx::query_as::<_, (Uuid, Uuid)>(
+                "WITH RECURSIVE tree(id) AS ( \
+                     SELECT id FROM api_tokens WHERE parent_token_id = ANY($1) \
+                     UNION \
+                     SELECT t.id FROM api_tokens t JOIN tree ON t.parent_token_id = tree.id \
+                 ) \
+                 UPDATE api_tokens SET revoked_at = NOW() \
+                 WHERE id IN (SELECT id FROM tree) AND revoked_at IS NULL \
+                 RETURNING id, user_id",
+            )
+            .bind(&roots)
+            .fetch_all(db)
+            .await;
+            match result {
+                Ok(rows) => break rows,
+                Err(e)
+                    if attempt < CASCADE_PASS_ATTEMPTS
+                        && is_retryable_cascade_code(
+                            e.as_database_error().and_then(|d| d.code()).as_deref(),
+                        ) =>
+                {
+                    tracing::debug!(attempt, error = %e, "API token cascade pass aborted; retrying");
+                    attempt += 1;
+                }
+                Err(e) => return Err(AppError::Database(e.to_string())),
+            }
+        };
+        if pass.is_empty() {
+            break;
+        }
+        let ids: Vec<Uuid> = pass.iter().map(|(id, _)| *id).collect();
+        mark_api_tokens_revoked(&ids);
+        let entries: Vec<crate::services::audit_service::AuditEntry> = pass
+            .iter()
+            .map(|(id, owner)| {
+                crate::services::audit_service::api_token_cascade_audit_entry(
+                    actor, *id, *owner, surface,
+                )
+            })
+            .collect();
+        let audit_db = db.clone();
+        tokio::spawn(async move {
+            let lost = crate::services::audit_service::AuditService::new(audit_db)
+                .log_batch(entries)
+                .await;
+            if lost > 0 {
+                tracing::warn!(lost, "API token cascade: audit rows not written");
+            }
+        });
+        revoked.extend(ids);
+    }
+    Ok(revoked)
+}
+
+/// Roots whose next [`revoke_descendants`] call fails before its first pass,
+/// so a test can reproduce a cascade that errors after the root committed.
+#[cfg(test)]
+static INJECTED_CASCADE_FAILURES: std::sync::Mutex<Vec<Uuid>> = std::sync::Mutex::new(Vec::new());
+
+/// Make the next cascade from `root` fail once (tests only).
+#[cfg(test)]
+pub(crate) fn inject_cascade_failure(root: Uuid) {
+    INJECTED_CASCADE_FAILURES
+        .lock()
+        .expect("injected failures")
+        .push(root);
+}
+
+#[cfg(test)]
+fn take_injected_cascade_failure(roots: &[Uuid]) -> bool {
+    let mut armed = INJECTED_CASCADE_FAILURES.lock().expect("injected failures");
+    let before = armed.len();
+    armed.retain(|r| !roots.contains(r));
+    armed.len() != before
+}
+
+/// Most revoked tokens [`sweep_unfinished_revocations`] finishes per run.
+pub(crate) const UNFINISHED_REVOCATION_SWEEP_LIMIT: i64 = 500;
+
+/// Finish cascades that did not complete: revoke the live descendants of up
+/// to [`UNFINISHED_REVOCATION_SWEEP_LIMIT`] revoked tokens that still have a
+/// live child (GHSA-756c-4f93-5cmr). A cascade stops partway when a
+/// database error follows the root's revocation, or when the root was
+/// revoked by a replica that predates the cascade during a rolling upgrade.
+/// The token lists hide revoked tokens, so a user cannot find the root to
+/// revoke it again; the scheduler runs this at startup and then hourly.
+/// The candidate query reads every token that has a parent, revoked and
+/// expired ones included, through the partial index on `parent_token_id`
+/// (`WHERE parent_token_id IS NOT NULL`), and keeps the live ones whose
+/// parent is revoked: one scan of all linked rows per run. Returns how many
+/// tokens it revoked.
+pub(crate) async fn sweep_unfinished_revocations(db: &PgPool) -> Result<usize> {
+    sweep_unfinished_revocations_among(db, None).await
+}
+
+/// [`sweep_unfinished_revocations`] limited to the parents in `parents` when
+/// given, so a test sweeps only its own tree and cannot race another test's
+/// cascade in the shared database.
+async fn sweep_unfinished_revocations_among(
+    db: &PgPool,
+    parents: Option<&[Uuid]>,
+) -> Result<usize> {
+    let roots: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT c.parent_token_id FROM api_tokens c \
+         JOIN api_tokens p ON p.id = c.parent_token_id \
+         WHERE c.parent_token_id IS NOT NULL AND c.revoked_at IS NULL \
+           AND p.revoked_at IS NOT NULL \
+           AND ($2::uuid[] IS NULL OR p.id = ANY($2)) \
+         LIMIT $1",
+    )
+    .bind(UNFINISHED_REVOCATION_SWEEP_LIMIT)
+    .bind(parents)
+    .fetch_all(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(revoke_descendants(db, roots, None, "parent_revoked_sweep")
+        .await?
+        .len())
 }
 
 /// Check whether an API token has been marked as revoked. `pub(crate)` so the
@@ -458,7 +740,7 @@ fn parse_session_revocation_cache_ttl(raw: Option<&str>) -> std::time::Duration 
 }
 
 /// The configured negative-cache TTL, read from the environment once.
-fn session_revocation_cache_ttl() -> std::time::Duration {
+pub(crate) fn session_revocation_cache_ttl() -> std::time::Duration {
     static TTL: OnceLock<std::time::Duration> = OnceLock::new();
     *TTL.get_or_init(|| {
         parse_session_revocation_cache_ttl(
@@ -604,8 +886,14 @@ async fn is_session_family_revoked_with_ttl(
     // Stamp the verdict with the instant BEFORE the read, so its TTL never
     // extends past what the read could have observed.
     let asked_at = Instant::now();
+    // A family is also refused when its id is an API token that is revoked
+    // or expired: a JWT a credential exchange minted from an API token carries
+    // the token's id as its `root_family_id` (GHSA-r977-7gg9-r3gc), and must
+    // not outlive the token. Both are primary-key lookups.
     let revoked = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM session_family_revocations WHERE family_id = $1)",
+        "SELECT EXISTS (SELECT 1 FROM session_family_revocations WHERE family_id = $1) \
+             OR EXISTS (SELECT 1 FROM api_tokens WHERE id = $1 \
+                        AND (revoked_at IS NOT NULL OR expires_at <= NOW()))",
     )
     .bind(family_id)
     .fetch_one(db)
@@ -1073,26 +1361,32 @@ pub(crate) async fn is_token_invalidated_replica_safe(
     }
 }
 
-/// Read the live server-side admin role for a user from the DB.
+/// Live authorization flags read from the DB for an active user.
 ///
-/// The JWT `is_admin` claim is client-supplied (modulo the HMAC signature) and
-/// must never be the authorization source of truth. Every admin gate consumes
-/// the validated `Claims`, so re-deriving `is_admin` here — at the validation
-/// chokepoint — makes the claim advisory and the DB role authoritative for all
-/// downstream consumers (HTTP middleware, OCI registry, gRPC) at once.
+/// `is_admin` is re-derived so a forged/stale JWT claim cannot grant admin.
+/// `is_service_account` is carried so registry rate limiting can honor the
+/// service-account exemption without a second users lookup (#6401 review).
+/// `must_change_password` is carried so the forced-rotation checks on the
+/// format and optional-auth routes read it from this same row, live, instead
+/// of a second read per request (GHSA-fgc8-hm6g-q68p review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveUserAuthz {
+    pub is_admin: bool,
+    pub is_service_account: bool,
+    pub must_change_password: bool,
+}
+
+/// Read live server-side authorization flags for a user from the DB.
 ///
-/// Returns:
-///   * `Ok(Some(is_admin))` — the live `users.is_admin` for an active user.
-///   * `Ok(None)`           — no active user row (deleted / deactivated). The
-///     caller MUST treat this as a failed authentication, never as admin.
-///
-/// Runtime `query_scalar` (not the `query!` macro) so this does not require
-/// regenerating the offline `.sqlx` cache. The lookup is an indexed primary-key
-/// read.
-pub(crate) async fn fetch_live_is_admin(db: &PgPool, user_id: Uuid) -> Result<Option<bool>> {
-    let row = sqlx::query_scalar::<_, bool>(
+/// Returns `Ok(None)` when no active user row exists (deleted/deactivated).
+/// Callers MUST treat `None` as failed authentication.
+pub(crate) async fn fetch_live_user_authz(
+    db: &PgPool,
+    user_id: Uuid,
+) -> Result<Option<LiveUserAuthz>> {
+    let row = sqlx::query_as::<_, (bool, bool, bool)>(
         r#"
-        SELECT is_admin
+        SELECT is_admin, is_service_account, must_change_password
         FROM users
         WHERE id = $1 AND is_active = true
         "#,
@@ -1102,23 +1396,30 @@ pub(crate) async fn fetch_live_is_admin(db: &PgPool, user_id: Uuid) -> Result<Op
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    Ok(row)
+    Ok(row.map(
+        |(is_admin, is_service_account, must_change_password)| LiveUserAuthz {
+            is_admin,
+            is_service_account,
+            must_change_password,
+        },
+    ))
 }
 
 /// Global record of users whose API-token cache entries have been forcibly
-/// invalidated (e.g. when an admin sets `is_active=false`). The value is the
-/// Unix timestamp of the invalidation so cache entries inserted before that
-/// point are rejected even on cache hit, without waiting for the
+/// invalidated (an admin sets `is_active=false`, or `is_admin` changes). The
+/// value is the moment of the invalidation: a cache entry whose validation
+/// began at or before it is not answered from, and the request is validated
+/// against the database instead, without waiting for the
 /// `API_TOKEN_CACHE_TTL_SECS` window to elapse. Entries are pruned after
 /// twice the cache TTL since beyond that any stale cache entry has expired
-/// on its own and the `WHERE is_active = true` SQL filter takes over.
+/// on its own.
 ///
-/// **Replica scope:** this map is per-process. In multi-replica deployments
-/// (Helm chart `replicas > 1`), a deactivation processed by replica A is not
-/// visible to replicas B..N, so cache hits on those replicas continue
-/// authorising the user for up to `API_TOKEN_CACHE_TTL_SECS` (5 min). A
-/// follow-up in v1.2.0 will move the invalidation signal into the database
-/// (or a Redis pub-sub channel) so it is observed by every replica.
+/// **Replica scope:** this map is per-process. Other replicas learn of a
+/// deactivation, a delete or a change of `is_admin` from the
+/// `user_api_tokens_invalidated` notification the database sends for them
+/// (migrations 142 and 472) and mark the user in their own map. A replica
+/// whose listener is disconnected at that moment is covered only by the cache
+/// TTL (5 min) for an entry it inserts after its reconnect flush.
 static API_TOKEN_USER_INVALIDATIONS: OnceLock<RwLock<HashMap<Uuid, Instant>>> = OnceLock::new();
 
 fn api_token_user_invalidation_map() -> &'static RwLock<HashMap<Uuid, Instant>> {
@@ -1428,31 +1729,34 @@ fn try_acquire_permit_from(
 /// Mark every cached API-token validation belonging to `user_id` as stale and
 /// also flush matching entries from every registered long-lived cache.
 ///
-/// Called when the user is deactivated (`is_active=false`), hard-deleted, or
-/// otherwise loses the right to authenticate. Subsequent cache hits for any
-/// of that user's API tokens will be rejected immediately, closing the up-to
+/// Called when the user is deactivated (`is_active=false`), hard-deleted,
+/// loses or gains `is_admin`, or otherwise changes what their tokens may do.
+/// Subsequent cache hits for any of that user's API tokens are not answered
+/// from the cache: they fall through to database validation, which refuses an
+/// inactive user and reads the current `is_admin`. That closes the up-to
 /// `API_TOKEN_CACHE_TTL_SECS` window during which the cache would otherwise
-/// continue accepting them. Old entries beyond `2 * API_TOKEN_CACHE_TTL_SECS`
-/// are pruned on each call to keep memory bounded.
+/// keep answering. Old entries beyond `2 * API_TOKEN_CACHE_TTL_SECS` are
+/// pruned on each call to keep memory bounded.
 ///
-/// **Call ordering (LOW-5 TOCTOU mitigation):** invoke this BEFORE the SQL
-/// `UPDATE users SET is_active=false` (or `DELETE`). Pre-marking is
-/// fail-secure: if the SQL fails the worst case is a small false-positive
-/// on cache rejection (forcing one extra DB re-validation), while the
-/// timestamp guarantees that any cache entry already in flight is rejected
-/// by the time the SQL commits.
+/// **Call ordering:** call this AFTER the write has committed. A cache entry
+/// is dated from before its validation read the user row, so any validation
+/// that saw the old row is older than a mark made after the commit. Calling
+/// it BEFORE the write as well (LOW-5) is harmless and narrows the window in
+/// which other entries are served; on its own it is not enough, because a
+/// validation that starts between the mark and the commit reads the old row
+/// and is dated after the mark.
 ///
 /// **Replica scope:** this function is per-process. See the docstring on
-/// [`API_TOKEN_USER_INVALIDATIONS`] for the multi-replica caveat.
+/// [`API_TOKEN_USER_INVALIDATIONS`] for how other replicas are told.
 pub fn invalidate_user_token_cache_entries(user_id: Uuid) {
     // 0) Drop LDAP Basic-auth passthrough cache entries for this user. Both
     //    the positive bind cache and the negative/per-username failure cache
-    //    must stop answering before the SQL that flips `is_active` commits,
-    //    because a positive entry otherwise carries the directory password
-    //    past a deactivation (#3830).
+    //    must stop answering, because a positive entry otherwise carries the
+    //    directory password past a deactivation (#3830).
     crate::services::ldap_basic_auth::invalidate_user(user_id);
 
-    // 1) Record the invalidation timestamp BEFORE any SQL has committed.
+    // 1) Record the moment of the invalidation: entries whose validation
+    //    began at or before it are not answered from.
     if let Ok(mut map) = api_token_user_invalidation_map().write() {
         map.insert(user_id, Instant::now());
         // Note: the heavy retain-prune still runs here on insert as a safety
@@ -1521,8 +1825,16 @@ pub fn flush_all_api_token_cache_entries() -> usize {
     flushed
 }
 
-/// Returns true if a cache entry inserted at `cached_at` should be rejected
-/// because the user's API tokens have been invalidated since it was cached.
+/// Whether a federated sign-in changed an existing user's `is_admin`: `was`
+/// is the value before the sign-in's write (`None` for a user it created).
+pub(crate) fn federated_sign_in_changed_admin(was: Option<bool>, now: bool) -> bool {
+    was.is_some_and(|was| was != now)
+}
+
+/// Returns true if a cache entry dated `cached_at` (the moment its validation
+/// began) must not be answered from because the user's API tokens have been
+/// invalidated at or after that moment. The caller then validates against the
+/// database.
 pub(crate) fn is_user_api_tokens_invalidated_after(user_id: Uuid, cached_at: Instant) -> bool {
     if let Ok(map) = api_token_user_invalidation_map().read() {
         if let Some(&invalidated_at) = map.get(&user_id) {
@@ -1781,6 +2093,54 @@ pub(crate) fn local_login_gate(
     }
 }
 
+/// Result of [`AuthService::reserve_totp_attempt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TotpAttempt {
+    /// The code may be checked; the attempt is already counted.
+    Reserved,
+    /// The account's second factor is locked: refuse without checking.
+    Locked,
+}
+
+/// Gives an account its second-factor attempts back; `$1` is the user id.
+/// Run inside the transaction that consumes a backup code, so the code and
+/// the reset commit together (a reset that failed after the code was spent
+/// would cost the user the code and the sign-in).
+pub const CLEAR_TOTP_FAILURES_SQL: &str =
+    "UPDATE users SET totp_failed_attempts = 0, totp_locked_until = NULL WHERE id = $1";
+
+/// [`AuthService::totp_failure_threshold`] when the account-lockout
+/// threshold is 0 (password lockout turned off).
+pub const DEFAULT_TOTP_FAILURE_THRESHOLD: i32 = 5;
+
+/// The most wrong second-factor codes one account may receive per lock
+/// window, whatever `ACCOUNT_LOCKOUT_THRESHOLD` says. Operators raise that
+/// threshold so strangers cannot lock accounts by password; that attacker
+/// cannot reach the second factor, but a higher number would give the
+/// password holder more code guesses.
+pub const MAX_TOTP_FAILURE_THRESHOLD: i32 = 10;
+
+/// The longest second-factor lock, in minutes (ten years). A larger
+/// `ACCOUNT_LOCKOUT_DURATION_MINUTES` would overflow the interval arithmetic
+/// and fail every verify with a 500.
+pub const MAX_TOTP_LOCK_MINUTES: i64 = 10 * 365 * 24 * 60;
+
+/// See [`AuthService::totp_failure_threshold`].
+pub(crate) fn totp_failure_threshold(account_lockout_threshold: u32) -> i32 {
+    match account_lockout_threshold {
+        0 => DEFAULT_TOTP_FAILURE_THRESHOLD,
+        n => i32::try_from(n)
+            .unwrap_or(i32::MAX)
+            .min(MAX_TOTP_FAILURE_THRESHOLD),
+    }
+}
+
+/// `ACCOUNT_LOCKOUT_DURATION_MINUTES` for the second-factor lock: at least
+/// one minute, at most [`MAX_TOTP_LOCK_MINUTES`].
+pub(crate) fn totp_lock_minutes(account_lockout_duration_minutes: i64) -> i64 {
+    account_lockout_duration_minutes.clamp(1, MAX_TOTP_LOCK_MINUTES)
+}
+
 /// Why a verified password alone may not establish a principal (#5484).
 ///
 /// `POST /api/v1/auth/login` turns either case into the next step of an
@@ -1793,6 +2153,10 @@ pub enum PasswordOnlyRefusal {
     SecondFactorRequired,
     /// Local login is disabled for this account because SSO is configured.
     SsoRequired,
+    /// The account must change its password first (expired, or an
+    /// administrator forced a change). The management API answers 428 and
+    /// offers the change; a package client cannot, so it is refused.
+    PasswordChangeRequired,
 }
 
 impl PasswordOnlyRefusal {
@@ -1801,6 +2165,7 @@ impl PasswordOnlyRefusal {
         match self {
             Self::SecondFactorRequired => "second_factor_required",
             Self::SsoRequired => "local_login_disabled_sso",
+            Self::PasswordChangeRequired => "password_change_required",
         }
     }
 }
@@ -1955,6 +2320,116 @@ impl AuthService {
         } else {
             None
         }
+    }
+
+    /// Wrong second-factor codes one account may receive before every code
+    /// for it is refused for a while (GHSA-xr4h-42j7-f7g9).
+    ///
+    /// The account-lockout threshold, or [`DEFAULT_TOTP_FAILURE_THRESHOLD`]
+    /// when that is 0, and never more than [`MAX_TOTP_FAILURE_THRESHOLD`].
+    /// Setting it to 0 turns off the password lockout, which a stranger can
+    /// trigger; this budget can only be spent by someone who already has the
+    /// password, so it stays on.
+    pub fn totp_failure_threshold(&self) -> i32 {
+        totp_failure_threshold(self.config.account_lockout_threshold)
+    }
+
+    /// Spend one second-factor attempt for `user_id`, BEFORE its code is
+    /// checked (GHSA-xr4h-42j7-f7g9).
+    ///
+    /// One statement, so concurrent verifies serialise on the row and no more
+    /// than [`Self::totp_failure_threshold`] codes are checked per lockout
+    /// window however many pending tokens are in flight. The attempt that
+    /// reaches the threshold sets `totp_locked_until`: it is still checked,
+    /// but every later one is refused until the lock runs out, the correct
+    /// code included. A lock that has run out starts the count again, so no
+    /// state outlives its window. Reserving first also means a crash between
+    /// the reservation and the check counts as a failure, never as a free
+    /// guess. Only a successful second factor ([`Self::claim_totp_step`], or
+    /// a backup code consumed with [`CLEAR_TOTP_FAILURES_SQL`]) gives attempts
+    /// back.
+    ///
+    /// Every expression reads the row being updated, never a subquery or CTE:
+    /// under READ COMMITTED a blocked UPDATE re-reads the row its competitor
+    /// committed, but a subquery keeps the statement's snapshot, and two
+    /// verifies would both count from the same stale value. A NULL count (a
+    /// row restored from a backup taken before the column existed) is 0.
+    pub async fn reserve_totp_attempt(&self, user_id: Uuid) -> Result<TotpAttempt> {
+        let reserved: Option<i32> = sqlx::query_scalar(
+            "UPDATE users SET \
+               totp_failed_attempts = (CASE WHEN totp_locked_until <= NOW() \
+                 THEN 0 ELSE COALESCE(totp_failed_attempts, 0) END) + 1, \
+               totp_locked_until = CASE \
+                 WHEN (CASE WHEN totp_locked_until <= NOW() \
+                         THEN 0 ELSE COALESCE(totp_failed_attempts, 0) END) + 1 >= $2 \
+                 THEN NOW() + ($3::bigint * INTERVAL '1 minute') ELSE NULL END \
+             WHERE id = $1 \
+               AND (totp_locked_until IS NULL OR totp_locked_until <= NOW()) \
+             RETURNING totp_failed_attempts",
+        )
+        .bind(user_id)
+        .bind(self.totp_failure_threshold())
+        .bind(totp_lock_minutes(
+            self.config.account_lockout_duration_minutes,
+        ))
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(match reserved {
+            Some(_) => TotpAttempt::Reserved,
+            None => TotpAttempt::Locked,
+        })
+    }
+
+    /// Accept a TOTP code that matched at time step `step` (unix seconds /
+    /// 30), once (GHSA-xr4h-42j7-f7g9 review, T-151).
+    ///
+    /// Records the step and, in the same statement, gives the account its
+    /// second-factor attempts back. Returns `false`, changing nothing, when
+    /// the account already accepted a code at this step or a later one: the
+    /// code is being used again inside its window, and is refused like a
+    /// wrong code. One statement, so two verifies racing with the same code
+    /// cannot both be accepted.
+    pub async fn claim_totp_step(&self, user_id: Uuid, step: i64) -> Result<bool> {
+        let claimed: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE users SET totp_last_step = $2, \
+               totp_failed_attempts = 0, totp_locked_until = NULL \
+             WHERE id = $1 AND (totp_last_step IS NULL OR totp_last_step < $2) \
+             RETURNING id",
+        )
+        .bind(user_id)
+        .bind(step)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(claimed.is_some())
+    }
+
+    /// A wrong password from a signed-in caller (`/auth/totp/disable`):
+    /// counted toward the account lockout exactly as a wrong password at
+    /// `/auth/login` is (GHSA-xr4h-42j7-f7g9 review, T-152). One statement,
+    /// so parallel guesses all count. A threshold of 0 counts but never
+    /// locks, as at login.
+    pub async fn record_failed_password(&self, user_id: Uuid) -> Result<()> {
+        let threshold = i32::try_from(self.config.account_lockout_threshold).unwrap_or(i32::MAX);
+        sqlx::query(
+            "UPDATE users SET \
+               failed_login_attempts = failed_login_attempts + 1, \
+               last_failed_login_at = NOW(), \
+               locked_until = CASE \
+                 WHEN $2 > 0 AND failed_login_attempts + 1 >= $2 \
+                 THEN NOW() + ($3::bigint * INTERVAL '1 minute') ELSE locked_until END \
+             WHERE id = $1",
+        )
+        .bind(user_id)
+        .bind(threshold)
+        .bind(totp_lock_minutes(
+            self.config.account_lockout_duration_minutes,
+        ))
+        .execute(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
     }
 
     /// Decide whether a *rejected* (wrong-password) login attempt happened
@@ -2302,7 +2777,13 @@ impl AuthService {
         }
 
         // Generate tokens and persist the refresh `jti` for replay detection.
-        let tokens = self.generate_tokens(&user)?;
+        // Only `POST /auth/login` mints an interactive session; the shared
+        // and Basic entries serve credential checks on machine paths.
+        let tokens = if matches!(entry, AuthEntry::Login { .. }) {
+            self.generate_session_tokens(&user)?
+        } else {
+            self.generate_tokens(&user)?
+        };
         self.persist_refresh_jti_from_pair(&tokens, user.id).await?;
 
         Ok((user, tokens))
@@ -2319,7 +2800,14 @@ impl AuthService {
     /// here; callers persist it through
     /// [`AuthService::record_refresh_token_jti`] after generation.
     pub fn generate_tokens(&self, user: &User) -> Result<TokenPair> {
-        self.generate_tokens_with_family_and_scope(user, Uuid::new_v4(), None, None)
+        self.generate_tokens_with_family_and_scope(user, Uuid::new_v4(), None, None, false)
+    }
+
+    /// [`Self::generate_tokens`] for an interactive sign-in: the pair carries
+    /// the `session` claim (see [`Claims::session`]). Only the login, TOTP
+    /// and SSO paths call this; credential exchanges never do.
+    pub fn generate_session_tokens(&self, user: &User) -> Result<TokenPair> {
+        self.generate_tokens_with_family_and_scope(user, Uuid::new_v4(), None, None, true)
     }
 
     /// Generate access and refresh tokens for a user, restricting the access
@@ -2329,7 +2817,13 @@ impl AuthService {
         user: &User,
         allowed_repo_ids: Option<Vec<Uuid>>,
     ) -> Result<TokenPair> {
-        self.generate_tokens_with_family_and_scope(user, Uuid::new_v4(), allowed_repo_ids, None)
+        self.generate_tokens_with_family_and_scope(
+            user,
+            Uuid::new_v4(),
+            allowed_repo_ids,
+            None,
+            false,
+        )
     }
 
     /// Generate tokens carrying an action-scope ceiling copied from the
@@ -2346,7 +2840,13 @@ impl AuthService {
         scopes: Option<Vec<String>>,
         allowed_repo_ids: Option<Vec<Uuid>>,
     ) -> Result<TokenPair> {
-        self.generate_tokens_with_family_and_scope(user, Uuid::new_v4(), allowed_repo_ids, scopes)
+        self.generate_tokens_with_family_and_scope(
+            user,
+            Uuid::new_v4(),
+            allowed_repo_ids,
+            scopes,
+            false,
+        )
     }
 
     /// Like [`AuthService::generate_tokens_with_scope`], but caps the minted
@@ -2366,6 +2866,27 @@ impl AuthService {
         allowed_repo_ids: Option<Vec<Uuid>>,
         credential_exp: Option<DateTime<Utc>>,
     ) -> Result<TokenPair> {
+        self.generate_exchange_tokens(user, scopes, allowed_repo_ids, credential_exp, None)
+    }
+
+    /// [`AuthService::generate_tokens_with_scope_capped`] for a credential
+    /// exchange. The pair gets a family of its own, and `root_family_id`
+    /// names the credential at the root of the exchange chain: the presented
+    /// API token's id, or the presented JWT's [`Claims::exchange_root`]
+    /// (`None` for a password).
+    ///
+    /// The root ties the minted JWT to that credential: logging out that
+    /// session, or revoking that API token, refuses the minted JWT and every
+    /// JWT exchanged from it (GHSA-r977-7gg9-r3gc), on top of the expiry cap.
+    /// A logout presenting the minted JWT revokes only its own family.
+    pub fn generate_exchange_tokens(
+        &self,
+        user: &User,
+        scopes: Option<Vec<String>>,
+        allowed_repo_ids: Option<Vec<Uuid>>,
+        credential_exp: Option<DateTime<Utc>>,
+        root_family_id: Option<Uuid>,
+    ) -> Result<TokenPair> {
         self.generate_token_pair_capped(
             user,
             Uuid::new_v4(),
@@ -2374,6 +2895,8 @@ impl AuthService {
             "refresh",
             credential_exp,
             None,
+            false,
+            root_family_id,
         )
     }
 
@@ -2398,13 +2921,15 @@ impl AuthService {
             "refresh",
             None,
             Some(access_ttl),
+            false,
+            None,
         )
     }
 
     /// Generate tokens with a specific `family_id` (refresh rotation path).
     /// See [`AuthService::generate_tokens`] for the new-login case.
     pub fn generate_tokens_with_family(&self, user: &User, family_id: Uuid) -> Result<TokenPair> {
-        self.generate_tokens_with_family_and_scope(user, family_id, None, None)
+        self.generate_tokens_with_family_and_scope(user, family_id, None, None, false)
     }
 
     /// Generate tokens with a specific refresh-token family, optional
@@ -2419,12 +2944,20 @@ impl AuthService {
         family_id: Uuid,
         allowed_repo_ids: Option<Vec<Uuid>>,
         scopes: Option<Vec<String>>,
+        session: bool,
     ) -> Result<TokenPair> {
         // Web/interactive refresh tokens carry the bare "refresh" type. The
         // registry offline path uses `generate_registry_offline_token`
         // (REGISTRY_REFRESH_TOKEN_TYPE) instead so the two token classes are
         // never interchangeable across the two refresh endpoints (#2487).
-        self.generate_token_pair_typed(user, family_id, allowed_repo_ids, scopes, "refresh")
+        self.generate_token_pair_typed(
+            user,
+            family_id,
+            allowed_repo_ids,
+            scopes,
+            "refresh",
+            session,
+        )
     }
 
     /// Core token-pair minter. `refresh_token_type` stamps the refresh JWT's
@@ -2439,6 +2972,7 @@ impl AuthService {
         allowed_repo_ids: Option<Vec<Uuid>>,
         scopes: Option<Vec<String>>,
         refresh_token_type: &str,
+        session: bool,
     ) -> Result<TokenPair> {
         self.generate_token_pair_capped(
             user,
@@ -2448,6 +2982,8 @@ impl AuthService {
             refresh_token_type,
             None,
             None,
+            session,
+            None,
         )
     }
 
@@ -2455,7 +2991,9 @@ impl AuthService {
     /// cap on the access token's expiry (see
     /// [`AuthService::generate_tokens_with_scope_capped`]) and an optional
     /// access-token TTL replacing the configured one (see
-    /// [`AuthService::generate_tokens_with_scope_ttl`]).
+    /// [`AuthService::generate_tokens_with_scope_ttl`]), and the
+    /// `root_family_id` of a credential exchange (see
+    /// [`AuthService::generate_exchange_tokens`]).
     #[allow(clippy::too_many_arguments)]
     fn generate_token_pair_capped(
         &self,
@@ -2466,6 +3004,8 @@ impl AuthService {
         refresh_token_type: &str,
         credential_exp: Option<DateTime<Utc>>,
         access_ttl: Option<Duration>,
+        session: bool,
+        root_family_id: Option<Uuid>,
     ) -> Result<TokenPair> {
         // The refresh claims carry the same repository allow-list and
         // action-scope ceiling as the access token: `refresh_tokens` and
@@ -2481,6 +3021,8 @@ impl AuthService {
             credential_exp,
             access_ttl,
             Some(family_id),
+            session,
+            root_family_id,
         )?;
         let refresh_exp = access.now + Duration::days(self.config.jwt_refresh_token_expiry_days);
 
@@ -2490,6 +3032,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids,
             iat: access.iat_secs,
             iat_ms: Some(access.iat_ms),
@@ -2497,8 +3040,10 @@ impl AuthService {
             token_type: refresh_token_type.to_string(),
             jti: Some(refresh_jti),
             family_id: Some(family_id),
+            root_family_id,
             scan_pull_repo: None,
             scopes,
+            session,
         };
 
         let refresh_token = encode(&Header::default(), &refresh_claims, &self.encoding_key)
@@ -2527,7 +3072,16 @@ impl AuthService {
         credential_exp: Option<DateTime<Utc>>,
     ) -> Result<AccessToken> {
         Ok(self
-            .mint_access_token(user, allowed_repo_ids, scopes, credential_exp, None, None)?
+            .mint_access_token(
+                user,
+                allowed_repo_ids,
+                scopes,
+                credential_exp,
+                None,
+                None,
+                false,
+                None,
+            )?
             .token)
     }
 
@@ -2536,7 +3090,9 @@ impl AuthService {
     ///
     /// `family_id` is the paired refresh token's family (`None` for an
     /// access-only mint), so logout can revoke the session from the access
-    /// token alone (#4831).
+    /// token alone (#4831). `root_family_id` is set by a credential exchange
+    /// only (see [`Claims::root_family_id`]).
+    #[allow(clippy::too_many_arguments)]
     fn mint_access_token(
         &self,
         user: &User,
@@ -2545,6 +3101,8 @@ impl AuthService {
         credential_exp: Option<DateTime<Utc>>,
         access_ttl: Option<Duration>,
         family_id: Option<Uuid>,
+        session: bool,
+        root_family_id: Option<Uuid>,
     ) -> Result<MintedAccess> {
         let now = Utc::now();
         // Capture the millisecond instant once so access and refresh tokens
@@ -2577,6 +3135,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids,
             iat: iat_secs,
             iat_ms: Some(now_ms),
@@ -2584,8 +3143,10 @@ impl AuthService {
             token_type: "access".to_string(),
             jti: None,
             family_id,
+            root_family_id,
             scan_pull_repo: None,
             scopes,
+            session,
         };
 
         let access_token = encode(&Header::default(), &access_claims, &self.encoding_key)
@@ -2635,6 +3196,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now_ms),
@@ -2642,8 +3204,10 @@ impl AuthService {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: Some(repo_key.to_string()),
             scopes: None,
+            session: false,
         };
 
         encode(&Header::default(), &claims, &self.encoding_key)
@@ -2739,8 +3303,8 @@ impl AuthService {
         // the check lives in `validate_access_token_async`.
         if token_data
             .claims
-            .family_id
-            .is_some_and(is_session_family_revoked_in_cache)
+            .session_families()
+            .any(is_session_family_revoked_in_cache)
         {
             return Err(AppError::Authentication(
                 SESSION_SIGNED_OUT_MESSAGE.to_string(),
@@ -2751,23 +3315,24 @@ impl AuthService {
     }
 
     /// Refuse a token whose refresh-token family was revoked by a sign-out or
-    /// by refresh-token replay detection (#4883). Tokens without a
-    /// `family_id` (API-token exchanges, access-only mints, scanner tokens,
-    /// tokens minted before #4831) are not session-bound and pass.
+    /// by refresh-token replay detection (#4883), or, on an exchanged JWT,
+    /// whose root family was signed out or is a revoked or expired API token
+    /// (GHSA-r977-7gg9-r3gc). Tokens without either family (access-only
+    /// mints, scanner tokens, tokens minted before #4831) are not
+    /// session-bound and pass.
     ///
     /// Composes with [`reject_if_invalidated_replica_safe`](Self::reject_if_invalidated_replica_safe):
     /// that one covers user-wide events (password change or reset, TOTP
     /// toggle, privilege change, deactivation), this one covers a single
-    /// session. Costs at most one primary-key lookup per cache miss
-    /// ([`is_session_family_revoked`]).
+    /// session. Costs at most one primary-key lookup per family per cache
+    /// miss ([`is_session_family_revoked`]).
     async fn reject_if_session_family_revoked(&self, claims: &Claims) -> Result<()> {
-        let Some(family_id) = claims.family_id else {
-            return Ok(());
-        };
-        if is_session_family_revoked(&self.db, family_id).await? {
-            return Err(AppError::Authentication(
-                SESSION_SIGNED_OUT_MESSAGE.to_string(),
-            ));
+        for family_id in claims.session_families() {
+            if is_session_family_revoked(&self.db, family_id).await? {
+                return Err(AppError::Authentication(
+                    SESSION_SIGNED_OUT_MESSAGE.to_string(),
+                ));
+            }
         }
         Ok(())
     }
@@ -2847,6 +3412,16 @@ impl AuthService {
     /// token-exchange) so a credential change on replica A is honored on
     /// replica B (#1173).
     pub async fn validate_access_token_async(&self, token: &str) -> Result<Claims> {
+        Ok(self.validate_access_token_live(token).await?.0)
+    }
+
+    /// [`Self::validate_access_token_async`], also returning the live
+    /// [`LiveUserAuthz`] row it read, so a caller that needs the account's
+    /// `must_change_password` does not read the row again.
+    pub(crate) async fn validate_access_token_live(
+        &self,
+        token: &str,
+    ) -> Result<(Claims, LiveUserAuthz)> {
         let mut token_data = self.decode_token(token)?;
 
         if token_data.claims.token_type != "access" {
@@ -2861,24 +3436,23 @@ impl AuthService {
         self.reject_if_session_family_revoked(&token_data.claims)
             .await?;
 
-        // Re-derive `is_admin` from the live server-side role. The JWT claim is
+        // Re-derive live authorization flags from the DB. JWT claims are
         // client-supplied and must not be the authorization source of truth; a
-        // validly-signed token forged for a real low-priv subject with
-        // `is_admin:true` must NOT be granted admin. Overwriting here makes the
-        // claim advisory and the DB role authoritative for every downstream
-        // consumer of these claims (HTTP middleware, OCI, gRPC). A missing
-        // active row (None) means the subject is gone/deactivated — fail
-        // authentication rather than trust the claim.
-        match fetch_live_is_admin(&self.db, token_data.claims.sub).await? {
-            Some(db_is_admin) => token_data.claims.is_admin = db_is_admin,
-            None => {
-                return Err(AppError::Authentication(
-                    "Token subject is no longer an active user".to_string(),
-                ));
+        // forged/stale `is_admin:true` must not grant admin. Carrying
+        // `is_service_account` here lets registry rate limiting honor the
+        // service-account exemption without an extra users lookup per OCI
+        // request (#6401 review). A missing active row means the subject is
+        // gone/deactivated — fail authentication rather than trust the claim.
+        match fetch_live_user_authz(&self.db, token_data.claims.sub).await? {
+            Some(authz) => {
+                token_data.claims.is_admin = authz.is_admin;
+                token_data.claims.is_service_account = authz.is_service_account;
+                Ok((token_data.claims, authz))
             }
+            None => Err(AppError::Authentication(
+                "Token subject is no longer an active user".to_string(),
+            )),
         }
-
-        Ok(token_data.claims)
     }
 
     /// Refresh-token rotation per RFC 6819 §5.2.2.3 / RFC 9700 §2.2.2.
@@ -2955,6 +3529,7 @@ impl AuthService {
                     family_id,
                     token_data.claims.allowed_repo_ids.clone(),
                     token_data.claims.scopes.clone(),
+                    token_data.claims.session,
                 )?;
 
                 // Decode the successor jti from the freshly-minted refresh JWT
@@ -3055,6 +3630,7 @@ impl AuthService {
                     family_id,
                     token_data.claims.allowed_repo_ids.clone(),
                     token_data.claims.scopes.clone(),
+                    token_data.claims.session,
                 )?;
                 self.persist_refresh_jti_from_pair(&tokens, user.id).await?;
                 return Ok((user, tokens));
@@ -3163,10 +3739,12 @@ impl AuthService {
         // open a new family so subsequent rotations get replay detection.
         // Still preserve the action-scope ceiling and repo allow-list (#2430).
         let user = self.load_refreshable_user(token_data.claims.sub).await?;
-        let tokens = self.generate_tokens_with_scope(
+        let tokens = self.generate_tokens_with_family_and_scope(
             &user,
-            token_data.claims.scopes.clone(),
+            Uuid::new_v4(),
             token_data.claims.allowed_repo_ids.clone(),
+            token_data.claims.scopes.clone(),
+            token_data.claims.session,
         )?;
         self.persist_refresh_jti_from_pair(&tokens, user.id).await?;
         Ok((user, tokens))
@@ -3268,6 +3846,7 @@ impl AuthService {
             token_data.claims.family_id.unwrap_or_else(Uuid::new_v4),
             token_data.claims.allowed_repo_ids.clone(),
             token_data.claims.scopes.clone(),
+            false,
         )?;
 
         Ok((
@@ -3290,6 +3869,12 @@ impl AuthService {
     /// like a web-session token. `allowed_repo_ids` / `scopes` carry the
     /// presenting credential's ceiling forward (#2430).
     ///
+    /// Never pass an API token's scopes (GHSA-756c-4f93-5cmr): the persisted
+    /// `jti` registers a refresh family, and `is_refresh_session`
+    /// treats a scoped JWT of a registered family as an interactive session
+    /// whose mints are unbounded. Production callers pass `None` scopes, and
+    /// `every_request_api_token_mint_passes_its_presenter` fails otherwise.
+    ///
     /// Returns the bare refresh-token string; the access token minted
     /// alongside it is discarded (the OCI handler returns its own access
     /// token from the password/credential grant), so this never spawns an
@@ -3306,6 +3891,7 @@ impl AuthService {
             allowed_repo_ids,
             scopes,
             REGISTRY_REFRESH_TOKEN_TYPE,
+            false,
         )?;
         self.persist_refresh_jti_from_pair(&pair, user.id).await?;
         Ok(pair.refresh_token)
@@ -3655,7 +4241,8 @@ impl AuthService {
     }
 
     /// The cached validation for `cache_key`, if one is fresh. `Some(Err)`
-    /// when the entry shows the token expired or its user deactivated.
+    /// when the entry shows the token expired; `None` (validate against the
+    /// database) when the user's API tokens were invalidated since.
     fn cached_api_token(&self, cache_key: &str) -> Option<ApiTokenOutcome> {
         // Check in-memory cache before the expensive bcrypt verification.
         // Package managers like cargo send credentials on every request (index
@@ -3679,16 +4266,14 @@ impl AuthService {
                 )));
             }
         }
-        // Reject if the user has been deactivated (or hard-deleted)
-        // since this entry was cached. Without this check, a cached
-        // validation would keep accepting requests for up to
-        // `API_TOKEN_CACHE_TTL_SECS` (5 min) after `is_active`
-        // flipped to false, even though the SQL filter
-        // `WHERE id = $1 AND is_active = true` would now reject.
+        // Do not answer from an entry cached at or before the user's last
+        // invalidation (deactivation, delete, or a change of `is_admin`): go
+        // back to the database, which refuses an inactive user and reads the
+        // current `is_admin`. Without this check a cached validation would
+        // keep answering for up to `API_TOKEN_CACHE_TTL_SECS` (5 min) after
+        // the change. The fresh validation replaces the entry.
         if is_user_api_tokens_invalidated_after(entry.validation.user.id, *cached_at) {
-            return Some(Err(AppError::Authentication(
-                "User account is deactivated".to_string(),
-            )));
+            return None;
         }
         Some(Ok((entry.validation.clone(), entry.token_id)))
     }
@@ -3826,6 +4411,15 @@ impl AuthService {
             });
         }
 
+        // The cache entry is dated from BEFORE the user is read, not from when
+        // it is inserted. An invalidation that lands after the change commits
+        // (the handler's own, or the cross-replica notification) is then
+        // always at or after this instant for any validation that could have
+        // read the pre-change row, so `is_user_api_tokens_invalidated_after`
+        // rejects the entry. Dated at insert, an entry built from the old row
+        // could look newer than the invalidation and live its whole TTL.
+        let read_started = Instant::now();
+
         // Fetch user
         let user = sqlx::query_as!(
             User,
@@ -3910,6 +4504,7 @@ impl AuthService {
             scopes: stored_token.scopes,
             allowed_repo_ids: AccessScope::from(allowed_repo_ids),
             expires_at: stored_token.expires_at,
+            token_id: stored_token.id,
         };
 
         // Populate cache; evict stale entries on write to keep memory bounded.
@@ -3920,13 +4515,17 @@ impl AuthService {
                 token_id: stored_token.id,
                 expires_at: stored_token.expires_at,
             };
-            cache.insert(cache_key.to_string(), (entry, Instant::now()));
+            cache.insert(cache_key.to_string(), (entry, read_started));
         }
 
         Ok((validation, stored_token.id))
     }
 
-    /// Generate a new API token
+    /// Generate a new API token that no presenting credential bounds
+    /// ([`MintPresenter::UNBOUNDED`]): for a token the server issues for its
+    /// own use, such as an image build's push token. A token minted on behalf
+    /// of a request goes through [`Self::generate_api_token_with_policy`]
+    /// with the request's presenter.
     pub async fn generate_api_token(
         &self,
         user_id: Uuid,
@@ -3935,7 +4534,13 @@ impl AuthService {
         expires_in_days: Option<i64>,
     ) -> Result<(String, Uuid)> {
         let minted = self
-            .generate_api_token_with_policy(user_id, name, scopes, expires_in_days)
+            .generate_api_token_with_policy(
+                user_id,
+                name,
+                scopes,
+                expires_in_days,
+                MintPresenter::UNBOUNDED,
+            )
             .await?;
         Ok((minted.token, minted.id))
     }
@@ -3948,14 +4553,18 @@ impl AuthService {
     /// It applies only to NEW mints — rows already in `api_tokens` are never
     /// retroactively expired (see `token_expiry_policy` module docs for the
     /// upgrade-safety rationale).
+    ///
+    /// The result is then capped at the presenting credential's expiry and
+    /// linked to the presenting API token (`presenter`, GHSA-756c-4f93-5cmr).
     pub async fn generate_api_token_with_policy(
         &self,
         user_id: Uuid,
         name: &str,
         scopes: Vec<String>,
         expires_in_days: Option<i64>,
+        presenter: MintPresenter,
     ) -> Result<MintedApiToken> {
-        self.generate_api_token_with_value(user_id, name, scopes, expires_in_days, None)
+        self.generate_api_token_with_value(user_id, name, scopes, expires_in_days, None, presenter)
             .await
     }
 
@@ -3969,6 +4578,7 @@ impl AuthService {
         scopes: Vec<String>,
         expires_in_days: Option<i64>,
         value: Option<String>,
+        presenter: MintPresenter,
     ) -> Result<MintedApiToken> {
         if scopes.len() > 50 {
             return Err(AppError::Validation("Too many scopes (max 50)".to_string()));
@@ -4049,53 +4659,217 @@ impl AuthService {
             let clamped = days.clamp(1, 3650); // Cap at ~10 years
             Utc::now() + Duration::days(clamped)
         });
+        // A token never outlives the credential that minted it
+        // (GHSA-756c-4f93-5cmr).
+        let expires_at = crate::services::token_expiry_policy::cap_api_token_expiry(
+            expires_at,
+            presenter.expires_at,
+        );
 
-        let record = sqlx::query!(
+        // The row records the presenting API token as its parent, and is
+        // written only while that parent is live. `FOR SHARE` holds the
+        // parent until this insert commits, so a concurrent revocation of the
+        // parent either comes first (no row is written) or waits and then
+        // finds this row as a child (`revoke_descendants`).
+        let id: Option<Uuid> = sqlx::query_scalar(
             r#"
-            INSERT INTO api_tokens (user_id, name, token_hash, token_prefix, scopes, expires_at)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            WITH parent AS (
+                SELECT id FROM api_tokens
+                WHERE id = $7 AND revoked_at IS NULL
+                  AND (expires_at IS NULL OR expires_at > NOW())
+                FOR SHARE
+            )
+            INSERT INTO api_tokens
+                (user_id, name, token_hash, token_prefix, scopes, expires_at, parent_token_id)
+            SELECT $1, $2, $3, $4, $5, $6, $7
+            WHERE $7::uuid IS NULL OR EXISTS (SELECT 1 FROM parent)
             RETURNING id
             "#,
-            user_id,
-            name,
-            token_hash,
-            prefix,
-            &scopes,
-            expires_at
         )
-        .fetch_one(&self.db)
+        .bind(user_id)
+        .bind(name)
+        .bind(&token_hash)
+        .bind(prefix)
+        .bind(&scopes)
+        .bind(expires_at)
+        .bind(presenter.parent_token_id)
+        .fetch_optional(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+        let Some(id) = id else {
+            return Err(AppError::Authentication(
+                "The API token presented for this request is no longer valid".to_string(),
+            ));
+        };
 
         Ok(MintedApiToken {
             token,
-            id: record.id,
+            id,
             expires_at,
             policy_applied: resolved.policy_applied,
         })
     }
 
-    /// Revoke an API token (soft-revoke: sets revoked_at instead of deleting).
+    /// The [`MintPresenter`] of an API-token mint by `user_id` presenting
+    /// `secret`, the credential the auth middleware authenticated the request
+    /// with (GHSA-756c-4f93-5cmr):
+    /// - an API token: its `expires_at` caps the new token, and it is
+    ///   recorded as the new token's parent;
+    /// - a JWT exchanged from an API token (`scopes: Some`, no refresh
+    ///   session): its `exp` caps the new token, with no parent;
+    /// - a JWT of an interactive session: unbounded. That is a login JWT
+    ///   (`scopes: None`), or a scoped JWT whose family has a live refresh
+    ///   session: the device grant mints a scoped pair and registers its
+    ///   refresh `jti` (`device::mint_device_tokens`), while an exchange
+    ///   never hands out or registers a refresh token.
+    ///
+    /// A credential that does not validate, or belongs to another user, is
+    /// refused, so a mint never goes ahead unbounded for a bounded credential.
+    pub async fn mint_presenter_for_credential(
+        &self,
+        secret: &str,
+        user_id: Uuid,
+    ) -> Result<MintPresenter> {
+        let unresolved = || {
+            AppError::Authentication(
+                "The credential presented for this request cannot mint an API token".to_string(),
+            )
+        };
+        if is_jwt_shape(secret) {
+            let claims = self
+                .validate_access_token(secret)
+                .map_err(|_| unresolved())?;
+            if claims.sub != user_id {
+                return Err(unresolved());
+            }
+            if claims.scopes.is_none() || self.is_refresh_session(&claims).await? {
+                return Ok(MintPresenter::UNBOUNDED);
+            }
+            let exp = DateTime::<Utc>::from_timestamp(claims.exp, 0).ok_or_else(unresolved)?;
+            return Ok(MintPresenter {
+                expires_at: Some(exp),
+                parent_token_id: None,
+            });
+        }
+        let validation = self.validate_api_token(secret).await?;
+        if validation.user.id != user_id {
+            return Err(unresolved());
+        }
+        Ok(MintPresenter {
+            expires_at: validation.expires_at,
+            parent_token_id: Some(validation.token_id),
+        })
+    }
+
+    /// Whether `claims` belong to a refresh session: their family has a live
+    /// row in `refresh_token_jti` (a login, the device grant, TOTP or CI
+    /// OIDC). A JWT exchanged from an API token never has one.
+    ///
+    /// Invariant: a refresh family registered with `scopes: Some` must come
+    /// from an interactive grant (today only the device grant). Registering
+    /// a family for a scoped credential derived from an API token would let
+    /// that token mint unbounded, unlinked tokens through its JWTs. See
+    /// [`AuthService::generate_registry_offline_token`], whose callers pass
+    /// `None` scopes (pinned by `every_request_api_token_mint_passes_its_presenter`).
+    async fn is_refresh_session(&self, claims: &Claims) -> Result<bool> {
+        let Some(family_id) = claims.family_id else {
+            return Ok(false);
+        };
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM refresh_token_jti \
+             WHERE user_id = $1 AND family_id = $2 AND revoked_at IS NULL)",
+        )
+        .bind(claims.sub)
+        .bind(family_id)
+        .fetch_one(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// Revoke an API token (soft-revoke: sets revoked_at instead of deleting),
+    /// and every token minted with it as the presenting credential
+    /// ([`revoke_descendants`], GHSA-756c-4f93-5cmr). The cascade's audit
+    /// rows name `user_id` as the actor; a request handler that revokes on
+    /// behalf of a caller uses [`AuthService::revoke_api_token_as`].
+    ///
+    /// A token of `user_id` that is already revoked is not an error: its
+    /// cascade runs again, so a revocation whose cascade failed partway (the
+    /// root committed, then a database error) is finished by retrying it. A
+    /// token that does not exist or belongs to another user is `NotFound`.
     pub async fn revoke_api_token(&self, token_id: Uuid, user_id: Uuid) -> Result<()> {
+        self.revoke_api_token_as(token_id, user_id, user_id, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`AuthService::revoke_api_token`] for a token owned by `owner`,
+    /// revoked by `actor` (the authenticated caller, who may be an
+    /// administrator or the creator of a repository token). The cascade's
+    /// audit rows name `actor`. Returns true when this call revoked the root,
+    /// false when it was already revoked and only the cascade ran.
+    ///
+    /// With `root_surface`, the root's own `API_TOKEN_REVOKED` row (actor
+    /// `actor`, that surface) is written here, once, by the call that
+    /// revokes the root, right after the root commits and before the
+    /// cascade. A cascade error after that point still returns `Err`, and
+    /// the retry it invites finds the root already revoked; written by the
+    /// handler after this returned, the row was lost on that path
+    /// (GHSA-756c-4f93-5cmr review round 3).
+    pub async fn revoke_api_token_as(
+        &self,
+        token_id: Uuid,
+        owner: Uuid,
+        actor: Uuid,
+        root_surface: Option<&'static str>,
+    ) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
         )
         .bind(token_id)
-        .bind(user_id)
+        .bind(owner)
         .execute(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        if result.rows_affected() == 0 {
-            return Err(AppError::NotFound("API token not found".to_string()));
+        let root_revoked = result.rows_affected() > 0;
+        if let (true, Some(surface)) = (root_revoked, root_surface) {
+            crate::services::audit_service::audit_fire_and_forget(
+                self.db.clone(),
+                crate::services::audit_service::api_token_audit_entry(
+                    crate::services::audit_service::AuditAction::ApiTokenRevoked,
+                    actor,
+                    token_id,
+                    None,
+                    surface,
+                ),
+            )
+            .await;
+        }
+        if !root_revoked {
+            let owned: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM api_tokens WHERE id = $1 AND user_id = $2)",
+            )
+            .bind(token_id)
+            .bind(owner)
+            .fetch_one(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+            if !owned {
+                return Err(AppError::NotFound("API token not found".to_string()));
+            }
         }
 
         // Immediately mark the token as revoked in the global in-memory set so
         // that any cached validation for this token is rejected without waiting
         // for the cache TTL to expire.
         mark_api_token_revoked(token_id);
+        // JWTs exchanged from this token carry its id as their family: refuse
+        // them on this replica now (other replicas within the family-check
+        // cache TTL, through `api_tokens.revoked_at`).
+        mark_session_family_revoked(token_id);
+        revoke_descendants(&self.db, vec![token_id], Some(actor), "parent_revoked").await?;
 
-        Ok(())
+        Ok(root_revoked)
     }
 
     /// Drop every cached API-token validation entry that belongs to `user_id`
@@ -4164,7 +4938,14 @@ impl AuthService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let tokens = self.generate_tokens_with_repo_scope(&user, allowed_repo_ids)?;
+        // SSO (OIDC, SAML, LDAP form) sign-in: an interactive session.
+        let tokens = self.generate_tokens_with_family_and_scope(
+            &user,
+            Uuid::new_v4(),
+            allowed_repo_ids,
+            None,
+            true,
+        )?;
         self.persist_refresh_jti_from_pair(&tokens, user.id).await?;
         Ok((user, tokens))
     }
@@ -4354,6 +5135,9 @@ impl AuthService {
         // self-invalidation guard). No floored-second watermark is needed.
         if privilege_changed {
             invalidate_user_tokens(user_id);
+            // API tokens carry `is_admin` in the validation cache, which the
+            // JWT watermark above does not reach.
+            invalidate_user_token_cache_entries(user_id);
         }
 
         Ok(())
@@ -4415,6 +5199,18 @@ impl AuthService {
         // federated principal may only be provisioned when auto-create is on;
         // otherwise the login is rejected rather than silently creating a user.
         guard_federated_provisioning(existing_user.is_some(), credentials.auto_create_users)?;
+
+        // What `is_admin` was before this sign-in rewrites it from the
+        // provider's mapping, to tell a real change from a repeat of the same
+        // value.
+        let was_admin: Option<bool> = match existing_user {
+            Some(existing_id) => sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+                .bind(existing_id)
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?,
+            None => None,
+        };
 
         let user = if let Some(existing_id) = existing_user {
             // Update existing user with latest information from provider.
@@ -4505,6 +5301,17 @@ impl AuthService {
                 }
             })?
         };
+
+        // The write above has already set `is_admin` from the provider's
+        // mapping, so `apply_role_mapping` sees no change of it and marks
+        // nothing when the role set is the same. Mark here, after that write,
+        // when it changed the value: this replica must not wait for the
+        // notification to stop serving a demoted administrator's cached API
+        // tokens. A sign-in that leaves `is_admin` as it was marks nothing, so
+        // an ordinary login costs the user's cached tokens nothing.
+        if federated_sign_in_changed_admin(was_admin, user.is_admin) {
+            invalidate_user_token_cache_entries(user.id);
+        }
 
         // Apply role mapping
         self.apply_role_mapping(user.id, &role_mapping).await?;
@@ -4730,6 +5537,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -4737,8 +5545,10 @@ impl AuthService {
             token_type: "totp_pending".to_string(),
             jti: Some(Uuid::new_v4()),
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         encode(&Header::default(), &claims, &self.encoding_key)
             .map_err(|e| AppError::Internal(format!("Token encoding failed: {}", e)))
@@ -4770,6 +5580,7 @@ impl AuthService {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: user.is_service_account,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -4777,8 +5588,10 @@ impl AuthService {
             token_type: TOTP_ENROLLMENT_TOKEN_TYPE.to_string(),
             jti: Some(Uuid::new_v4()),
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         encode(&Header::default(), &claims, &self.encoding_key)
             .map_err(|e| AppError::Internal(format!("Token encoding failed: {}", e)))
@@ -5284,6 +6097,7 @@ mod tests {
             scopes: vec!["read:artifacts".to_string()],
             allowed_repo_ids: AccessScope::from(None::<Vec<Uuid>>),
             expires_at,
+            token_id: uuid::Uuid::nil(),
         };
 
         let fresh = validation(None);
@@ -5898,7 +6712,10 @@ mod tests {
             upload_max_in_flight_per_principal: 64,
             rate_limit_enabled: true,
             rate_limit_auth_per_window: 120,
+            rate_limit_sso_per_window: 120,
             rate_limit_api_per_window: 5000,
+            rate_limit_registry_per_window: 100000,
+            rate_limit_registry_per_ip_per_window: 50000,
             rate_limit_search_per_window: 300,
             rate_limit_presign_per_window: 30,
 
@@ -5933,6 +6750,7 @@ mod tests {
             presigned_downloads_enabled: false,
             presigned_download_expiry_secs: 300,
             download_verify_checksums: true,
+            oci_presign_repair_check_interval_secs: 24 * 60 * 60,
             storage_scrub_interval_secs: 0,
             storage_scrub_max_objects: 500,
             storage_scrub_max_bytes: 2 << 30,
@@ -6017,6 +6835,7 @@ mod tests {
             scopes: vec!["*".to_string()],
             allowed_repo_ids: AccessScope::from(None::<Vec<Uuid>>),
             expires_at: None,
+            token_id: uuid::Uuid::nil(),
         };
         assert_eq!(unrestricted.allowed_repo_ids, AccessScope::Admin);
         assert!(unrestricted.allowed_repo_ids.grants(repo_a));
@@ -6029,6 +6848,7 @@ mod tests {
             scopes: vec!["read:artifacts".to_string()],
             allowed_repo_ids: AccessScope::from(Some(vec![repo_a])),
             expires_at: None,
+            token_id: uuid::Uuid::nil(),
         };
         assert_eq!(
             restricted.allowed_repo_ids,
@@ -6044,10 +6864,208 @@ mod tests {
             scopes: vec!["read:artifacts".to_string()],
             allowed_repo_ids: AccessScope::from(Some(Vec::<Uuid>::new())),
             expires_at: None,
+            token_id: uuid::Uuid::nil(),
         };
         assert_eq!(empty.allowed_repo_ids, AccessScope::Restricted(vec![]));
         assert!(!empty.allowed_repo_ids.grants(repo_a));
         assert!(!empty.allowed_repo_ids.grants(repo_b));
+    }
+
+    /// A change of `users.is_admin` is broadcast on the cache-invalidation
+    /// channel, whoever writes it, so every replica drops the user's cached
+    /// API-token validations. Before migration 472 only deactivation and
+    /// delete were, and a demoted admin's API tokens stayed admin on the other
+    /// replicas for the cache lifetime.
+    #[tokio::test]
+    async fn admin_change_is_broadcast_for_api_token_caches() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _uname) = tdh::create_user(&pool).await;
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+            .await
+            .expect("listener");
+        listener
+            .listen("ak_cache_invalidation_v1")
+            .await
+            .expect("listen");
+        async fn heard(
+            listener: &mut sqlx::postgres::PgListener,
+            user_id: Uuid,
+            wait_ms: u64,
+        ) -> bool {
+            let needle = user_id.to_string();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+            while let Ok(Ok(n)) = tokio::time::timeout_at(deadline, listener.recv()).await {
+                if n.payload().contains(&needle)
+                    && n.payload().contains("user_api_tokens_invalidated")
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        let set_admin = |value: bool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query("UPDATE users SET is_admin = $2, updated_at = NOW() WHERE id = $1")
+                    .bind(user_id)
+                    .bind(value)
+                    .execute(&pool)
+                    .await
+                    .expect("update is_admin");
+            }
+        };
+
+        set_admin(true).await;
+        let promoted = heard(&mut listener, user_id, 3000).await;
+        set_admin(false).await;
+        let demoted = heard(&mut listener, user_id, 3000).await;
+        // Re-applying the same value is not a change and stays silent.
+        set_admin(false).await;
+        let unchanged = heard(&mut listener, user_id, 300).await;
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        assert!(promoted, "a promotion must be broadcast");
+        assert!(demoted, "a demotion must be broadcast");
+        assert!(!unchanged, "an unchanged is_admin must not be broadcast");
+    }
+
+    /// A demotion reaches API tokens already cached as admin, through each of
+    /// the ways it arrives: the cross-replica notification (modelled by the
+    /// listener's call), and an SSO role sync on the same replica.
+    #[tokio::test]
+    async fn demoted_admin_api_token_is_not_served_from_cache() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _uname) = tdh::create_user(&pool).await;
+        let promote = || async {
+            sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+                .bind(user_id)
+                .execute(&pool)
+                .await
+                .expect("promote");
+            invalidate_user_token_cache_entries(user_id);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        let svc = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let (token, _token_id) = svc
+            .generate_api_token(user_id, "demotion", vec!["admin".to_string()], None)
+            .await
+            .expect("mint API token");
+
+        // 1) A validation that read the user before the demotion committed,
+        //    followed by the invalidation that arrives after the commit.
+        promote().await;
+        let racing = svc.validate_api_token(&token).await.expect("validates");
+        assert!(racing.user.is_admin, "premise: cached as admin");
+        sqlx::query("UPDATE users SET is_admin = false WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("demote");
+        invalidate_user_token_cache_entries(user_id);
+        let after_notify = svc.validate_api_token(&token).await.expect("validates");
+
+        // 2) SSO role sync demotes on this replica.
+        promote().await;
+        let cached = svc.validate_api_token(&token).await.expect("validates");
+        assert!(cached.user.is_admin, "premise: cached as admin");
+        svc.apply_role_mapping(
+            user_id,
+            &RoleMapping {
+                is_admin: Some(false),
+                roles: vec![],
+            },
+        )
+        .await
+        .expect("role sync");
+        let after_role_sync = svc.validate_api_token(&token).await.expect("validates");
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        assert!(
+            !after_notify.user.is_admin,
+            "the demoted user stays active, so the token still validates, without admin"
+        );
+        assert!(
+            !after_role_sync.user.is_admin,
+            "an SSO demotion must drop the cached admin validation"
+        );
+    }
+
+    /// An entry dated at or before the user's last invalidation is not an
+    /// error: the token is validated against the database again. A user who
+    /// was only demoted (or whose update failed after the pre-mark) keeps
+    /// working; a deactivated one is refused by the query itself.
+    #[tokio::test]
+    async fn invalidated_cache_entry_falls_back_to_the_database() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _uname) = tdh::create_user(&pool).await;
+        let svc = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let (token, _token_id) = svc
+            .generate_api_token(
+                user_id,
+                "fallback",
+                vec!["read:artifacts".to_string()],
+                None,
+            )
+            .await
+            .expect("mint API token");
+        svc.validate_api_token(&token).await.expect("cached");
+        // Date the invalidation after the entry without dropping the entry,
+        // which is what a validation in flight during the change leaves.
+        if let Ok(mut map) = api_token_user_invalidation_map().write() {
+            map.insert(user_id, Instant::now());
+        }
+        let still_active = svc.validate_api_token(&token).await;
+
+        sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("deactivate");
+        if let Ok(mut map) = api_token_user_invalidation_map().write() {
+            map.insert(user_id, Instant::now());
+        }
+        let deactivated = svc.validate_api_token(&token).await;
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        assert!(
+            still_active.is_ok(),
+            "an active user is re-validated, not refused"
+        );
+        assert!(deactivated.is_err(), "a deactivated user is refused");
+    }
+
+    /// A federated sign-in marks the user's cached API tokens only when it
+    /// changed `is_admin`: not for a new account, and not when the provider
+    /// repeats the value the account already has.
+    #[test]
+    fn federated_sign_in_marks_only_a_change_of_admin() {
+        assert!(federated_sign_in_changed_admin(Some(true), false));
+        assert!(federated_sign_in_changed_admin(Some(false), true));
+        assert!(!federated_sign_in_changed_admin(Some(true), true));
+        assert!(!federated_sign_in_changed_admin(Some(false), false));
+        assert!(!federated_sign_in_changed_admin(None, true));
+        assert!(!federated_sign_in_changed_admin(None, false));
     }
 
     /// #4228: deleting repositories must only ever NARROW a restricted
@@ -6291,6 +7309,65 @@ mod tests {
         );
     }
 
+    /// A credential exchange mints a pair in a family of its own and records
+    /// the credential at the root of the chain as `root_family_id`; an
+    /// exchange of that JWT keeps the root. Either family being revoked
+    /// refuses the JWT (GHSA-r977-7gg9-r3gc).
+    #[tokio::test]
+    async fn exchange_tokens_get_their_own_family_and_keep_the_root() {
+        let auth = make_lazy_auth_service();
+        let user = make_test_user();
+        let root = Uuid::new_v4();
+        let first = auth
+            .generate_exchange_tokens(&user, None, None, None, Some(root))
+            .expect("exchange");
+        let j1 = auth.validate_access_token(&first.access_token).expect("J1");
+        let refresh = auth
+            .decode_token(&first.refresh_token)
+            .expect("refresh")
+            .claims;
+        assert_eq!(j1.root_family_id, Some(root));
+        assert_eq!(refresh.root_family_id, Some(root));
+        assert!(j1.family_id.is_some_and(|f| f != root));
+        assert_eq!(j1.exchange_root(), Some(root));
+
+        let second = auth
+            .generate_exchange_tokens(&user, None, None, None, j1.exchange_root())
+            .expect("exchange of J1");
+        let j2 = auth
+            .validate_access_token(&second.access_token)
+            .expect("J2");
+        assert_eq!(j2.root_family_id, Some(root), "the root is kept");
+        assert_ne!(
+            j2.family_id, j1.family_id,
+            "each exchange has its own family"
+        );
+
+        // Signing out J1's own family ends J1 only.
+        mark_session_family_revoked(j1.family_id.unwrap());
+        assert!(auth.validate_access_token(&first.access_token).is_err());
+        assert!(auth.validate_access_token(&second.access_token).is_ok());
+        // Revoking the root ends both.
+        mark_session_family_revoked(root);
+        assert!(auth.validate_access_token(&second.access_token).is_err());
+
+        // A session JWT roots an exchange in its own family; a password
+        // (no root) roots none.
+        let session = auth
+            .validate_access_token(&auth.generate_tokens(&user).unwrap().access_token)
+            .unwrap();
+        assert_eq!(session.root_family_id, None);
+        assert_eq!(session.exchange_root(), session.family_id);
+        let from_password = auth
+            .generate_exchange_tokens(&user, None, None, None, None)
+            .unwrap();
+        let claims = auth
+            .validate_access_token(&from_password.access_token)
+            .unwrap();
+        assert_eq!(claims.root_family_id, None);
+        assert_eq!(claims.session_families().count(), 1);
+    }
+
     #[test]
     fn test_generate_tokens_and_validate_access_token() {
         let config = make_test_config();
@@ -6308,6 +7385,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6315,8 +7393,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
 
         let refresh_claims = Claims {
@@ -6324,6 +7404,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6331,8 +7412,10 @@ mod tests {
             token_type: "refresh".to_string(),
             jti: Some(Uuid::new_v4()),
             family_id: Some(Uuid::new_v4()),
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
 
         let access_token = encode(&Header::default(), &access_claims, &encoding_key).unwrap();
@@ -6496,6 +7579,7 @@ mod tests {
             username: "user".to_string(),
             email: "user@test.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6503,8 +7587,10 @@ mod tests {
             token_type: "refresh".to_string(),
             jti: Some(Uuid::new_v4()),
             family_id: Some(Uuid::new_v4()),
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
 
         let token = encode(&Header::default(), &refresh_claims, &encoding_key).unwrap();
@@ -6529,6 +7615,7 @@ mod tests {
             username: "expired".to_string(),
             email: "expired@test.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: (now - Duration::hours(2)).timestamp(),
             iat_ms: None,
@@ -6536,8 +7623,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
 
         let token = encode(&Header::default(), &claims, &encoding_key).unwrap();
@@ -6563,6 +7652,7 @@ mod tests {
                 username: "leeway".to_string(),
                 email: "leeway@test.com".to_string(),
                 is_admin: false,
+                is_service_account: false,
                 allowed_repo_ids: None,
                 iat: (now - Duration::minutes(5)).timestamp(),
                 iat_ms: None,
@@ -6570,8 +7660,10 @@ mod tests {
                 token_type: "access".to_string(),
                 jti: None,
                 family_id: None,
+                root_family_id: None,
                 scan_pull_repo: None,
                 scopes: None,
+                session: false,
             };
             encode(&Header::default(), &claims, &encoding_key).unwrap()
         };
@@ -6597,6 +7689,7 @@ mod tests {
             username: "user".to_string(),
             email: "u@t.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: None,
@@ -6604,8 +7697,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
 
         let token = encode(&Header::default(), &claims, &encoding_key).unwrap();
@@ -6625,6 +7720,7 @@ mod tests {
             username: "test".to_string(),
             email: "test@x.com".to_string(),
             is_admin: true,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -6632,8 +7728,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
 
         let json = serde_json::to_string(&claims).unwrap();
@@ -6655,6 +7753,7 @@ mod tests {
             username: "u".to_string(),
             email: "u@x.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -6662,8 +7761,10 @@ mod tests {
             token_type: "refresh".to_string(),
             jti: Some(jti),
             family_id: Some(family),
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         let json = serde_json::to_string(&claims).unwrap();
         assert!(json.contains("jti"));
@@ -7294,6 +8395,7 @@ mod tests {
                 scopes,
                 allowed_repo_ids: AccessScope::Admin,
                 expires_at: None,
+                token_id: uuid::Uuid::nil(),
             },
             token_id: Uuid::nil(),
             expires_at: None,
@@ -7425,6 +8527,7 @@ mod tests {
                 scopes: vec![],
                 allowed_repo_ids: AccessScope::Admin,
                 expires_at: None,
+                token_id: uuid::Uuid::nil(),
             },
             token_id: Uuid::new_v4(),
             expires_at: Some(past),
@@ -7464,6 +8567,7 @@ mod tests {
                 scopes: vec![],
                 allowed_repo_ids: AccessScope::Admin,
                 expires_at: None,
+                token_id: uuid::Uuid::nil(),
             },
             token_id: Uuid::new_v4(),
             expires_at: Some(future),
@@ -7640,7 +8744,7 @@ mod tests {
     /// `validate_access_token_async` end-to-end. Since the async validator now
     /// re-stamps `is_admin` from the live `users` row (the admin-authz fix), the
     /// subject must be a real active DB row; an invalid/lazy pool would fail the
-    /// `fetch_live_is_admin` read. Inserts an active NON-admin user with the
+    /// `fetch_live_user_authz` read. Inserts an active NON-admin user with the
     /// given `user_id` (matching `make_test_user`'s default `is_admin = false`)
     /// and backdated watermarks so the credential-change check starts permissive
     /// and the *invalidation ordering* under test is the only discriminator.
@@ -7701,6 +8805,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat,
             iat_ms: Some(iat_ms),
@@ -7708,8 +8813,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         encode(
             &Header::default(),
@@ -8002,6 +9109,7 @@ mod tests {
             username: user.username.clone(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: iat_sec,
             iat_ms: None,
@@ -8009,8 +9117,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         // The fallback is exactly `iat * 1000`.
         assert_eq!(legacy.effective_iat_ms(), iat_sec.saturating_mul(1000));
@@ -8300,6 +9410,7 @@ mod tests {
                     scopes: vec![],
                     allowed_repo_ids: AccessScope::Admin,
                     expires_at: None,
+                    token_id: uuid::Uuid::nil(),
                 },
                 token_id: Uuid::new_v4(),
                 expires_at: None,
@@ -8400,6 +9511,7 @@ mod tests {
                     scopes: vec![],
                     allowed_repo_ids: AccessScope::Admin,
                     expires_at: None,
+                    token_id: uuid::Uuid::nil(),
                 },
                 token_id: Uuid::new_v4(),
                 expires_at: None,
@@ -8494,6 +9606,7 @@ mod tests {
             username: "attacker".to_string(),
             email: "evil@test.com".to_string(),
             is_admin: true,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: Utc::now().timestamp(),
             iat_ms: None,
@@ -8501,8 +9614,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         let payload_json = serde_json::to_vec(&claims).unwrap();
         let payload_b64 = {
@@ -8537,6 +9652,28 @@ mod tests {
         let now = Utc::now();
         let locked_until = now - Duration::minutes(1);
         assert!(!AuthService::is_account_locked(Some(locked_until), now));
+    }
+
+    /// GHSA-xr4h-42j7-f7g9: the second-factor budget follows the account
+    /// lockout threshold, and stays on when that is 0 (password lockout off).
+    #[test]
+    fn totp_failure_threshold_follows_the_lockout_threshold_and_never_turns_off() {
+        assert_eq!(totp_failure_threshold(5), 5);
+        assert_eq!(totp_failure_threshold(1), 1);
+        assert_eq!(totp_failure_threshold(10), 10);
+        assert_eq!(totp_failure_threshold(0), DEFAULT_TOTP_FAILURE_THRESHOLD);
+        // Review: a raised password threshold does not loosen the budget.
+        assert_eq!(totp_failure_threshold(12), MAX_TOTP_FAILURE_THRESHOLD);
+        assert_eq!(totp_failure_threshold(u32::MAX), MAX_TOTP_FAILURE_THRESHOLD);
+    }
+
+    /// Review: the second-factor lock duration cannot overflow the interval.
+    #[test]
+    fn totp_lock_minutes_are_clamped() {
+        assert_eq!(totp_lock_minutes(30), 30);
+        assert_eq!(totp_lock_minutes(0), 1);
+        assert_eq!(totp_lock_minutes(-5), 1);
+        assert_eq!(totp_lock_minutes(i64::MAX), MAX_TOTP_LOCK_MINUTES);
     }
 
     #[test]
@@ -9774,6 +10911,7 @@ mod tests {
             username: "forged".to_string(),
             email: "forged@test.local".to_string(),
             is_admin: claim_is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -9781,8 +10919,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         encode(
             &Header::default(),
@@ -9905,7 +11045,7 @@ mod tests {
         let cfg = make_test_config();
         let svc = AuthService::new(pool.clone(), cfg.clone());
 
-        // An inactive user. fetch_live_is_admin returns None (no active row),
+        // An inactive user. fetch_live_user_authz returns None (no active row),
         // so validation must FAIL — never silently grant (or even authenticate).
         let username = format!("restamp_inactive_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = Uuid::new_v4();
@@ -9942,7 +11082,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fetch_live_is_admin_reads_db_role() {
+    async fn test_fetch_live_user_authz_reads_db_flags() {
         let url = match std::env::var("DATABASE_URL") {
             Ok(v) => v,
             Err(_) => return,
@@ -9952,17 +11092,43 @@ mod tests {
             Err(_) => return,
         };
 
-        // Non-admin active user => Some(false).
+        // Non-admin, non-service-account active user.
         let username = format!("fla_low_{}", &Uuid::new_v4().to_string()[..8]);
         let low_id = insert_test_user(&pool, &username).await;
         assert_eq!(
-            fetch_live_is_admin(&pool, low_id).await.expect("query ok"),
-            Some(false)
+            fetch_live_user_authz(&pool, low_id)
+                .await
+                .expect("query ok"),
+            Some(LiveUserAuthz {
+                is_admin: false,
+                is_service_account: false,
+                must_change_password: false,
+            })
+        );
+
+        // Both flags come from the live row, not from any token claim.
+        sqlx::query(
+            "UPDATE users SET is_admin = true, is_service_account = true, \
+             must_change_password = true WHERE id = $1",
+        )
+        .bind(low_id)
+        .execute(&pool)
+        .await
+        .expect("promote test user");
+        assert_eq!(
+            fetch_live_user_authz(&pool, low_id)
+                .await
+                .expect("query ok"),
+            Some(LiveUserAuthz {
+                is_admin: true,
+                is_service_account: true,
+                must_change_password: true,
+            })
         );
 
         // Unknown subject => None.
         assert_eq!(
-            fetch_live_is_admin(&pool, Uuid::new_v4())
+            fetch_live_user_authz(&pool, Uuid::new_v4())
                 .await
                 .expect("query ok"),
             None
@@ -11680,7 +12846,7 @@ mod tests {
     /// Meta-test: assert that `validate_access_token_async` re-stamps `is_admin`
     /// from the live DB role. Admin authorization MUST derive from
     /// `users.is_admin`, not the client-supplied JWT claim. A future refactor
-    /// that drops the `fetch_live_is_admin` re-stamp would silently reopen the
+    /// that drops the `fetch_live_user_authz` re-stamp would silently reopen the
     /// "forged is_admin=true for a real low-priv subject grants admin" gap.
     ///
     /// Implemented as a source-text search (mirroring
@@ -11689,30 +12855,57 @@ mod tests {
     /// to observe.
     #[test]
     fn test_validate_async_restamps_is_admin_from_db() {
+        /// The body of the `fn` whose signature starts with `signature`, up to
+        /// its closing brace at four-space indentation (rustfmt layout). The
+        /// checks below are scoped to it so a match elsewhere in the file (the
+        /// helper's own definition, a comment, this test) cannot satisfy them.
+        fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
+            let start = src
+                .find(signature)
+                .unwrap_or_else(|| panic!("`{signature}` not found"));
+            let len = src[start..]
+                .find("\n    }\n")
+                .unwrap_or_else(|| panic!("end of `{signature}` not found"));
+            &src[start..start + len]
+        }
+
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
         let path = std::path::Path::new(manifest_dir).join("src/services/auth_service.rs");
         let src = std::fs::read_to_string(&path).expect("read auth_service.rs");
+        // `validate_access_token_async` delegates to `validate_access_token_live`.
+        let validator = fn_body(&src, "pub(crate) async fn validate_access_token_live(");
 
-        // The validator must call the live-role helper.
+        // The validator must call the live-authz helper.
         assert!(
-            src.contains("fetch_live_is_admin"),
-            "validate_access_token_async MUST consult fetch_live_is_admin so \
+            validator.contains("fetch_live_user_authz("),
+            "validate_access_token_async MUST consult fetch_live_user_authz so \
              admin authorization derives from the DB role, not the JWT claim."
         );
         // And it must assign the result back onto the claims (the re-stamp).
         assert!(
-            src.contains("token_data.claims.is_admin = "),
+            validator.contains("token_data.claims.is_admin = authz.is_admin;"),
             "validate_access_token_async MUST overwrite token_data.claims.is_admin \
              with the live DB role; do not return the client-supplied claim."
+        );
+        assert!(
+            validator.contains("token_data.claims.is_service_account = authz.is_service_account;"),
+            "validate_access_token_async MUST overwrite is_service_account with the \
+             live DB flag; the rate-limit exemption reads it (#6401)."
         );
 
         // The gRPC interceptor must do the same when a DB pool is wired.
         let grpc_path = std::path::Path::new(manifest_dir).join("src/grpc/auth_interceptor.rs");
         let grpc = std::fs::read_to_string(&grpc_path).expect("read auth_interceptor.rs");
+        let intercept = fn_body(&grpc, "pub fn intercept(");
         assert!(
-            grpc.contains("fetch_live_is_admin"),
+            intercept.contains("fetch_live_user_authz("),
             "the gRPC interceptor MUST re-stamp is_admin from the DB role before \
              the require_admin gate when a DB pool is present."
+        );
+        assert!(
+            intercept.contains("token_data.claims.is_admin = authz.is_admin;"),
+            "the gRPC interceptor MUST overwrite token_data.claims.is_admin with \
+             the live DB role before the require_admin gate."
         );
     }
 
@@ -11723,6 +12916,779 @@ mod tests {
     // Postgres before `cargo test --lib`). Serialized on the shared
     // `system_settings` policy row via `token_policy_serial_lock`.
     // -----------------------------------------------------------------------
+
+    /// Every API-token mint a request reaches is bounded by the request's
+    /// presenter (GHSA-756c-4f93-5cmr). The type does most of the work:
+    /// `MintPresenter` has private fields and no `Default`, so outside this
+    /// module only [`AuthService::mint_presenter_for_credential`] (bounded,
+    /// from a validated credential) and [`MintPresenter::interactive_session`]
+    /// (unbounded) build one. This test pins the rest, over all production
+    /// code under `src` (test modules and `*_tests.rs` files skipped):
+    /// - `interactive_session` is reached (called, by UFCS or as a function
+    ///   pointer) exactly once, inside `middleware::auth::mint_presenter`,
+    ///   after its session check;
+    /// - the unbounded `generate_api_token` is reached, in any form, only
+    ///   for the image build's push token;
+    /// - every `generate_registry_offline_token` call passes `None` scopes,
+    ///   so no scoped credential registers a refresh family that
+    ///   `is_refresh_session` would take for an interactive session;
+    /// - `MintPresenter` still derives no `Default`.
+    ///
+    /// It cannot pass vacuously: renamed items fail the first checks, and
+    /// fewer presenter-taking mint calls than the five handlers of today
+    /// fail the count.
+    #[test]
+    fn every_request_api_token_mint_passes_its_presenter() {
+        const BOUNDED: [&str; 2] = [
+            ".generate_api_token_with_policy(",
+            ".generate_api_token_with_value(",
+        ];
+        const KNOWN_HANDLER_SITES: usize = 5;
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let this = std::fs::read_to_string(manifest.join("src/services/auth_service.rs"))
+            .expect("read auth_service.rs");
+        for item in [
+            "pub async fn generate_api_token(",
+            "pub async fn generate_api_token_with_policy(",
+            "pub async fn generate_api_token_with_value(",
+            "pub async fn mint_presenter_for_credential(",
+            "pub fn interactive_session() -> Self",
+        ] {
+            assert!(this.contains(item), "{item} renamed");
+        }
+        let derive = this
+            .lines()
+            .take_while(|l| !l.starts_with("pub struct MintPresenter"))
+            .last()
+            .expect("MintPresenter derive");
+        assert!(
+            derive.starts_with("#[derive(") && !derive.contains("Default"),
+            "MintPresenter must not derive Default: {derive}"
+        );
+
+        // The lines of `src` outside `#[cfg(test)] mod ... { }` blocks.
+        fn production_lines(src: &str) -> Vec<(usize, &str)> {
+            let lines: Vec<&str> = src.lines().collect();
+            let (mut out, mut i, mut skip_to) = (Vec::new(), 0, None::<String>);
+            while i < lines.len() {
+                let line = lines[i];
+                if let Some(end) = &skip_to {
+                    if line == end {
+                        skip_to = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if line.trim() == "#[cfg(test)]" {
+                    let mut j = i + 1;
+                    while j < lines.len() && lines[j].trim().starts_with("#[") {
+                        j += 1;
+                    }
+                    if let Some(next) = lines.get(j) {
+                        let t = next.trim();
+                        let t = t
+                            .strip_prefix("pub(crate) ")
+                            .or_else(|| t.strip_prefix("pub "))
+                            .unwrap_or(t);
+                        if t.starts_with("mod ") && t.ends_with('{') {
+                            let indent = &next[..next.len() - next.trim_start().len()];
+                            skip_to = Some(format!("{indent}}}"));
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+                out.push((i + 1, line));
+                i += 1;
+            }
+            out
+        }
+
+        // The name of the column-0 `fn` a line declares, if any.
+        fn top_level_fn(line: &str) -> Option<&str> {
+            let rest = line
+                .strip_prefix("pub(crate) ")
+                .or_else(|| line.strip_prefix("pub "))
+                .unwrap_or(line);
+            let rest = rest.strip_prefix("async ").unwrap_or(rest);
+            let rest = rest.strip_prefix("fn ")?;
+            rest.split(['(', '<']).next()
+        }
+        // `ident` appears as a whole identifier (not a prefix of a longer one).
+        fn has_ident(code: &str, ident: &str) -> bool {
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            code.match_indices(ident).any(|(i, _)| {
+                !code[..i].chars().next_back().is_some_and(word)
+                    && !code[i + ident.len()..].chars().next().is_some_and(word)
+            })
+        }
+
+        let mut stack = vec![manifest.join("src")];
+        let (mut handler_sites, mut bad) = (Vec::new(), Vec::new());
+        let mut session_sites: Vec<String> = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !name.ends_with(".rs")
+                    || name.ends_with("_tests.rs")
+                    || name == "tests.rs"
+                    || name == "test_db_helpers.rs"
+                {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path).expect("read source");
+                let mut current_fn = "";
+                for (n, line) in production_lines(&src) {
+                    let code = line.trim_start();
+                    if code.starts_with("//") {
+                        continue;
+                    }
+                    let at = format!("{}:{n}", path.display());
+                    if let Some(name) = top_level_fn(line) {
+                        current_fn = name;
+                    }
+                    // Any path to it: a call, UFCS or a function pointer.
+                    if code.contains("::interactive_session") {
+                        if path.ends_with("api/middleware/auth.rs")
+                            && current_fn == "mint_presenter"
+                        {
+                            session_sites.push(at.clone());
+                        } else {
+                            bad.push(format!("{at}: unbounded interactive_session presenter"));
+                        }
+                    }
+                    // Method call, `AuthService::generate_api_token(` or a
+                    // function pointer; the definition itself is exempt.
+                    if has_ident(code, "generate_api_token")
+                        && !code.contains("fn generate_api_token(")
+                        && !path.ends_with("services/image_build_service.rs")
+                    {
+                        bad.push(format!("{at}: unbounded generate_api_token"));
+                    }
+                    // A registry offline token registers a refresh family, which
+                    // `is_refresh_session` treats as an interactive session; it
+                    // must never carry an API token's (or any) scopes.
+                    if let Some(call) = code.split("generate_registry_offline_token(").nth(1) {
+                        if !code.contains("fn generate_registry_offline_token(") {
+                            let args = call.split(')').next().unwrap_or("");
+                            if !call.contains(')')
+                                || args.rsplit(',').next().map(str::trim) != Some("None")
+                            {
+                                bad.push(format!(
+                                    "{at}: generate_registry_offline_token must pass `None` scopes, on one line"
+                                ));
+                            }
+                        }
+                    }
+                    if BOUNDED.iter().any(|m| code.contains(m))
+                        && !path.ends_with("services/auth_service.rs")
+                    {
+                        handler_sites.push(at);
+                    }
+                }
+            }
+        }
+        assert!(
+            handler_sites.len() >= KNOWN_HANDLER_SITES,
+            "mint call sites: {handler_sites:?}"
+        );
+        assert_eq!(
+            session_sites.len(),
+            1,
+            "MintPresenter::interactive_session must be reached exactly once, \
+             inside middleware::auth::mint_presenter: {session_sites:?}"
+        );
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// A cascade pass is retried on a deadlock or serialization failure and
+    /// on nothing else (GHSA-756c-4f93-5cmr).
+    #[test]
+    fn cascade_retry_codes_are_deadlock_and_serialization_failure() {
+        assert!(is_retryable_cascade_code(Some("40P01")));
+        assert!(is_retryable_cascade_code(Some("40001")));
+        assert!(!is_retryable_cascade_code(Some("23505")));
+        assert!(!is_retryable_cascade_code(None));
+    }
+
+    /// The mint choke-point caps at the presenter's expiry, records the
+    /// presenting token as the parent, refuses a parent that is no longer
+    /// live, and a revocation reaches every generation (GHSA-756c-4f93-5cmr).
+    #[tokio::test]
+    async fn api_token_mint_is_bounded_by_its_presenter() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _guard = tdh::token_policy_serial_lock().await;
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let svc = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let scopes = || vec!["read:artifacts".to_string()];
+        let mint = |presenter: MintPresenter, days: Option<i64>| {
+            let svc = &svc;
+            async move {
+                svc.generate_api_token_with_policy(user_id, "child", scopes(), days, presenter)
+                    .await
+            }
+        };
+        let parent_of = |id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Option<Uuid>>(
+                    "SELECT parent_token_id FROM api_tokens WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("read parent")
+            }
+        };
+
+        let root = mint(MintPresenter::UNBOUNDED, None).await.expect("root");
+        assert_eq!(root.expires_at, None);
+        assert_eq!(parent_of(root.id).await, None);
+
+        let cap = Utc::now() + Duration::hours(1);
+        let child = mint(
+            MintPresenter {
+                expires_at: Some(cap),
+                parent_token_id: Some(root.id),
+            },
+            Some(30),
+        )
+        .await
+        .expect("child");
+        assert_eq!(child.expires_at, Some(cap), "capped at the presenter");
+        assert_eq!(parent_of(child.id).await, Some(root.id));
+        let grandchild = mint(
+            MintPresenter {
+                expires_at: Some(cap),
+                parent_token_id: Some(child.id),
+            },
+            None,
+        )
+        .await
+        .expect("grandchild");
+        assert_eq!(grandchild.expires_at, Some(cap));
+
+        svc.revoke_api_token(root.id, user_id)
+            .await
+            .expect("revoke root");
+        let live: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM api_tokens WHERE id = ANY($1) AND revoked_at IS NULL",
+        )
+        .bind(vec![root.id, child.id, grandchild.id])
+        .fetch_one(&pool)
+        .await
+        .expect("count live");
+        assert_eq!(live, 0, "the revocation reaches every generation");
+        assert!(is_api_token_revoked_in_cache(grandchild.id));
+
+        // A parent revoked (or expired) since the request was authenticated
+        // mints nothing.
+        let refused = mint(
+            MintPresenter {
+                expires_at: None,
+                parent_token_id: Some(root.id),
+            },
+            None,
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(AppError::Authentication(_))),
+            "{refused:?}"
+        );
+        let expired = mint(MintPresenter::UNBOUNDED, None)
+            .await
+            .expect("second root");
+        sqlx::query("UPDATE api_tokens SET expires_at = NOW() - interval '1 second' WHERE id = $1")
+            .bind(expired.id)
+            .execute(&pool)
+            .await
+            .expect("expire");
+        let refused = mint(
+            MintPresenter {
+                expires_at: None,
+                parent_token_id: Some(expired.id),
+            },
+            None,
+        )
+        .await;
+        assert!(matches!(refused, Err(AppError::Authentication(_))));
+
+        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+    }
+
+    /// A revocation reaches every generation, however deep the chain: no
+    /// fixed generation limit a holder of a stolen token could out-mint
+    /// (GHSA-756c-4f93-5cmr review).
+    #[tokio::test]
+    async fn revocation_reaches_a_chain_deeper_than_any_fixed_limit() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let svc = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let scopes = || vec!["read:artifacts".to_string()];
+
+        let root = svc
+            .generate_api_token(user_id, "root", scopes(), None)
+            .await
+            .expect("root")
+            .1;
+        let mut chain = vec![root];
+        for _ in 0..66 {
+            let parent = *chain.last().unwrap();
+            let child = svc
+                .generate_api_token_with_policy(
+                    user_id,
+                    "child",
+                    scopes(),
+                    None,
+                    MintPresenter {
+                        expires_at: None,
+                        parent_token_id: Some(parent),
+                    },
+                )
+                .await
+                .expect("child");
+            chain.push(child.id);
+        }
+
+        svc.revoke_api_token(root, user_id)
+            .await
+            .expect("revoke root");
+        let live: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM api_tokens WHERE id = ANY($1) AND revoked_at IS NULL",
+        )
+        .bind(&chain)
+        .fetch_all(&pool)
+        .await
+        .expect("live");
+        let depths: Vec<usize> = live
+            .iter()
+            .filter_map(|id| chain.iter().position(|c| c == id))
+            .collect();
+
+        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        assert!(
+            depths.is_empty(),
+            "generations still live after revoking the root of a chain of 66: {depths:?}"
+        );
+    }
+
+    /// A cascade that did not finish (the root's revocation committed, the
+    /// cascade failed) is finished by revoking the root again, through either
+    /// revocation path, instead of the retry answering 404 with the children
+    /// still live (GHSA-756c-4f93-5cmr review).
+    #[tokio::test]
+    async fn revoking_an_already_revoked_token_finishes_its_cascade() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let config = Arc::new(Config::test_config());
+        let svc = AuthService::new(pool.clone(), config.clone());
+        let scopes = || vec!["read:artifacts".to_string()];
+        let child_of = |parent: Uuid| {
+            let svc = &svc;
+            async move {
+                svc.generate_api_token_with_policy(
+                    user_id,
+                    "child",
+                    scopes(),
+                    None,
+                    MintPresenter {
+                        expires_at: None,
+                        parent_token_id: Some(parent),
+                    },
+                )
+                .await
+                .expect("child")
+                .id
+            }
+        };
+        // The interrupted cascade: the root's own revocation committed, its
+        // descendants were never reached.
+        let interrupt = |root: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query("UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1")
+                    .bind(root)
+                    .execute(&pool)
+                    .await
+                    .expect("revoke the root alone");
+            }
+        };
+        let live = |ids: Vec<Uuid>| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM api_tokens WHERE id = ANY($1) AND revoked_at IS NULL",
+                )
+                .bind(ids)
+                .fetch_one(&pool)
+                .await
+                .expect("count live")
+            }
+        };
+
+        let root = svc
+            .generate_api_token(user_id, "root", scopes(), None)
+            .await
+            .expect("root")
+            .1;
+        let child = child_of(root).await;
+        let grandchild = child_of(child).await;
+        interrupt(root).await;
+        let retried = svc.revoke_api_token(root, user_id).await;
+        let after_retry = live(vec![child, grandchild]).await;
+
+        let root2 = svc
+            .generate_api_token(user_id, "root2", scopes(), None)
+            .await
+            .expect("root2")
+            .1;
+        let child2 = child_of(root2).await;
+        interrupt(root2).await;
+        let all = crate::services::token_service::TokenService::new(pool.clone(), config)
+            .revoke_all_tokens(user_id)
+            .await;
+        let after_all = live(vec![child2]).await;
+
+        // A token of someone else is still 404, already revoked or not.
+        let (other, _) = tdh::create_user(&pool).await;
+        let foreign = svc.revoke_api_token(root, other).await;
+
+        for u in [user_id, other] {
+            let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+                .bind(u)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(u)
+                .execute(&pool)
+                .await;
+        }
+        assert!(retried.is_ok(), "retrying the revocation: {retried:?}");
+        assert_eq!(after_retry, 0, "the retry finishes the cascade");
+        assert!(all.is_ok(), "{all:?}");
+        assert_eq!(after_all, 0, "revoke_all_tokens finishes the cascade");
+        assert!(
+            matches!(foreign, Err(AppError::NotFound(_))),
+            "another user's token: {foreign:?}"
+        );
+    }
+
+    /// Poll `audit_log` (the cascade writes it from a spawned task) for the
+    /// `API_TOKEN_REVOKED` rows of `token`: (actor, surface, owner_id).
+    async fn cascade_audit_rows(
+        pool: &PgPool,
+        token: Uuid,
+        want: usize,
+    ) -> Vec<(Option<Uuid>, Option<String>, Option<String>)> {
+        let mut rows = Vec::new();
+        for _ in 0..50 {
+            rows = sqlx::query_as(
+                "SELECT user_id, details->>'surface', details->>'owner_id' FROM audit_log \
+                 WHERE resource_id = $1 AND action = 'API_TOKEN_REVOKED'",
+            )
+            .bind(token)
+            .fetch_all(pool)
+            .await
+            .expect("audit rows");
+            if rows.len() >= want {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        rows
+    }
+
+    /// A cascade nobody retries (the root was revoked, its children never
+    /// reached, and the token lists hide the root) is finished by one run of
+    /// the sweep, which leaves live trees alone (GHSA-756c-4f93-5cmr review).
+    #[tokio::test]
+    async fn sweep_finishes_a_cascade_nobody_retries() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let svc = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let scopes = || vec!["read:artifacts".to_string()];
+        let root_token = |name: &'static str| {
+            let svc = &svc;
+            async move {
+                svc.generate_api_token(user_id, name, scopes(), None)
+                    .await
+                    .expect("root")
+                    .1
+            }
+        };
+        let child_of = |parent: Uuid| {
+            let svc = &svc;
+            async move {
+                svc.generate_api_token_with_policy(
+                    user_id,
+                    "child",
+                    scopes(),
+                    None,
+                    MintPresenter {
+                        expires_at: None,
+                        parent_token_id: Some(parent),
+                    },
+                )
+                .await
+                .expect("child")
+                .id
+            }
+        };
+        let live = |ids: Vec<Uuid>| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Uuid>(
+                    "SELECT id FROM api_tokens WHERE id = ANY($1) AND revoked_at IS NULL",
+                )
+                .bind(ids)
+                .fetch_all(&pool)
+                .await
+                .expect("live")
+            }
+        };
+
+        let root = root_token("root").await;
+        let child = child_of(root).await;
+        let grandchild = child_of(child).await;
+        let kept_root = root_token("kept").await;
+        let kept_child = child_of(kept_root).await;
+        sqlx::query("UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1")
+            .bind(root)
+            .execute(&pool)
+            .await
+            .expect("revoke the root alone");
+        let before = live(vec![child, grandchild, kept_child]).await;
+
+        let swept =
+            sweep_unfinished_revocations_among(&pool, Some(&[root, child, kept_root])).await;
+        let after = live(vec![child, grandchild, kept_child]).await;
+        let audit = cascade_audit_rows(&pool, child, 1).await;
+
+        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = ANY($1)")
+            .bind(vec![child, grandchild])
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+
+        assert_eq!(before.len(), 3, "control: the interrupted tree is live");
+        assert!(
+            matches!(swept, Ok(n) if n >= 2),
+            "the sweep revokes the child and grandchild: {swept:?}"
+        );
+        assert_eq!(after, vec![kept_child], "only the live tree stays live");
+        assert_eq!(
+            audit,
+            vec![(
+                None,
+                Some("parent_revoked_sweep".to_string()),
+                Some(user_id.to_string())
+            )],
+            "the sweep's audit row has no actor and names the owner"
+        );
+    }
+
+    /// The cascade's audit rows name whoever revoked the root, with the
+    /// token's owner in the details, and a repeat revocation reports that
+    /// the root was already revoked and writes no second cascade row
+    /// (GHSA-756c-4f93-5cmr review).
+    #[tokio::test]
+    async fn revoke_as_names_the_actor_and_reports_a_repeat() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (owner, _) = tdh::create_user(&pool).await;
+        let (admin, _) = tdh::create_user(&pool).await;
+        let svc = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let scopes = || vec!["read:artifacts".to_string()];
+        let root = svc
+            .generate_api_token(owner, "root", scopes(), None)
+            .await
+            .expect("root")
+            .1;
+        let child = svc
+            .generate_api_token_with_policy(
+                owner,
+                "child",
+                scopes(),
+                None,
+                MintPresenter {
+                    expires_at: None,
+                    parent_token_id: Some(root),
+                },
+            )
+            .await
+            .expect("child")
+            .id;
+
+        let first = svc.revoke_api_token_as(root, owner, admin, None).await;
+        let audit_first = cascade_audit_rows(&pool, child, 1).await;
+        let repeat = svc.revoke_api_token_as(root, owner, admin, None).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let audit_repeat = cascade_audit_rows(&pool, child, 1).await;
+
+        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+            .bind(child)
+            .execute(&pool)
+            .await;
+        for u in [owner, admin] {
+            let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+                .bind(u)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(u)
+                .execute(&pool)
+                .await;
+        }
+
+        assert!(matches!(first, Ok(true)), "first revocation: {first:?}");
+        assert!(matches!(repeat, Ok(false)), "repeat revocation: {repeat:?}");
+        let expected = vec![(
+            Some(admin),
+            Some("parent_revoked".to_string()),
+            Some(owner.to_string()),
+        )];
+        assert_eq!(audit_first, expected, "the actor is the revoker");
+        assert_eq!(audit_repeat, expected, "a repeat writes no second row");
+    }
+
+    /// A cascade that fails after the root committed returns an error, and
+    /// the retry it invites finds the root already revoked; the root's
+    /// revocation is still audited exactly once, by the first call, and the
+    /// retry finishes the cascade (GHSA-756c-4f93-5cmr review round 3).
+    #[tokio::test]
+    async fn root_revocation_is_audited_once_when_the_cascade_fails_and_is_retried() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (owner, _) = tdh::create_user(&pool).await;
+        let (admin, _) = tdh::create_user(&pool).await;
+        let svc = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let scopes = || vec!["read:artifacts".to_string()];
+        let root = svc
+            .generate_api_token(owner, "root", scopes(), None)
+            .await
+            .expect("root")
+            .1;
+        let child = svc
+            .generate_api_token_with_policy(
+                owner,
+                "child",
+                scopes(),
+                None,
+                MintPresenter {
+                    expires_at: None,
+                    parent_token_id: Some(root),
+                },
+            )
+            .await
+            .expect("child")
+            .id;
+        let child_live = || {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT revoked_at IS NULL FROM api_tokens WHERE id = $1",
+                )
+                .bind(child)
+                .fetch_one(&pool)
+                .await
+                .expect("child row")
+            }
+        };
+
+        inject_cascade_failure(root);
+        let failed = svc
+            .revoke_api_token_as(root, owner, admin, Some("user"))
+            .await;
+        let live_after_failure = child_live().await;
+        let retried = svc
+            .revoke_api_token_as(root, owner, admin, Some("user"))
+            .await;
+        let live_after_retry = child_live().await;
+        let child_audit = cascade_audit_rows(&pool, child, 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let root_audit = cascade_audit_rows(&pool, root, 1).await;
+
+        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = ANY($1)")
+            .bind(vec![root, child])
+            .execute(&pool)
+            .await;
+        for u in [owner, admin] {
+            let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+                .bind(u)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(u)
+                .execute(&pool)
+                .await;
+        }
+
+        assert!(
+            matches!(&failed, Err(AppError::Database(m)) if m.contains("injected")),
+            "control: the first call fails in the cascade: {failed:?}"
+        );
+        assert!(live_after_failure, "control: the cascade did not run");
+        assert!(matches!(retried, Ok(false)), "the retry: {retried:?}");
+        assert!(!live_after_retry, "the retry finishes the cascade");
+        assert_eq!(
+            child_audit.len(),
+            1,
+            "the child's cascade row: {child_audit:?}"
+        );
+        assert_eq!(
+            root_audit,
+            vec![(Some(admin), Some("user".to_string()), None)],
+            "exactly one root row, from the call that revoked it"
+        );
+    }
 
     /// Mint-time enforcement at the choke-point, plus the load-bearing
     /// migration-story negative: a token minted with no expiry BEFORE the
@@ -11756,7 +13722,13 @@ mod tests {
             .await
             .expect("seed inert policy");
         let legacy = svc
-            .generate_api_token_with_policy(user_id, "legacy-never-expires", scopes(), None)
+            .generate_api_token_with_policy(
+                user_id,
+                "legacy-never-expires",
+                scopes(),
+                None,
+                MintPresenter::UNBOUNDED,
+            )
             .await
             .expect("inert policy must accept a never-expiring mint");
         assert_eq!(
@@ -11782,7 +13754,13 @@ mod tests {
 
         // 1. Omitted expiry -> the default is applied, not a rejection.
         let defaulted = svc
-            .generate_api_token_with_policy(user_id, "defaulted", scopes(), None)
+            .generate_api_token_with_policy(
+                user_id,
+                "defaulted",
+                scopes(),
+                None,
+                MintPresenter::UNBOUNDED,
+            )
             .await
             .expect("omitted expiry gets the policy default");
         let exp = defaulted.expires_at.expect("default stamped an expiry");
@@ -11798,7 +13776,13 @@ mod tests {
 
         // 2. Explicit out-of-range -> rejected with the permitted range named.
         let err = svc
-            .generate_api_token_with_policy(user_id, "too-long", scopes(), Some(31))
+            .generate_api_token_with_policy(
+                user_id,
+                "too-long",
+                scopes(),
+                Some(31),
+                MintPresenter::UNBOUNDED,
+            )
             .await
             .expect_err("31 days exceeds max_days=30");
         match err {
@@ -11811,7 +13795,13 @@ mod tests {
 
         // 3. Explicit in-range -> accepted and stamped.
         let ok = svc
-            .generate_api_token_with_policy(user_id, "in-range", scopes(), Some(30))
+            .generate_api_token_with_policy(
+                user_id,
+                "in-range",
+                scopes(),
+                Some(30),
+                MintPresenter::UNBOUNDED,
+            )
             .await
             .expect("30 days is within range");
         assert!(ok.expires_at.is_some());
@@ -11819,7 +13809,13 @@ mod tests {
         // 4. Service accounts are exempt by default: CI credentials must not
         //    gain a scheduled outage from an admin enabling the policy.
         let sa_tok = svc
-            .generate_api_token_with_policy(sa_id, "ci-token", scopes(), None)
+            .generate_api_token_with_policy(
+                sa_id,
+                "ci-token",
+                scopes(),
+                None,
+                MintPresenter::UNBOUNDED,
+            )
             .await
             .expect("service-account mint is exempt");
         assert_eq!(
@@ -11837,7 +13833,13 @@ mod tests {
             .await
             .expect("store SA-inclusive policy");
         let sa_tok2 = svc
-            .generate_api_token_with_policy(sa_id, "ci-token-2", scopes(), None)
+            .generate_api_token_with_policy(
+                sa_id,
+                "ci-token-2",
+                scopes(),
+                None,
+                MintPresenter::UNBOUNDED,
+            )
             .await
             .expect("opted-in SA mint gets the default");
         assert!(sa_tok2.expires_at.is_some(), "opted-in SA mint must expire");

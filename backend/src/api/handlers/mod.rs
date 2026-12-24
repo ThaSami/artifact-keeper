@@ -225,41 +225,48 @@ pub async fn cleanup_soft_deleted_artifact_checked(
     path: &str,
     new_checksum_sha256: &str,
 ) -> crate::error::Result<()> {
-    use crate::error::AppError;
-    use crate::services::cache_classifier;
+    // Inspect the tombstone (if any) BEFORE it is purged.
+    let prior = sqlx::query!(
+        "SELECT checksum_sha256, version FROM artifacts \
+         WHERE repository_id = $1 AND path = $2 AND is_deleted = true",
+        repository_id,
+        path
+    )
+    .fetch_optional(db)
+    .await
+    .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
 
-    // Genuine in-place index files (a format's mutable pointers) are always
-    // freely re-uploadable; everything else is a candidate release coordinate.
-    if !cache_classifier::is_explicitly_mutable_index(format, path) {
-        // Inspect the tombstone (if any) BEFORE it is purged.
-        let prior = sqlx::query!(
-            "SELECT checksum_sha256, version FROM artifacts \
-             WHERE repository_id = $1 AND path = $2 AND is_deleted = true",
-            repository_id,
-            path
-        )
-        .fetch_optional(db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        if let Some(prior) = prior {
-            // Released = versioned coordinate or structurally immutable path.
-            let is_released =
-                prior.version.is_some() || cache_classifier::classify(format, path).is_immutable();
-            if is_released
-                && !prior
-                    .checksum_sha256
-                    .eq_ignore_ascii_case(new_checksum_sha256)
-            {
-                return Err(AppError::Conflict(
-                    "Artifact version already exists and is immutable".to_string(),
-                ));
-            }
+    if let Some(prior) = prior {
+        if is_released_coordinate(format, path, prior.version.is_some())
+            && !prior
+                .checksum_sha256
+                .eq_ignore_ascii_case(new_checksum_sha256)
+        {
+            return Err(release_is_immutable());
         }
     }
 
     cleanup_soft_deleted_artifact(db, repository_id, path).await;
     Ok(())
+}
+
+/// Whether the row at `path` is a released coordinate, which only its own
+/// bytes may bring back out of the trash: a versioned row or a structurally
+/// immutable path, but never one of the format's index files, which are
+/// rewritten in place.
+pub(crate) fn is_released_coordinate(
+    format: &crate::models::repository::RepositoryFormat,
+    path: &str,
+    versioned: bool,
+) -> bool {
+    use crate::services::cache_classifier;
+    !cache_classifier::is_explicitly_mutable_index(format, path)
+        && (versioned || cache_classifier::classify(format, path).is_immutable())
+}
+
+/// The refusal of other bytes at a trashed release's coordinate.
+pub(crate) fn release_is_immutable() -> crate::error::AppError {
+    crate::error::AppError::Conflict("Artifact version already exists and is immutable".to_string())
 }
 
 /// Escape SQL `LIKE` wildcards (`%`, `_`) and the escape character (`\`) in
@@ -570,6 +577,18 @@ pub(crate) mod test_db_helpers;
 #[cfg(test)]
 pub(crate) mod mcp_shadow_fixtures;
 
+/// GHSA-gj2p-hv3v-g2cr: credential scope across the routes that feed the
+/// promotion and security gates, handler by handler. Declared without a
+/// gate on purpose: the file is one `#[cfg(test)] mod` block that carries its
+/// own shard gate, and a second gate here could drift from it.
+mod credential_scope_tests;
+
+/// GHSA-gj2p-hv3v-g2cr: the same through the production router, with really
+/// minted tokens and sessions.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod credential_scope_router_tests;
+
 /// #4559: router-level tests for tokens scoped to a virtual repository.
 #[cfg(ak_test_shard = "router")]
 #[cfg(test)]
@@ -586,6 +605,19 @@ mod virtual_members_notice_tests;
 #[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 mod repo_read_existence_tests;
+
+/// GHSA-cq62-w9h8-9q63: router-level tests that a token with neither
+/// `read:artifacts` nor `write:artifacts` reads only what an anonymous caller
+/// reads.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod read_scope_ceiling_tests;
+
+/// Router-level tests that stored HTML, SVG, XML and JavaScript are sandboxed
+/// and never rendered or loaded as active content in the instance origin.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod active_content_headers_tests;
 
 /// #4570: router-level tests that a Git LFS batch download action can be
 /// followed on a private repository.
@@ -682,6 +714,7 @@ pub mod promotion;
 pub mod promotion_rules;
 pub mod protobuf;
 pub mod protobuf_bsr;
+pub mod protobuf_federation;
 pub mod protobuf_wire;
 pub mod proxy_cache_cap;
 pub mod proxy_helpers;
@@ -1687,10 +1720,16 @@ mod like_pattern_escape_class_tests {
     /// [`escape_like_literal`]; `the_escaper_family_all_routes_through_the_helper`
     /// pins that, so accepting them here cannot become a way in for a helper
     /// that does not actually escape.
+    ///
+    /// `proxy_helpers::reverse_suffix_for_like` is the reverse-then-escape
+    /// form the `reverse(path)` index needs. It is named here because a caller
+    /// in another file (#6989, `pypi::serve_file`) is out of reach of the
+    /// same-file call-following in `escapes_operand`; the same test pins it.
     const ESCAPERS: &[&str] = &[
         "escape_like_literal(",
         "escape_filename_for_like(",
         "escape_path_prefix(",
+        "reverse_suffix_for_like(",
     ];
 
     /// Marker for a site whose operand is escaped by a DIFFERENT function —
@@ -2238,6 +2277,15 @@ mod like_pattern_escape_class_tests {
                  must route through `escape_like_literal`"
             );
         }
+        let helpers = include_str!("proxy_helpers.rs");
+        let at = helpers
+            .find("fn reverse_suffix_for_like(")
+            .expect("reverse_suffix_for_like is defined in proxy_helpers.rs");
+        assert!(
+            enclosing_fn(helpers, at).contains("escape_like_literal("),
+            "#3500: `reverse_suffix_for_like` is accepted as an escaper by the class \
+             gate, so it must route through `escape_like_literal`"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3487,3 +3535,11 @@ mod replication_peer_identity_gate_5455 {
         );
     }
 }
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod csrf_router_tests;
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod basic_csrf_router_tests;

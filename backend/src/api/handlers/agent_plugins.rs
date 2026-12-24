@@ -979,6 +979,7 @@ async fn publish_plugin(
             size_bytes,
         )
         .await?;
+        // NO-PUBLISH-LOCK: the key contains the SHA-256 of the bytes (#6972).
         let id = proxy_helpers::insert_artifact_row(
             &mut tx,
             proxy_helpers::NewArtifact {
@@ -1003,6 +1004,9 @@ async fn publish_plugin(
         .execute(&mut *tx)
         .await
         .map_err(crate::api::handlers::db_err)?;
+        crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, id)
+            .await
+            .map_err(axum::response::IntoResponse::into_response)?;
         tx.commit().await.map_err(crate::api::handlers::db_err)?;
         Ok(id)
     }
@@ -1018,9 +1022,6 @@ async fn publish_plugin(
             return Err(resp);
         }
     };
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
-
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -2318,7 +2319,8 @@ mod tests {
             .execute(&pool)
             .await;
 
-        let remote = remote.expect("an agentplugins remote is created").0;
+        let (_, _, remote) = remote.expect("an agentplugins remote is created");
+        let remote = remote.0;
         assert_eq!(remote.key, remote_key);
         assert_eq!(remote.repo_type, "remote");
         match refused {

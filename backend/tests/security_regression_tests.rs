@@ -379,6 +379,7 @@ mod credential_change_grpc {
             username: "grpc-user".to_string(),
             email: "grpc-user@test.local".to_string(),
             is_admin: true,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat,
             // Legacy whole-second token shape (no ms claim); exercises the
@@ -388,8 +389,10 @@ mod credential_change_grpc {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         encode(
             &Header::default(),

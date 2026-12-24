@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use crate::api::dto::Pagination;
 use crate::api::handlers::repositories::{
-    require_repo_admin, require_repo_write_access, require_visible,
+    require_config_visible, require_repo_access, require_repo_admin, require_repo_write_access,
+    require_visible, require_visible_for_action,
 };
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
@@ -26,6 +27,7 @@ use crate::services::audit_service::{
 };
 use crate::services::promotion_policy_service::PromotionPolicyService;
 use crate::services::quality_check_service::QualityCheckService;
+use crate::services::quarantine_service::{enforce_hold_gate_rows, GateRow};
 use crate::services::repository_service::RepositoryService;
 
 pub fn router() -> Router<SharedState> {
@@ -529,22 +531,60 @@ async fn resolve_effective_target(
 /// linked release target, if one is configured.
 ///
 /// When a staging repository has a linked release repository, promotions to any
-/// other repository are rejected.
+/// other repository are rejected. The refusal names the linked repository only
+/// to a caller who could read it, as `GET .../release-target` does
+/// (GHSA-v5vh-rj82-h9p9).
 async fn enforce_release_target_link(
     db: &sqlx::PgPool,
+    auth: &AuthExtension,
     staging_repo_id: Uuid,
     actual_target_key: &str,
 ) -> Result<()> {
     if let Some(linked_key) = resolve_release_target_key(db, staging_repo_id).await? {
         if linked_key != actual_target_key {
-            return Err(AppError::Validation(format!(
-                "This staging repository is linked to release repository '{}'. \
-                 Promotion to '{}' is not allowed.",
-                linked_key, actual_target_key,
+            let linked: Option<(Uuid, RepositoryVisibility)> =
+                sqlx::query_as("SELECT id, visibility FROM repositories WHERE key = $1")
+                    .bind(&linked_key)
+                    .fetch_optional(db)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+            let nameable = match linked {
+                Some((id, visibility)) => {
+                    auth.can_access_repo(id)
+                        && super::last_promotion::readable_repo_ids(
+                            db,
+                            [(id, visibility)],
+                            Some(auth),
+                        )
+                        .await
+                        .contains(&id)
+                }
+                None => false,
+            };
+            return Err(AppError::Validation(release_link_mismatch(
+                nameable.then_some(linked_key.as_str()),
+                actual_target_key,
             )));
         }
     }
     Ok(())
+}
+
+/// The refusal for a promotion that names a target other than the linked
+/// release repository. `linked_key` is `None` when the caller may not learn it.
+fn release_link_mismatch(linked_key: Option<&str>, actual_target_key: &str) -> String {
+    match linked_key {
+        Some(linked) => format!(
+            "This staging repository is linked to release repository '{}'. \
+             Promotion to '{}' is not allowed.",
+            linked, actual_target_key,
+        ),
+        None => format!(
+            "This staging repository is linked to a release repository. \
+             Promotion to '{}' is not allowed.",
+            actual_target_key,
+        ),
+    }
 }
 
 /// Authorize a direct promotion request.
@@ -615,8 +655,20 @@ fn ensure_skip_policy_check_authorized(is_admin: bool, skip_policy_check: bool) 
 /// genuine super-admin still passes via their NULL-scoped grant, while a
 /// tenant-scoped admin is rejected for a repository in a tenant they do not own.
 ///
-/// Public repositories carry no tenant boundary, so they always pass — mirroring
-/// the public-repo short-circuit in `require_repo_write_access` / `require_visible`.
+/// A public repository can be read by anyone, so it passes as a SOURCE. It does
+/// not pass as a target (GHSA-gj2p-hv3v-g2cr): the promotion writes into it,
+/// and being public says who may read a repository, not who may publish to it.
+/// Callers pass `repo_is_public` as `true` only for a public source.
+///
+/// A public target therefore takes exactly the check a private one does, and
+/// nothing beyond it. That holds for an admin too: an unrestricted admin
+/// (session or token) passes into a public target exactly where it would pass
+/// into a private one, that is with a grant on it (creating a repository gives
+/// its creator one) or a global role assignment. The bootstrap and SSO admins
+/// hold no global role assignment, so they need such a grant on a target they
+/// did not create, public or private alike. A tenant-bound admin cannot be told
+/// apart from them by anything but its grants, which is why no admin bypass
+/// exists here.
 ///
 /// Split out as a pure boolean so the allow/deny decision is unit-testable
 /// without a database; the DB lookup lives in [`require_promotion_tenant_access`].
@@ -642,7 +694,7 @@ pub(crate) async fn require_promotion_tenant_access(
     source: &crate::models::repository::Repository,
     target: &crate::models::repository::Repository,
 ) -> Result<()> {
-    for repo in [source, target] {
+    for (repo, is_target) in [(source, false), (target, true)] {
         // TENANT-GATE-ONLY (#3331). The question here is literally tenant
         // OWNERSHIP — "is this repository in a tenant this principal holds" —
         // asked of the source and target of a promotion, and deliberately
@@ -657,7 +709,11 @@ pub(crate) async fn require_promotion_tenant_access(
                 crate::services::repository_service::RepoAccess::TenantOnly,
             )
             .await?;
-        if !promotion_tenant_access_allowed(repo.is_public, has_grant) {
+        // GHSA-gj2p-hv3v-g2cr: a public TARGET still takes a grant. It used
+        // to pass like a public source, so an admin-capable principal bound to
+        // one tenant's staging repository could publish into any public
+        // repository of the instance.
+        if !promotion_tenant_access_allowed(repo.is_public && !is_target, has_grant) {
             return Err(AppError::Authorization(format!(
                 "You are not authorized to promote into the '{}' repository's tenant",
                 repo.key
@@ -675,6 +731,67 @@ struct PromotionEndpoints {
     source_repo: crate::models::repository::Repository,
     target_key: String,
     target_repo: crate::models::repository::Repository,
+}
+
+/// The token-scope half of every promotion decision (GHSA-v5vh-rj82-h9p9).
+///
+/// A promotion reads from one repository and writes into another, so a
+/// repository-restricted credential must name BOTH. The capability check and
+/// the tenant gate ([`require_promotion_tenant_access`]) answer what the
+/// token's OWNER may do, and pass a public repository outright; neither looks
+/// at the credential's allowlist. Unrestricted tokens and sessions pass.
+pub(crate) fn require_token_scope_for_pair(
+    auth: &AuthExtension,
+    source_repo_id: Uuid,
+    target_repo_id: Uuid,
+) -> Result<()> {
+    require_repo_access(auth, source_repo_id)?;
+    require_repo_access(auth, target_repo_id)
+}
+
+/// The token-scope check for a repository the caller named BY KEY
+/// (GHSA-v5vh-rj82-h9p9): outside a restricted token's allowlist it answers
+/// exactly like a key that does not exist, so the token cannot test which
+/// keys exist. The id-addressed routes (approvals, rules) keep the 403 of
+/// [`require_token_scope_for_pair`].
+pub(crate) fn require_repo_in_scope_or_missing(auth: &AuthExtension, repo_id: Uuid) -> Result<()> {
+    if auth.can_access_repo(repo_id) {
+        Ok(())
+    } else {
+        Err(AppError::NotFound(
+            crate::api::handlers::repositories::REPOSITORY_NOT_FOUND.to_string(),
+        ))
+    }
+}
+
+/// Resolve the release repository a staging repository is being linked to,
+/// for `PUT /promotion/repositories/{key}/release-target` and
+/// `PATCH /repositories/{key}` (`release_repository_key`). A key that does
+/// not exist, one the caller cannot read, and one outside a restricted
+/// token's allowlist all give the same answer, so the link cannot probe for
+/// keys (GHSA-v5vh-rj82-h9p9).
+pub(crate) async fn resolve_linkable_release_repo(
+    repo_service: &RepositoryService,
+    auth: &AuthExtension,
+    release_key: &str,
+) -> Result<crate::models::repository::Repository> {
+    let not_found =
+        || AppError::Validation(format!("Release repository '{}' not found", release_key));
+    let release_repo = repo_service
+        .get_by_key(release_key)
+        .await
+        .map_err(|_| not_found())?;
+    require_config_visible(&release_repo, &Some(auth.clone()), repo_service)
+        .await
+        .map_err(|e| match e {
+            AppError::NotFound(_) => not_found(),
+            other => other,
+        })?;
+    // The visibility check passes a public repository for any token.
+    if !auth.can_access_repo(release_repo.id) {
+        return Err(not_found());
+    }
+    Ok(release_repo)
 }
 
 /// Authorize the caller and resolve the source/target repositories for a
@@ -708,14 +825,31 @@ async fn authorize_and_resolve_promotion(
     let repo_service = RepositoryService::new(state.db.clone());
 
     let source_repo = repo_service.get_by_key(repo_key).await?;
+    // Before the release link is read, so neither its target nor the 400 of
+    // `enforce_release_target_link` can describe an out-of-scope source.
+    require_repo_in_scope_or_missing(auth, source_repo.id)?;
+    // GHSA-gj2p-hv3v-g2cr: a promotion copies the source's bytes out, so the
+    // caller must be able to read it, and one who cannot gets the missing-key
+    // 404 before anything below describes the repository (the release-link
+    // 400s, the shape check's 400, the tenant gate's 403 naming the key).
+    // `promote:artifacts` stands in for `read:artifacts`, as on rejection.
+    require_visible_for_action(
+        &source_repo,
+        &Some(auth.clone()),
+        &repo_service,
+        "promote:artifacts",
+    )
+    .await?;
 
     // Resolve the target: explicit request field, or linked release repo from config.
     let target_key = resolve_effective_target(&state.db, requested_target, source_repo.id).await?;
 
     // When a release link is configured, reject promotions to any other repo.
-    enforce_release_target_link(&state.db, source_repo.id, &target_key).await?;
+    enforce_release_target_link(&state.db, auth, source_repo.id, &target_key).await?;
 
     let target_repo = repo_service.get_by_key(&target_key).await?;
+    // Explicit or release-linked, before anything is read or written.
+    require_repo_in_scope_or_missing(auth, target_repo.id)?;
 
     Ok(PromotionEndpoints {
         repo_service,
@@ -753,6 +887,475 @@ async fn fetch_source_artifact(
     )
     .fetch_optional(db)
     .await
+}
+
+/// The source rows a promotion of one artifact answers to for holds: the
+/// artifact's own row and, for a Docker/OCI manifest, every live alias (tag
+/// or digest path) of every manifest digest the copy carries. A hold on any
+/// alias of a manifest holds its bytes under every reference (#5457), and an
+/// index's children are copied with it, so each of them must pass too.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceHoldScope {
+    artifact_id: Uuid,
+    repository_id: Uuid,
+    /// The sha256 of the bytes the promotion read and copies. The row is
+    /// recorded only while the source still holds exactly these bytes.
+    checksum_sha256: String,
+    /// Bare sha256 hex of every manifest digest in scope.
+    manifest_hexes: Vec<String>,
+}
+
+impl SourceHoldScope {
+    /// The artifact `artifact_id` at `path` in `repository_id`, whose bytes
+    /// hash to `checksum_sha256`. A manifest path brings its own digest in.
+    pub(crate) fn new(
+        artifact_id: Uuid,
+        repository_id: Uuid,
+        path: &str,
+        checksum_sha256: &str,
+    ) -> Self {
+        let manifest_hexes = if is_manifest_shaped_path(path) {
+            vec![checksum_sha256.trim().to_string()]
+        } else {
+            Vec::new()
+        };
+        Self {
+            artifact_id,
+            repository_id,
+            checksum_sha256: checksum_sha256.trim().to_string(),
+            manifest_hexes,
+        }
+    }
+
+    /// This scope with every manifest digest of `image` (the root and the
+    /// children an index names) added.
+    pub(crate) fn with_image(
+        mut self,
+        image: Option<&crate::services::oci_promotion::PreparedOciImage>,
+    ) -> Self {
+        if let Some(image) = image {
+            for digest in image.manifest_lock_digests() {
+                let hex = digest.split_once(':').map_or(digest.as_str(), |(_, h)| h);
+                self.manifest_hexes.push(hex.to_string());
+            }
+            self.manifest_hexes.sort();
+            self.manifest_hexes.dedup();
+        }
+        self
+    }
+}
+
+/// Whether `path` has one of the manifest shapes the alias rows are matched
+/// on ([`crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql`]):
+/// the canonical `v2/<image>/manifests/<reference>` and the source-layout
+/// `<image>/<reference>/manifest.json` / `list.manifest.json` rows older
+/// imports wrote. A legacy row is one of the manifest's aliases (the download
+/// gate holds it with the others), and the startup reindex registers a
+/// migrated legacy row, the promoted copy included, so it is pullable.
+fn is_manifest_shaped_path(path: &str) -> bool {
+    path.ends_with("/manifest.json")
+        || path.ends_with("/list.manifest.json")
+        || path.contains("/manifests/")
+}
+
+/// The rows of a [`SourceHoldScope`], rejected first, then held, so the
+/// refusal is the strongest one.
+macro_rules! source_hold_rows_sql {
+    () => {
+        concat!(
+            "SELECT a.id, a.repository_id, a.quarantine_status, a.quarantine_until, \
+                    a.checksum_sha256 \
+               FROM artifacts a \
+              WHERE a.repository_id = $1 AND a.is_deleted = false \
+                AND (a.id = $2 OR (a.checksum_sha256 = ANY($3::bpchar[]) AND ",
+            crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
+            ")) ORDER BY CASE a.quarantine_status WHEN 'rejected' THEN 0 \
+                     WHEN 'quarantined' THEN 1 ELSE 2 END, a.path"
+        )
+    };
+}
+
+type SourceHoldRow = (
+    Uuid,
+    Uuid,
+    Option<String>,
+    Option<chrono::DateTime<chrono::Utc>>,
+    String,
+);
+
+async fn refuse_held_rows(db: &sqlx::PgPool, rows: &[SourceHoldRow]) -> Result<()> {
+    let gate: Vec<GateRow<'_>> = rows
+        .iter()
+        .map(|(id, repo, status, until, _)| GateRow {
+            artifact_id: *id,
+            repository_id: *repo,
+            quarantine_status: status.as_deref(),
+            quarantine_until: *until,
+        })
+        .collect();
+    enforce_hold_gate_rows(db, &gate).await
+}
+
+/// Refuse to promote a source artifact its own repository would not let be
+/// downloaded, with the download gate's answers: 409 while it is held, 403
+/// when it was rejected or the hold is a scan-policy hold
+/// ([`enforce_hold_gate`]). Every row of `scope` must pass.
+///
+/// The promoted copy is inserted with no quarantine columns, so a held or
+/// rejected artifact promoted anyway would download normally from the target.
+/// `skip_policy_check` does not reach this check: it overrides the promotion
+/// policy, not a hold.
+///
+/// Read before the copy, so a held artifact is refused without writing
+/// anything; [`refuse_held_source_in_tx`] reads the rows again where the
+/// promoted row is inserted.
+pub(crate) async fn refuse_held_source(db: &sqlx::PgPool, scope: &SourceHoldScope) -> Result<()> {
+    let rows: Vec<SourceHoldRow> = sqlx::query_as(source_hold_rows_sql!())
+        .bind(scope.repository_id)
+        .bind(scope.artifact_id)
+        .bind(&scope.manifest_hexes)
+        .fetch_all(db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    refuse_held_rows(db, &rows).await
+}
+
+/// [`refuse_held_source`] inside the transaction that inserts the promoted
+/// row, reading the source rows `FOR SHARE`: a hold placed after the first
+/// check and committed before this read is seen, and one placed after it
+/// waits for the promotion to commit (and then holds the source, not the
+/// copy it already made).
+///
+/// The source's own row must also still be live and hold the bytes the
+/// promotion copied ([`source_bytes_refusal`]): a source trashed while it
+/// was copied (after a rejection, say) returns no row here, and one
+/// overwritten in place returns other bytes, and neither is promoted.
+pub(crate) async fn refuse_held_source_in_tx(
+    conn: &mut sqlx::PgConnection,
+    db: &sqlx::PgPool,
+    scope: &SourceHoldScope,
+) -> Result<()> {
+    let rows: Vec<SourceHoldRow> = sqlx::query_as(concat!(source_hold_rows_sql!(), " FOR SHARE"))
+        .bind(scope.repository_id)
+        .bind(scope.artifact_id)
+        .bind(&scope.manifest_hexes)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    if let Some(refusal) = source_bytes_refusal(scope, &rows) {
+        return Err(refusal);
+    }
+    refuse_held_rows(db, &rows).await
+}
+
+/// The 409 for a promotion whose source row, read where the copy is
+/// recorded, is gone or holds other bytes than the ones copied; `None` when
+/// the source row is live and unchanged. Pure, over the rows
+/// [`refuse_held_source_in_tx`] read.
+fn source_bytes_refusal(scope: &SourceHoldScope, rows: &[SourceHoldRow]) -> Option<AppError> {
+    let current = rows
+        .iter()
+        .find(|(id, ..)| *id == scope.artifact_id)
+        .map(|(.., checksum)| checksum.trim());
+    match current {
+        None => Some(AppError::Conflict(
+            "The source artifact was deleted while it was being promoted. \
+             Nothing was promoted."
+                .to_string(),
+        )),
+        Some(now) if now != scope.checksum_sha256 => Some(AppError::Conflict(format!(
+            "The source artifact changed during the promotion (copied sha256:{}..., \
+             now sha256:{}...). Nothing was promoted; promote it again.",
+            crate::api::handlers::approval::short_digest(&scope.checksum_sha256),
+            crate::api::handlers::approval::short_digest(now)
+        ))),
+        Some(_) => None,
+    }
+}
+
+/// [`source_bytes_refusal`] for a source row now holding `now`, for the
+/// message-length test in `approval.rs`. Compiled in every test build, as
+/// the shard gates are for test modules only; only the handlers-1 build
+/// calls it.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn source_bytes_refusal_for_test(
+    scope: &SourceHoldScope,
+    now: &str,
+) -> Option<AppError> {
+    source_bytes_refusal(
+        scope,
+        &[(
+            scope.artifact_id,
+            scope.repository_id,
+            None,
+            None,
+            now.to_string(),
+        )],
+    )
+}
+
+/// Audit an approval's execution refused by a hold on its source
+/// (`PROMOTION_REFUSED`, as the single and bulk routes record it).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn audit_hold_refusal(
+    state: &SharedState,
+    auth: &AuthExtension,
+    source_key: &str,
+    target_key: &str,
+    skip_policy_check: bool,
+    artifact_id: Uuid,
+    artifact_path: &str,
+    error: &AppError,
+) {
+    let audit = PromotionAudit {
+        state,
+        auth,
+        source_repository: source_key,
+        target_repository: target_key,
+        skip_policy_check,
+        bulk: false,
+    };
+    let refusal = failed_response(
+        build_promotion_source_display(source_key, artifact_path),
+        build_promotion_target_display(target_key, artifact_path),
+        error.to_string(),
+    );
+    audit.record(artifact_id, artifact_path, &refusal).await;
+}
+
+/// Whether `error` is the download gate's refusal of a held (409) or rejected
+/// (403) source, the only `Conflict` / `Authorization` that
+/// [`crate::services::oci_promotion::prepare`] returns.
+pub(crate) fn is_hold_refusal(error: &AppError) -> bool {
+    matches!(error, AppError::Conflict(_) | AppError::Authorization(_))
+}
+
+/// Journal the objects a promotion copied into the target storage and then did
+/// not record (the insert was refused or failed) as storage GC candidates.
+/// The sweep keeps any object something still references after its grace
+/// window: the source's own object on a shared backend, or the same bytes a
+/// concurrent promotion did record. Best effort: a failure is logged.
+pub(crate) async fn journal_unrecorded_copy(
+    db: &sqlx::PgPool,
+    target_repo: &crate::models::repository::Repository,
+    storage_key: &str,
+    oci_image: Option<&crate::services::oci_promotion::PreparedOciImage>,
+) {
+    let mut keys = vec![storage_key.to_string()];
+    if let Some(image) = oci_image {
+        keys.extend(image.storage_keys());
+    }
+    keys.sort();
+    keys.dedup();
+    let journalled = async {
+        let mut tx = db.begin().await.map_err(AppError::from)?;
+        for key in &keys {
+            crate::services::artifact_service::record_replaced_object_gc_candidate(
+                &mut tx,
+                target_repo,
+                key,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(AppError::from)
+    }
+    .await;
+    if let Err(e) = journalled {
+        tracing::warn!(
+            repository_id = %target_repo.id,
+            error = %e,
+            "failed to journal an unrecorded promotion copy for storage GC"
+        );
+    }
+}
+
+/// Why the target repository cannot take a promotion copy
+/// ([`reserve_promotion_target`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetTaken {
+    /// A live row already holds the artifact's path.
+    Path,
+    /// A deleted row at the path holds other bytes that must survive: it
+    /// names the object the copy would write, or it is a released version
+    /// (`cleanup_soft_deleted_artifact_checked`'s rule).
+    TrashedPath,
+    /// Another row (live or deleted) names the object the copy would write,
+    /// with other bytes.
+    StorageKey,
+}
+
+impl TargetTaken {
+    /// The message of the refusal.
+    fn message(self, path: &str, storage_key: &str) -> String {
+        match self {
+            Self::Path => format!("Artifact already exists in target repository: {}", path),
+            Self::TrashedPath => format!(
+                "A deleted version with other content is kept in the target repository at {}",
+                path
+            ),
+            Self::StorageKey => format!(
+                "Another artifact in the target repository is stored at {}",
+                storage_key
+            ),
+        }
+    }
+
+    /// The 409 of the single-promote and approval-execute routes.
+    pub(crate) fn conflict(self, path: &str, storage_key: &str) -> AppError {
+        AppError::Conflict(self.message(path, storage_key))
+    }
+
+    /// The per-item failure message of the bulk route.
+    fn bulk_message(self, path: &str, storage_key: &str) -> String {
+        match self {
+            Self::Path => "Artifact already exists in target".to_string(),
+            other => other.message(path, storage_key),
+        }
+    }
+}
+
+/// The outcome of [`reserve_promotion_target`].
+pub(crate) enum TargetReservation {
+    /// The target can take the copy. The transaction holds the target's
+    /// publish lock for the object and has purged any deleted row at the
+    /// path: write the copy, then record its row in this transaction and
+    /// commit it. A rollback restores the deleted row.
+    Free(sqlx::Transaction<'static, sqlx::Postgres>),
+    /// The target cannot take the copy; nothing was written.
+    Taken(TargetTaken),
+}
+
+/// The `(path taken, deleted row at the path must survive, key taken)`
+/// decision of [`reserve_promotion_target`], read through `conn`.
+async fn target_taken<'e>(
+    conn: impl sqlx::PgExecutor<'e>,
+    target_repo: &crate::models::repository::Repository,
+    path: &str,
+    storage_key: &str,
+    checksum_sha256: &str,
+) -> std::result::Result<Option<TargetTaken>, sqlx::Error> {
+    // A deleted version is released unless the path is a format's mutable
+    // index file (`cleanup_soft_deleted_artifact_checked`).
+    let index =
+        crate::services::cache_classifier::is_explicitly_mutable_index(&target_repo.format, path);
+    let immutable_path =
+        crate::services::cache_classifier::classify(&target_repo.format, path).is_immutable();
+    let (path_taken, trashed_kept, key_taken): (bool, bool, bool) = sqlx::query_as(
+        "SELECT \
+             EXISTS (SELECT 1 FROM artifacts \
+                      WHERE repository_id = $1 AND path = $2 AND is_deleted = false), \
+             EXISTS (SELECT 1 FROM artifacts \
+                      WHERE repository_id = $1 AND path = $2 AND is_deleted = true \
+                        AND LOWER(TRIM(checksum_sha256)) <> LOWER(TRIM($4)) \
+                        AND (storage_key = $3 \
+                             OR (NOT $6 AND (version IS NOT NULL OR $7)))), \
+             EXISTS (SELECT 1 FROM artifacts \
+                      WHERE storage_key = $3 \
+                        AND NOT (repository_id = $1 AND path = $2) \
+                        AND (repository_id = $1 OR NOT $5) \
+                        AND LOWER(TRIM(checksum_sha256)) <> LOWER(TRIM($4)))",
+    )
+    .bind(target_repo.id)
+    .bind(path)
+    .bind(storage_key)
+    .bind(checksum_sha256)
+    .bind(crate::storage::registry::backend_is_repo_isolated(
+        &target_repo.storage_backend,
+    ))
+    .bind(index)
+    .bind(immutable_path)
+    .fetch_one(conn)
+    .await?;
+    Ok(if path_taken {
+        Some(TargetTaken::Path)
+    } else if trashed_kept {
+        Some(TargetTaken::TrashedPath)
+    } else if key_taken {
+        Some(TargetTaken::StorageKey)
+    } else {
+        None
+    })
+}
+
+/// Open the transaction that records a promotion copy, take the target's
+/// publish lock for the object the copy writes, and check under that lock
+/// that the target can take it (GHSA-6vhh-x2pp-j3q8).
+///
+/// The copy writes `storage_key` in the TARGET's storage before its row is
+/// inserted. On a repo-isolated backend (filesystem) most formats derive the
+/// key from the path alone, so the key also names the object of the target's
+/// own row at that path: a copy written first, and refused afterwards by the
+/// insert, replaced that row's bytes. So the check runs before any write, and
+/// the caller holds the lock until the copy's row commits: a concurrent
+/// promotion or hosted publish of the same object waits and then sees the
+/// committed row.
+///
+/// The target cannot take the copy when ([`TargetTaken`]):
+/// * a live row holds the path;
+/// * a deleted row at the path holds other bytes and either names the same
+///   object or is a released version (the rule hosted uploads apply through
+///   `cleanup_soft_deleted_artifact_checked`); a deleted row the copy may
+///   replace is purged here, in the reserved transaction, so a promotion
+///   refused or failed later restores it;
+/// * another row, live or deleted, names the object with other bytes: in the
+///   target on a repo-isolated backend, anywhere on a shared namespace (as
+///   [`super::publish_lock::object_referenced`] counts). The same bytes at the
+///   key (content-addressed keys share one object, and the source's own row on
+///   a shared backend) do not count: writing them again changes nothing.
+///
+/// An unlocked read decides the obvious refusals first, so they take no
+/// lock. The lock wait is bounded by [`PUBLISH_LOCK_WAIT`]; past it the
+/// promotion answers 503. A promotion holds this transaction's connection for
+/// the whole copy and may check out a second one meanwhile, so it uses up to
+/// two pooled connections.
+///
+/// [`PUBLISH_LOCK_WAIT`]: super::publish_lock::PUBLISH_LOCK_WAIT
+pub(crate) async fn reserve_promotion_target(
+    db: &sqlx::PgPool,
+    target_repo: &crate::models::repository::Repository,
+    path: &str,
+    storage_key: &str,
+    checksum_sha256: &str,
+) -> Result<TargetReservation> {
+    reserve_promotion_target_waiting(
+        db,
+        target_repo,
+        (path, storage_key, checksum_sha256),
+        super::publish_lock::PUBLISH_LOCK_WAIT,
+    )
+    .await
+}
+
+/// [`reserve_promotion_target`] with the lock wait as a parameter.
+async fn reserve_promotion_target_waiting(
+    db: &sqlx::PgPool,
+    target_repo: &crate::models::repository::Repository,
+    (path, storage_key, checksum_sha256): (&str, &str, &str),
+    lock_wait: &str,
+) -> Result<TargetReservation> {
+    if let Some(taken) = target_taken(db, target_repo, path, storage_key, checksum_sha256)
+        .await
+        .map_err(AppError::from)?
+    {
+        return Ok(TargetReservation::Taken(taken));
+    }
+    let mut tx = db.begin().await.map_err(AppError::from)?;
+    let target = super::publish_lock::PublishRepo::from(target_repo);
+    super::publish_lock::lock_publish(&mut tx, &target, None, [storage_key], lock_wait).await?;
+    if let Some(taken) = target_taken(&mut *tx, target_repo, path, storage_key, checksum_sha256)
+        .await
+        .map_err(AppError::from)?
+    {
+        return Ok(TargetReservation::Taken(taken));
+    }
+    sqlx::query("DELETE FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted")
+        .bind(target_repo.id)
+        .bind(path)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::from)?;
+    Ok(TargetReservation::Free(tx))
 }
 
 /// Audit context of one promotion request (#4710): who promoted, between
@@ -1052,6 +1655,14 @@ enum PromotedInsertError {
     /// The copy is an MCP server version whose name is a case-only twin of
     /// one the target registry recorded (#5435): the stored spelling.
     NameCaseConflict(String),
+    /// The source, or an alias of its manifest digest, came under a hold
+    /// before the row was inserted (the download gate's refusal), or the
+    /// source row was deleted or given other bytes while they were copied
+    /// (409, [`source_bytes_refusal`]).
+    Held(AppError),
+    /// The approval this promotion requires was spent (or withdrawn) while
+    /// the bytes were copied: the approval gate's 409.
+    ApprovalNotConsumable(AppError),
 }
 
 impl From<sqlx::Error> for PromotedInsertError {
@@ -1077,6 +1688,7 @@ impl PromotedInsertError {
 
 #[allow(clippy::too_many_arguments)]
 async fn insert_promoted_artifact_row(
+    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
     db: &sqlx::PgPool,
     new_artifact_id: Uuid,
     target_repo_id: Uuid,
@@ -1085,10 +1697,32 @@ async fn insert_promoted_artifact_row(
     origin: Option<serde_json::Value>,
     oci_image: Option<&crate::services::oci_promotion::PreparedOciImage>,
     mcp_server_name: Option<&str>,
+    hold_scope: Option<&SourceHoldScope>,
+    consume_approval: bool,
 ) -> std::result::Result<(), PromotedInsertError> {
     // The row, its metadata and (for a Docker/OCI manifest) the rows that make
-    // the image pullable commit together (#4578).
-    let mut tx = db.begin().await?;
+    // the image pullable commit together (#4578), in the transaction of
+    // `reserve_promotion_target`, which holds the target's publish lock.
+    // The source rows again, `FOR SHARE`, where the copy is recorded: a hold
+    // placed while the bytes were copied refuses the promotion here.
+    if let Some(scope) = hold_scope {
+        refuse_held_source_in_tx(&mut tx, db, scope)
+            .await
+            .map_err(PromotedInsertError::Held)?;
+    }
+    // The approval an approval-required source needs is spent here, with the
+    // copy it authorizes: a refusal or failure below rolls it back.
+    if consume_approval {
+        super::approval::require_and_consume_approval(
+            &mut tx,
+            artifact.id,
+            artifact.repository_id,
+            target_repo_id,
+            &artifact.checksum_sha256,
+        )
+        .await
+        .map_err(PromotedInsertError::ApprovalNotConsumable)?;
+    }
     // #5435: an MCP server version copied into a hosted registry obeys the
     // publish rule against case-only name twins (#5434), under the same
     // lowercased-name lock, so a look-alike cannot reach a Local registry
@@ -1165,7 +1799,10 @@ async fn insert_promoted_artifact_row(
 /// raw SQL rather than through `finalize_upload`, so each promote path
 /// announces it like an upload: the target's `artifact.uploaded` (#3939) and a
 /// push to the target's subscribed push/mirror peers (#6549). For a Docker/OCI
-/// manifest the sync worker sends the blob closure with it (#4790).
+/// manifest the sync worker sends the blob closure with it (#4790). A copy
+/// into a Cargo repository also drops the crate's cached sparse-index entry
+/// there and in the Virtuals serving it, as publish does
+/// (GHSA-r6vp-hhh9-xm97).
 pub(crate) async fn announce_promoted_copy(
     state: &SharedState,
     new_artifact_id: Uuid,
@@ -1179,6 +1816,38 @@ pub(crate) async fn announce_promoted_copy(
         .emit_artifact_uploaded(new_artifact_id, target_repo_id, Some(promoted_by));
     super::queue_push_sync_tasks_now(&state.db, target_repo_id, new_artifact_id, path, size_bytes)
         .await;
+    invalidate_promoted_crate_index(state, new_artifact_id, target_repo_id).await;
+}
+
+/// Drop the target's cached sparse-index entry for a crate a promotion just
+/// copied in, so the index lists the new version on the next fetch instead of
+/// up to 300 s later. Not a Cargo target, or a failed lookup: nothing to do
+/// (the entry still ages out by its TTL).
+async fn invalidate_promoted_crate_index(
+    state: &SharedState,
+    new_artifact_id: Uuid,
+    target_repo_id: Uuid,
+) {
+    let crate_name: Option<String> = sqlx::query_scalar(
+        "SELECT a.name FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
+         WHERE a.id = $1 AND r.format::text = 'cargo'",
+    )
+    .bind(new_artifact_id)
+    .fetch_optional(&state.db)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "promoted crate lookup failed; its index converges on TTL");
+        None
+    });
+    if let Some(name) = crate_name {
+        super::cargo::invalidate_crate_index_caches(
+            &state.db,
+            &state.index_cache,
+            target_repo_id,
+            &[name],
+        )
+        .await;
+    }
 }
 
 /// One row of the promotion audit trail. A struct rather than a parameter list
@@ -1286,6 +1955,24 @@ pub async fn promote_artifact(
         .await
         .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Artifact not found in source repository".to_string()))?;
+
+    // A held or rejected source (or, for a manifest, any alias of its digest)
+    // is refused before anything else looks at it.
+    let hold_scope = SourceHoldScope::new(
+        artifact.id,
+        artifact.repository_id,
+        &artifact.path,
+        &artifact.checksum_sha256,
+    );
+    if let Err(error) = refuse_held_source(&state.db, &hold_scope).await {
+        let refusal = failed_response(
+            build_promotion_source_display(&repo_key, &artifact.path),
+            build_promotion_target_display(&target_key, &artifact.path),
+            error.to_string(),
+        );
+        audit.record(artifact_id, &artifact.path, &refusal).await;
+        return Err(error);
+    }
 
     // Evaluate the quality gate exactly once per request. The block path and
     // the warn path both branch off this single outcome so we never re-query
@@ -1475,18 +2162,22 @@ pub async fn promote_artifact(
     }
 
     // Approval gate (promotion-approval-gate-bypass): when the source requires
-    // approval, atomically consume an APPROVED + unconsumed approval row for this
-    // exact (artifact, source, target) pair before copying any bytes. A single-row
-    // UPDATE ... SET consumed_at claim is the concurrency boundary: a miss (no
-    // approval, only a pending request, or a concurrent double-spend) returns 409
-    // and the target is constrained to the approved pair. Done after the
-    // gate/policy/rule checks so a rejected promotion never spends the approval.
+    // approval, an APPROVED + unconsumed approval row for this exact
+    // (artifact, source, target) pair must exist before any bytes are copied
+    // (a miss, or only a pending request, returns 409), and it is consumed in
+    // the transaction that records the copy (`insert_promoted_artifact_row`):
+    // a single-row UPDATE ... SET consumed_at claim is the concurrency
+    // boundary, and a promotion refused or failed after its copy (a held
+    // child, a hold placed meanwhile) rolls the claim back and does not spend
+    // the approval. Done after the gate/policy/rule checks so a rejected
+    // promotion never spends the approval.
     if approval_required {
-        super::approval::require_and_consume_approval(
+        super::approval::require_consumable_approval(
             &state.db,
             artifact_id,
             source_repo.id,
             target_repo.id,
+            &artifact.checksum_sha256,
         )
         .await?;
     }
@@ -1511,6 +2202,44 @@ pub async fn promote_artifact(
     )
     .await?;
 
+    // A recorded MCP server version is write-once (#5253): refused before
+    // anything is written to the target.
+    let reused = crate::services::mcp_write::copy_reuses_recorded_version(
+        &state.db,
+        &target_repo.format,
+        target_repo.id,
+        &artifact.path,
+        &artifact.name,
+        artifact.version.as_deref(),
+    )
+    .await;
+    if !matches!(reused, Ok(false)) {
+        return Err(match reused {
+            Ok(_) => {
+                AppError::Conflict(crate::services::mcp_write::COPY_REUSES_VERSION.to_string())
+            }
+            Err(e) => AppError::Database(e.to_string()),
+        });
+    }
+
+    // GHSA-6vhh-x2pp-j3q8: the target must be able to take the copy BEFORE
+    // it is written, under the target's publish lock for the object, held
+    // until the copy's row commits in this transaction.
+    let tx = match reserve_promotion_target(
+        &state.db,
+        &target_repo,
+        &artifact.path,
+        &artifact.storage_key,
+        &artifact.checksum_sha256,
+    )
+    .await?
+    {
+        TargetReservation::Free(tx) => tx,
+        TargetReservation::Taken(taken) => {
+            return Err(taken.conflict(&artifact.path, &artifact.storage_key))
+        }
+    };
+
     let source_storage = state.storage_for_repo(&source_repo.storage_location())?;
     let target_storage = state.storage_for_repo(&target_repo.storage_location())?;
 
@@ -1528,31 +2257,32 @@ pub async fn promote_artifact(
     // A Docker/OCI manifest needs its child manifests and blobs in the target
     // too, and the rows a pull resolves through (#4578). `None` for every
     // other artifact.
-    let oci_image = crate::services::oci_promotion::prepare(
+    let oci_image = match crate::services::oci_promotion::prepare(
         &state.db,
         &*source_storage,
         &*target_storage,
         source_repo.id,
         &artifact.path,
     )
-    .await?;
-
-    if crate::services::mcp_write::copy_reuses_recorded_version(
-        &state.db,
-        &target_repo.format,
-        target_repo.id,
-        &artifact.path,
-        &artifact.name,
-        artifact.version.as_deref(),
-    )
     .await
-    .map_err(|e| AppError::Database(e.to_string()))?
     {
-        return Err(AppError::Conflict(
-            crate::services::mcp_write::COPY_REUSES_VERSION.to_string(),
-        ));
-    }
-    super::cleanup_soft_deleted_artifact(&state.db, target_repo.id, &artifact.path).await;
+        Ok(image) => image,
+        Err(error) => {
+            journal_unrecorded_copy(&state.db, &target_repo, &artifact.storage_key, None).await;
+            if is_hold_refusal(&error) {
+                let refusal = failed_response(
+                    build_promotion_source_display(&repo_key, &artifact.path),
+                    build_promotion_target_display(&target_key, &artifact.path),
+                    error.to_string(),
+                );
+                audit.record(artifact_id, &artifact.path, &refusal).await;
+            }
+            return Err(error);
+        }
+    };
+
+    // A deleted row at the target path was purged in the reserved
+    // transaction (`reserve_promotion_target`), so a refusal below restores it.
 
     // Carry the SOURCE artifact's origin onto the copy (#4152). Without an
     // explicit value the `artifacts_origin_fill` trigger derives the origin
@@ -1561,14 +2291,26 @@ pub async fn promote_artifact(
     // that actually supplied the bytes is lost — the shadowing #4050 exists
     // to expose becomes invisible on the path most content takes into a
     // serving repository. The trigger keeps an explicitly supplied origin.
-    let source_origin = crate::services::artifact_origin::recorded_origin(&state.db, artifact.id)
-        .await
-        .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?;
+    let source_origin =
+        match crate::services::artifact_origin::recorded_origin(&state.db, artifact.id).await {
+            Ok(origin) => origin,
+            Err(e) => {
+                journal_unrecorded_copy(
+                    &state.db,
+                    &target_repo,
+                    &artifact.storage_key,
+                    oci_image.as_ref(),
+                )
+                .await;
+                return Err(AppError::Database(e.to_string()));
+            }
+        };
 
     let mcp_server_name =
         crate::services::mcp_write::copy_is_mcp_server_json(&target_repo.format, &artifact.path)
             .then_some(artifact.name.as_str());
-    insert_promoted_artifact_row(
+    let inserted = insert_promoted_artifact_row(
+        tx,
         &state.db,
         new_artifact_id,
         target_repo.id,
@@ -1577,20 +2319,41 @@ pub async fn promote_artifact(
         source_origin,
         oci_image.as_ref(),
         mcp_server_name,
+        Some(&hold_scope.clone().with_image(oci_image.as_ref())),
+        approval_required,
     )
-    .await
-    .map_err(|e| match e {
-        PromotedInsertError::NameCaseConflict(existing) => {
-            PromotedInsertError::name_case_conflict(&artifact.name, existing)
-        }
-        PromotedInsertError::Db(e) if e.to_string().contains("duplicate key") => {
-            AppError::Conflict(format!(
-                "Artifact already exists in target repository: {}",
-                artifact.path
-            ))
-        }
-        PromotedInsertError::Db(e) => AppError::Database(e.to_string()),
-    })?;
+    .await;
+    if let Err(e) = inserted {
+        journal_unrecorded_copy(
+            &state.db,
+            &target_repo,
+            &artifact.storage_key,
+            oci_image.as_ref(),
+        )
+        .await;
+        return Err(match e {
+            PromotedInsertError::NameCaseConflict(existing) => {
+                PromotedInsertError::name_case_conflict(&artifact.name, existing)
+            }
+            PromotedInsertError::ApprovalNotConsumable(error) => error,
+            PromotedInsertError::Held(error) => {
+                let refusal = failed_response(
+                    build_promotion_source_display(&repo_key, &artifact.path),
+                    build_promotion_target_display(&target_key, &artifact.path),
+                    error.to_string(),
+                );
+                audit.record(artifact_id, &artifact.path, &refusal).await;
+                error
+            }
+            PromotedInsertError::Db(e) if e.to_string().contains("duplicate key") => {
+                AppError::Conflict(format!(
+                    "Artifact already exists in target repository: {}",
+                    artifact.path
+                ))
+            }
+            PromotedInsertError::Db(e) => AppError::Database(e.to_string()),
+        });
+    }
 
     let promotion_id = Uuid::new_v4();
     insert_promotion_history_row(
@@ -1710,16 +2473,21 @@ pub async fn promote_artifacts_bulk(
             "skip_policy_check admin override used for bulk promotion"
         );
     }
-    // Unlike the single route (gate before shape, #1376), the shape check runs
-    // first here: it is batch-wide and the gate is per item, so a mis-shaped
-    // batch is refused with 400 before any item's gate is evaluated.
-    validate_promotion_repos(&source_repo, &target_repo)?;
-
     // Tenant-ownership gate (campaign-#4 systemic authz). Enforced once for the
     // whole batch since source/target are fixed across all items; rejects a
     // cross-tenant bulk promotion (corp artifacts -> globex repo) with 403.
+    //
+    // GHSA-gj2p-hv3v-g2cr: ahead of the shape check, as on the single route.
+    // The shape check's 400 says what type and format a repository has, and
+    // used to say it of a target the caller holds no grant on.
     require_promotion_tenant_access(&repo_service, auth.user_id, &source_repo, &target_repo)
         .await?;
+
+    // Unlike the single route (gate before shape, #1376), the shape check runs
+    // before the quality gate here: it is batch-wide and the gate is per item,
+    // so a mis-shaped batch is refused with 400 before any item's gate is
+    // evaluated.
+    validate_promotion_repos(&source_repo, &target_repo)?;
 
     // Approval gate (promotion-approval-gate-bypass). When the source requires
     // approval, each artifact must independently consume its own APPROVED +
@@ -1759,6 +2527,21 @@ pub async fn promote_artifacts_bulk(
 
         let source_display = build_promotion_source_display(&repo_key, &artifact.path);
         let target_display = build_promotion_target_display(&target_key, &artifact.path);
+        // A held or rejected source fails this item, as the single route
+        // refuses it.
+        let hold_scope = SourceHoldScope::new(
+            artifact.id,
+            artifact.repository_id,
+            &artifact.path,
+            &artifact.checksum_sha256,
+        );
+        if let Err(error) = refuse_held_source(&state.db, &hold_scope).await {
+            failed += 1;
+            let resp = failed_response(source_display, target_display, error.to_string());
+            audit.record(*artifact_id, &artifact.path, &resp).await;
+            results.push(resp);
+            continue;
+        }
         match crate::services::rpm_layout::validate_copy(
             &state.db,
             target_repo.id,
@@ -1929,16 +2712,19 @@ pub async fn promote_artifacts_bulk(
             }
         }
 
-        // Approval gate (promotion-approval-gate-bypass): consume this item's
-        // own APPROVED + unconsumed approval row before copying. Runs after the
-        // rule check so a rule-blocked item never spends an approval, and fails
-        // the item (not the batch) when no consumable approval exists.
+        // Approval gate (promotion-approval-gate-bypass): this item's own
+        // APPROVED + unconsumed approval row must exist before copying, and is
+        // consumed where the copy is recorded (see the single route). Runs
+        // after the rule check so a rule-blocked item never spends an approval,
+        // and fails the item (not the batch) when no consumable approval
+        // exists.
         if approval_required {
-            if let Err(e) = super::approval::require_and_consume_approval(
+            if let Err(e) = super::approval::require_consumable_approval(
                 &state.db,
                 *artifact_id,
                 source_repo.id,
                 target_repo.id,
+                &artifact.checksum_sha256,
             )
             .await
             {
@@ -1976,6 +2762,63 @@ pub async fn promote_artifacts_bulk(
             continue;
         }
 
+        // A recorded MCP server version is write-once (#5253): refused
+        // before anything is written to the target.
+        let reused = crate::services::mcp_write::copy_reuses_recorded_version(
+            &state.db,
+            &target_repo.format,
+            target_repo.id,
+            &artifact.path,
+            &artifact.name,
+            artifact.version.as_deref(),
+        )
+        .await;
+        if !matches!(reused, Ok(false)) {
+            failed += 1;
+            let msg = match reused {
+                Ok(_) => crate::services::mcp_write::COPY_REUSES_VERSION.to_string(),
+                Err(e) => crate::api::handlers::db_err_message(&e).to_string(),
+            };
+            results.push(failed_response(source_display, target_display, msg));
+            continue;
+        }
+
+        // GHSA-6vhh-x2pp-j3q8: checked before the copy is written, under the
+        // target's publish lock, held until this item's row commits. See
+        // `reserve_promotion_target`.
+        let tx = match reserve_promotion_target(
+            &state.db,
+            &target_repo,
+            &artifact.path,
+            &artifact.storage_key,
+            &artifact.checksum_sha256,
+        )
+        .await
+        {
+            Ok(TargetReservation::Free(tx)) => tx,
+            Ok(TargetReservation::Taken(taken)) => {
+                failed += 1;
+                results.push(failed_response(
+                    source_display,
+                    target_display,
+                    taken.bulk_message(&artifact.path, &artifact.storage_key),
+                ));
+                continue;
+            }
+            Err(e) => {
+                failed += 1;
+                let msg = match e {
+                    AppError::ServiceUnavailable(msg) => msg,
+                    e => {
+                        crate::api::handlers::internal_err_message("Failed to check the target", &e)
+                            .to_string()
+                    }
+                };
+                results.push(failed_response(source_display, target_display, msg));
+                continue;
+            }
+        };
+
         let source_storage = state.storage_for_repo(&source_repo.storage_location())?;
         let target_storage = state.storage_for_repo(&target_repo.storage_location())?;
 
@@ -2008,6 +2851,13 @@ pub async fn promote_artifacts_bulk(
             Ok(image) => image,
             Err(e) => {
                 failed += 1;
+                journal_unrecorded_copy(&state.db, &target_repo, &artifact.storage_key, None).await;
+                if is_hold_refusal(&e) {
+                    let resp = failed_response(source_display, target_display, e.to_string());
+                    audit.record(*artifact_id, &artifact.path, &resp).await;
+                    results.push(resp);
+                    continue;
+                }
                 results.push(failed_response(
                     source_display,
                     target_display,
@@ -2019,27 +2869,8 @@ pub async fn promote_artifacts_bulk(
         };
 
         let new_artifact_id = Uuid::new_v4();
-        // A recorded MCP server version is write-once (#5253): refused
-        // before the trashed row at the target path is cleared.
-        let reused = crate::services::mcp_write::copy_reuses_recorded_version(
-            &state.db,
-            &target_repo.format,
-            target_repo.id,
-            &artifact.path,
-            &artifact.name,
-            artifact.version.as_deref(),
-        )
-        .await;
-        if !matches!(reused, Ok(false)) {
-            failed += 1;
-            let msg = match reused {
-                Ok(_) => crate::services::mcp_write::COPY_REUSES_VERSION.to_string(),
-                Err(e) => crate::api::handlers::db_err_message(&e).to_string(),
-            };
-            results.push(failed_response(source_display, target_display, msg));
-            continue;
-        }
-        super::cleanup_soft_deleted_artifact(&state.db, target_repo.id, &artifact.path).await;
+        // A deleted row at the target path was purged in this item's
+        // reserved transaction.
         // Same origin carry-over as the single-promote path (#4152): the
         // copy records where the SOURCE artifact's bytes came from, not a
         // fresh `hosted` derivation for the target repository.
@@ -2048,6 +2879,13 @@ pub async fn promote_artifacts_bulk(
                 Ok(origin) => origin,
                 Err(e) => {
                     failed += 1;
+                    journal_unrecorded_copy(
+                        &state.db,
+                        &target_repo,
+                        &artifact.storage_key,
+                        oci_image.as_ref(),
+                    )
+                    .await;
                     results.push(failed_response(
                         source_display,
                         target_display,
@@ -2063,6 +2901,7 @@ pub async fn promote_artifacts_bulk(
         )
         .then_some(artifact.name.as_str());
         let insert_result = insert_promoted_artifact_row(
+            tx,
             &state.db,
             new_artifact_id,
             target_repo.id,
@@ -2071,21 +2910,39 @@ pub async fn promote_artifacts_bulk(
             source_origin,
             oci_image.as_ref(),
             mcp_server_name,
+            Some(&hold_scope.clone().with_image(oci_image.as_ref())),
+            approval_required,
         )
         .await;
 
         if let Err(e) = insert_result {
             failed += 1;
-            let msg = match e {
-                PromotedInsertError::NameCaseConflict(existing) => {
-                    PromotedInsertError::name_case_conflict(&artifact.name, existing).to_string()
-                }
+            journal_unrecorded_copy(
+                &state.db,
+                &target_repo,
+                &artifact.storage_key,
+                oci_image.as_ref(),
+            )
+            .await;
+            let (msg, held) = match e {
+                PromotedInsertError::NameCaseConflict(existing) => (
+                    PromotedInsertError::name_case_conflict(&artifact.name, existing).to_string(),
+                    false,
+                ),
+                PromotedInsertError::Held(error) => (error.to_string(), true),
+                PromotedInsertError::ApprovalNotConsumable(error) => (error.to_string(), false),
                 PromotedInsertError::Db(e) if e.to_string().contains("duplicate key") => {
-                    "Artifact already exists in target".to_string()
+                    ("Artifact already exists in target".to_string(), false)
                 }
-                PromotedInsertError::Db(e) => crate::api::handlers::db_err_message(&e).to_string(),
+                PromotedInsertError::Db(e) => {
+                    (crate::api::handlers::db_err_message(&e).to_string(), false)
+                }
             };
-            results.push(failed_response(source_display, target_display, msg));
+            let resp = failed_response(source_display, target_display, msg);
+            if held {
+                audit.record(*artifact_id, &artifact.path, &resp).await;
+            }
+            results.push(resp);
             continue;
         }
 
@@ -2188,11 +3045,30 @@ pub async fn reject_artifact(
     // and the tenant gate the promote routes apply. Visibility comes first so
     // a caller who cannot read the repository gets its 404 for every
     // artifact id, and the endpoint is not an existence oracle.
-    require_visible(&source_repo, &Some(auth.clone()), &repo_service).await?;
+    // GHSA-cq62-w9h8-9q63: `promote:artifacts` stands in for the read scope.
+    require_visible_for_action(
+        &source_repo,
+        &Some(auth.clone()),
+        &repo_service,
+        "promote:artifacts",
+    )
+    .await?;
+    // The visibility check returns early for a public repository, so the
+    // token allowlist is applied here as well (GHSA-v5vh-rj82-h9p9).
+    require_repo_in_scope_or_missing(&auth, source_repo.id)?;
     let has_promote_scope = auth.is_api_token && auth.has_scope("promote:artifacts");
     ensure_promotion_authorized(auth.is_admin, has_promote_scope)?;
+    // The shared gate words its refusal for a promotion; say what was refused
+    // here.
     require_promotion_tenant_access(&repo_service, auth.user_id, &source_repo, &source_repo)
-        .await?;
+        .await
+        .map_err(|error| match error {
+            AppError::Authorization(_) => AppError::Authorization(format!(
+                "You are not authorized to reject artifacts in the '{}' repository's tenant",
+                source_repo.key
+            )),
+            other => other,
+        })?;
 
     if source_repo.repo_type != RepositoryType::Staging {
         return Err(AppError::Validation(
@@ -2493,7 +3369,7 @@ pub async fn get_release_target(
     // #4473: a READ of the staging repository's configuration, gated like
     // promotion history (#4418) and before the type check, so a caller who
     // cannot read the repository learns neither its link nor its type.
-    require_visible(&repo, &Some(auth.clone()), &repo_service).await?;
+    require_config_visible(&repo, &Some(auth.clone()), &repo_service).await?;
 
     if repo.repo_type != RepositoryType::Staging {
         return Err(AppError::Validation(
@@ -2601,7 +3477,7 @@ pub async fn set_release_target(
     // its existence nor its type; then the token scope, the tenant gate and
     // the repository `admin` action, as on the other configuration routes.
     let caller = Some(auth.clone());
-    require_visible(&staging_repo, &caller, &repo_service).await?;
+    require_config_visible(&staging_repo, &caller, &repo_service).await?;
 
     if staging_repo.repo_type != RepositoryType::Staging {
         return Err(AppError::Validation(
@@ -2615,20 +3491,9 @@ pub async fn set_release_target(
 
     match req.release_repository_key {
         Some(release_key) => {
-            let not_found =
-                || AppError::Validation(format!("Release repository '{}' not found", release_key));
-            let release_repo = repo_service
-                .get_by_key(&release_key)
-                .await
-                .map_err(|_| not_found())?;
-            // A release repository the caller cannot read answers exactly
-            // like a missing one, so the link cannot probe for private keys.
-            require_visible(&release_repo, &caller, &repo_service)
-                .await
-                .map_err(|e| match e {
-                    AppError::NotFound(_) => not_found(),
-                    other => other,
-                })?;
+            // Missing, unreadable and out-of-scope keys answer alike.
+            let release_repo =
+                resolve_linkable_release_repo(&repo_service, &auth, &release_key).await?;
 
             validate_release_target_link(&staging_repo, &release_repo)?;
 
@@ -2821,6 +3686,83 @@ fn build_rejection_response(
 mod tests {
     use super::*;
 
+    /// GHSA-r6vp-hhh9-xm97: a promotion copy into a Cargo repository drops
+    /// the crate's cached sparse-index entry there, as publish does, and
+    /// leaves other crates' entries alone.
+    #[tokio::test]
+    async fn promoted_crate_drops_the_target_index_cache_entry() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (target_id, _target_key, dir) = tdh::create_repo(&pool, "local", "cargo").await;
+        let artifact_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, is_deleted) \
+             VALUES ($1, $2, 'promoted-crate', $3, '1.0.0', 1, $4, \
+             'application/x-tar', $3, false)",
+        )
+        .bind(artifact_id)
+        .bind(target_id)
+        .bind(format!(
+            "crates/promoted-crate/promoted-crate-1.0.0-{artifact_id}.crate"
+        ))
+        .bind("0".repeat(64))
+        .execute(&pool)
+        .await
+        .expect("seed the promoted copy");
+        let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+        for name in ["promoted-crate", "other-crate"] {
+            state.index_cache.write().await.insert(
+                format!("{target_id}:{name}"),
+                (bytes::Bytes::from_static(b"{}"), std::time::Instant::now()),
+            );
+        }
+
+        invalidate_promoted_crate_index(&state, artifact_id, target_id).await;
+
+        let left: Vec<String> = state.index_cache.read().await.keys().cloned().collect();
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(target_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(left, [format!("{target_id}:other-crate")]);
+    }
+
+    /// The source row read where the copy is recorded passes only while it
+    /// is live and holds the bytes that were copied.
+    #[test]
+    fn source_bytes_refusal_needs_the_live_row_with_the_copied_bytes() {
+        let (id, repo) = (Uuid::new_v4(), Uuid::new_v4());
+        let copied = "a".repeat(64);
+        let scope = SourceHoldScope::new(id, repo, "pkg/1.0/pkg.tgz", &copied);
+        let row =
+            |id: Uuid, checksum: String| -> SourceHoldRow { (id, repo, None, None, checksum) };
+        assert!(source_bytes_refusal(&scope, &[row(id, copied.clone())]).is_none());
+        // CHAR(64) padding is not a change.
+        assert!(source_bytes_refusal(&scope, &[row(id, format!("{copied} "))]).is_none());
+        match source_bytes_refusal(&scope, &[]) {
+            Some(AppError::Conflict(msg)) => assert!(msg.contains("deleted"), "{msg}"),
+            other => panic!("a missing source row is a 409, got {other:?}"),
+        }
+        // An alias row of a manifest is not the source's own row.
+        assert!(matches!(
+            source_bytes_refusal(&scope, &[row(Uuid::new_v4(), copied.clone())]),
+            Some(AppError::Conflict(_))
+        ));
+        let now = "b".repeat(64);
+        match source_bytes_refusal(&scope, &[row(id, now.clone())]) {
+            Some(AppError::Conflict(msg)) => assert!(
+                msg.contains(&format!("sha256:{}...", &copied[..12]))
+                    && msg.contains(&format!("sha256:{}...", &now[..12])),
+                "{msg}"
+            ),
+            other => panic!("other bytes are a 409, got {other:?}"),
+        }
+    }
+
     /// #5435: a promotion into an MCP registry refuses a case-only twin of
     /// a recorded server name (`409 mcp_name_case_conflict`, nothing
     /// stored), as publish does; the recorded spelling itself still
@@ -2878,6 +3820,7 @@ mod tests {
         };
         let twin = copy("io.Acme/tool", "2.0.0");
         let err = insert_promoted_artifact_row(
+            pool.begin().await.unwrap(),
             &pool,
             Uuid::new_v4(),
             target,
@@ -2886,6 +3829,8 @@ mod tests {
             None,
             None,
             Some(twin.name.as_str()),
+            None,
+            false,
         )
         .await
         .expect_err("a case-only twin is refused");
@@ -2911,6 +3856,7 @@ mod tests {
         // The recorded spelling promotes a new version.
         let same = copy("io.acme/tool", "2.0.0");
         insert_promoted_artifact_row(
+            pool.begin().await.unwrap(),
             &pool,
             Uuid::new_v4(),
             target,
@@ -2919,6 +3865,8 @@ mod tests {
             None,
             None,
             Some(same.name.as_str()),
+            None,
+            false,
         )
         .await
         .expect("the recorded spelling is not a twin of itself");
@@ -2927,6 +3875,7 @@ mod tests {
         // Replication: the twin is stored as sent, then reported.
         let replicated = copy("IO.ACME/tool", "3.0.0");
         insert_promoted_artifact_row(
+            pool.begin().await.unwrap(),
             &pool,
             replicated.id,
             target,
@@ -2935,6 +3884,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            false,
         )
         .await
         .expect("a replication path stores the twin");
@@ -3144,8 +4095,9 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_tenant_access_public_repo_always_allowed() {
-        // Public repos carry no tenant boundary, so they pass even without a grant.
+    fn test_tenant_access_open_source_repo_allowed() {
+        // A public source passes without a grant. Callers never pass a target
+        // as open (GHSA-gj2p-hv3v-g2cr).
         assert!(promotion_tenant_access_allowed(true, false));
         assert!(promotion_tenant_access_allowed(true, true));
     }
@@ -3712,8 +4664,15 @@ mod tests {
             .find("check_approval_required(")
             .expect("handler must call check_approval_required");
         let consume_idx = body
-            .find("require_and_consume_approval(")
-            .expect("handler must consume an approved approval row when required");
+            .find("require_consumable_approval(")
+            .expect("handler must require an approved approval row when required");
+        assert!(
+            body.contains("approval_required,") && {
+                let insert = handler_source_body(src, "async fn insert_promoted_artifact_row(");
+                insert.contains("require_and_consume_approval(")
+            },
+            "the approval is consumed in the transaction that records the copy"
+        );
 
         assert!(
             gate_block_idx < consume_idx && check_idx < consume_idx,
@@ -3731,7 +4690,8 @@ mod tests {
 
         assert!(
             body.contains("check_approval_required(")
-                && body.contains("require_and_consume_approval("),
+                && body.contains("require_consumable_approval(")
+                && body.contains("approval_required,"),
             "bulk promote must require and consume an approval per item when required"
         );
     }
@@ -5425,6 +6385,839 @@ mod tests {
             );
         }
 
+        /// A source artifact its own repository holds or has rejected is not
+        /// promoted, on either route and even with `skip_policy_check`: the
+        /// single route answers the download gate's 409 (held) or 403
+        /// (rejected), the bulk route fails the item, and nothing reaches the
+        /// target, where the copy would carry no hold.
+        #[tokio::test]
+        async fn test_promote_refuses_a_held_or_rejected_source() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-held-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-held-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "held-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "held-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "held").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let hold = |id: Uuid, status: &'static str| {
+                let pool = pool.clone();
+                async move {
+                    sqlx::query(
+                        "UPDATE artifacts SET quarantine_status = $2, \
+                         quarantine_until = NOW() + INTERVAL '1 day' WHERE id = $1",
+                    )
+                    .bind(id)
+                    .bind(status)
+                    .execute(&pool)
+                    .await
+                    .expect("hold the artifact");
+                }
+            };
+            let single = |artifact: Uuid| {
+                promote_artifact(
+                    State(state.clone()),
+                    Extension(admin_ext(user)),
+                    Path((src_key.clone(), artifact)),
+                    Json(PromoteArtifactRequest {
+                        target_repository: Some(tgt_key.clone()),
+                        skip_policy_check: true,
+                        notes: None,
+                    }),
+                )
+            };
+
+            let held = make_artifact(&pool, src, &storage, "heldq").await;
+            hold(held, "quarantined").await;
+            let held_res = single(held).await;
+
+            let rejected = make_artifact(&pool, src, &storage, "heldr").await;
+            hold(rejected, "rejected").await;
+            let rejected_res = single(rejected).await;
+
+            let bulk = make_artifact(&pool, src, &storage, "heldb").await;
+            hold(bulk, "quarantined").await;
+            let clean = make_artifact(&pool, src, &storage, "heldc").await;
+            let bulk_res = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![bulk, clean],
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+
+            let copies: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("copies");
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            // Every sub-case is checked before failing, so each one's answer
+            // is on record.
+            let mut failures = Vec::new();
+            if !matches!(held_res, Err(AppError::Conflict(_))) {
+                failures.push(format!(
+                    "a held source answers the download gate's 409, got {:?}",
+                    held_res.map(|r| r.0.promoted)
+                ));
+            }
+            if !matches!(rejected_res, Err(AppError::Authorization(_))) {
+                failures.push(format!(
+                    "a rejected source answers the download gate's 403, got {:?}",
+                    rejected_res.map(|r| r.0.promoted)
+                ));
+            }
+            let bulk_res = bulk_res.expect("bulk answers per item");
+            if (bulk_res.0.promoted, bulk_res.0.failed) != (1, 1) {
+                failures.push(format!(
+                    "a held source fails its bulk item and the clean one is promoted: {:?}",
+                    bulk_res.0.results
+                ));
+            }
+            if copies != 1 {
+                failures.push(format!(
+                    "only the clean bulk item may reach the target, found {copies} rows"
+                ));
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// Store `body` as an OCI manifest object of `repo` and record an
+        /// `artifacts` row for it at `v2/<image>/manifests/<reference>`, with
+        /// `status` as its quarantine status. Returns the row id and digest.
+        async fn put_manifest_row(
+            pool: &PgPool,
+            repo: Uuid,
+            storage: &Arc<dyn crate::storage::StorageBackend>,
+            image: &str,
+            reference: Option<&str>,
+            body: &[u8],
+            status: Option<&str>,
+        ) -> (Uuid, String) {
+            let hex = {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(body))
+            };
+            let digest = format!("sha256:{hex}");
+            let key = crate::api::handlers::oci_v2::manifest_storage_key(&digest);
+            storage
+                .put(&key, bytes::Bytes::copy_from_slice(body))
+                .await
+                .expect("put manifest");
+            let reference = reference.unwrap_or(&digest);
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes, \
+                 checksum_sha256, content_type, storage_key, is_deleted, quarantine_status, \
+                 quarantine_until) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, \
+                 'application/vnd.oci.image.manifest.v1+json', $8, false, $9, \
+                 CASE WHEN $9::text IS NULL THEN NULL ELSE NOW() + INTERVAL '1 day' END)",
+            )
+            .bind(id)
+            .bind(repo)
+            .bind(image)
+            .bind(format!("v2/{image}/manifests/{reference}"))
+            .bind(reference)
+            .bind(body.len() as i64)
+            .bind(&hex)
+            .bind(&key)
+            .bind(status)
+            .execute(pool)
+            .await
+            .expect("insert manifest row");
+            (id, digest)
+        }
+
+        async fn tag_manifest(
+            pool: &PgPool,
+            repo: Uuid,
+            image: &str,
+            tag: &str,
+            digest: &str,
+            ct: &str,
+        ) {
+            sqlx::query(
+                "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, \
+                 manifest_content_type) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(repo)
+            .bind(image)
+            .bind(tag)
+            .bind(digest)
+            .bind(ct)
+            .execute(pool)
+            .await
+            .expect("tag manifest");
+        }
+
+        /// A hold on an OCI manifest binds to its bytes, under every reference
+        /// (#5457): with tag `1.0` rejected and tag `latest` naming the same
+        /// digest unheld, promoting `latest` is refused with the rejection's
+        /// 403, on the single and the bulk route, and nothing reaches the
+        /// target, where the copy would carry no hold.
+        #[tokio::test]
+        async fn test_promote_refuses_a_clean_tag_of_a_rejected_manifest() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-alias-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-alias-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "alias-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "alias-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "alias").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let body = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":2},"layers":[]}"#;
+            let (_, digest) = put_manifest_row(
+                &pool,
+                src,
+                &storage,
+                "img",
+                Some("1.0"),
+                body,
+                Some("rejected"),
+            )
+            .await;
+            let (latest, _) =
+                put_manifest_row(&pool, src, &storage, "img", Some("latest"), body, None).await;
+            assert!(digest.starts_with("sha256:"));
+
+            let single = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), latest)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+            let bulk = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![latest],
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+            let copies: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("copies");
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            let mut failures = Vec::new();
+            if !matches!(single, Err(AppError::Authorization(_))) {
+                failures.push(format!(
+                    "a clean tag of a rejected manifest answers 403, got {:?}",
+                    single.map(|r| r.0.promoted)
+                ));
+            }
+            let bulk = bulk.expect("bulk answers per item");
+            if (bulk.0.promoted, bulk.0.failed) != (0, 1) {
+                failures.push(format!("the bulk item fails: {:?}", bulk.0.results));
+            }
+            if copies != 0 {
+                failures.push(format!("nothing may reach the target, found {copies} rows"));
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// A migrated manifest's source-layout row
+        /// (`<image>/<reference>/manifest.json`) is one of its aliases: with
+        /// the canonical `v2/.../manifests/1.0` row rejected, promoting the
+        /// clean legacy row is refused with the rejection's 403, and nothing
+        /// reaches the target (where the startup reindex would register the
+        /// migrated copy and serve it).
+        #[tokio::test]
+        async fn test_promote_refuses_a_clean_legacy_alias_of_a_rejected_manifest() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-legacy-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-legacy-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "legacy-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "legacy-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "legacy").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let body = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","size":2},"layers":[]}"#;
+            let (_, digest) = put_manifest_row(
+                &pool,
+                src,
+                &storage,
+                "img",
+                Some("1.0"),
+                body,
+                Some("rejected"),
+            )
+            .await;
+            let hex = digest.trim_start_matches("sha256:").to_string();
+            let legacy = Uuid::new_v4();
+            let legacy_path = "img/1.0/manifest.json";
+            storage
+                .put(legacy_path, bytes::Bytes::from_static(body))
+                .await
+                .expect("put legacy object");
+            sqlx::query(
+                "INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes, \
+                 checksum_sha256, content_type, storage_key, is_deleted) \
+                 VALUES ($1, $2, 'img', $3, '1.0', $4, $5, \
+                 'application/vnd.oci.image.manifest.v1+json', $3, false)",
+            )
+            .bind(legacy)
+            .bind(src)
+            .bind(legacy_path)
+            .bind(body.len() as i64)
+            .bind(&hex)
+            .execute(&pool)
+            .await
+            .expect("insert legacy row");
+
+            let single = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), legacy)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+            let copies: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("copies");
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            let mut failures = Vec::new();
+            if !matches!(single, Err(AppError::Authorization(_))) {
+                failures.push(format!(
+                    "a clean legacy alias of a rejected manifest answers 403, got {:?}",
+                    single.map(|r| r.0.promoted)
+                ));
+            }
+            if copies != 0 {
+                failures.push(format!("nothing may reach the target, found {copies} rows"));
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// The approval an approval-required source needs is spent only with
+        /// the copy it authorizes: a promotion refused after the approval
+        /// check (here, an index whose child manifest is held, found while
+        /// the image is walked) answers the hold's 409 and leaves the
+        /// approval unconsumed for a later promotion.
+        #[tokio::test]
+        async fn test_a_late_hold_refusal_does_not_spend_the_approval() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-spend-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-spend-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "spend-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "spend-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "spend").await;
+            let requester = make_admin(&pool, "spend-r").await;
+            sqlx::query("UPDATE repositories SET require_approval = true WHERE id = $1")
+                .bind(src)
+                .execute(&pool)
+                .await
+                .expect("require approval");
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let child = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:3333333333333333333333333333333333333333333333333333333333333333","size":2},"layers":[]}"#;
+            let (_, child_digest) = put_manifest_row(
+                &pool,
+                src,
+                &storage,
+                "app",
+                None,
+                child,
+                Some("quarantined"),
+            )
+            .await;
+            let index = format!(
+                r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{child_digest}","size":{}}}]}}"#,
+                child.len()
+            );
+            let (root, index_digest) = put_manifest_row(
+                &pool,
+                src,
+                &storage,
+                "app",
+                Some("v1"),
+                index.as_bytes(),
+                None,
+            )
+            .await;
+            tag_manifest(
+                &pool,
+                src,
+                "app",
+                "v1",
+                &index_digest,
+                "application/vnd.oci.image.index.v1+json",
+            )
+            .await;
+            let approval = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO promotion_approvals (id, artifact_id, source_repo_id, target_repo_id, \
+                 requested_by, status, skip_policy_check, reviewed_at, consumed_at) \
+                 VALUES ($1, $2, $3, $4, $5, 'approved', true, NOW(), NULL)",
+            )
+            .bind(approval)
+            .bind(root)
+            .bind(src)
+            .bind(tgt)
+            .bind(requester)
+            .execute(&pool)
+            .await
+            .expect("approved approval");
+
+            let single = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), root)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+            let (unspent,): (bool,) =
+                sqlx::query_as("SELECT consumed_at IS NULL FROM promotion_approvals WHERE id = $1")
+                    .bind(approval)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("approval row");
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(requester)
+                .execute(&pool)
+                .await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            let mut failures = Vec::new();
+            if !matches!(single, Err(AppError::Conflict(_))) {
+                failures.push(format!(
+                    "an index with a held child answers 409, got {:?}",
+                    single.map(|r| r.0.promoted)
+                ));
+            }
+            if !unspent {
+                failures.push("the refused promotion spent the approval".into());
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// Write `content` over `artifact`'s object and row in place, as a
+        /// re-upload to the same path does: the row keeps its id and gets new
+        /// bytes. Returns the new sha256.
+        async fn overwrite_in_place(
+            pool: &PgPool,
+            storage: &Arc<dyn crate::storage::StorageBackend>,
+            artifact: Uuid,
+            content: &'static [u8],
+        ) -> String {
+            use sha2::{Digest, Sha256};
+            let checksum = format!("{:x}", Sha256::digest(content));
+            let key: String = sqlx::query_scalar("SELECT storage_key FROM artifacts WHERE id = $1")
+                .bind(artifact)
+                .fetch_one(pool)
+                .await
+                .expect("storage key");
+            storage
+                .put(&key, bytes::Bytes::from_static(content))
+                .await
+                .expect("overwrite object");
+            sqlx::query(
+                "UPDATE artifacts SET checksum_sha256 = $2, size_bytes = $3, updated_at = NOW() \
+                 WHERE id = $1",
+            )
+            .bind(artifact)
+            .bind(&checksum)
+            .bind(content.len() as i64)
+            .execute(pool)
+            .await
+            .expect("overwrite row");
+            checksum
+        }
+
+        /// An approval authorizes the bytes it was requested for. Once other
+        /// bytes are written over the artifact (same id), promoting it from an
+        /// approval-required source is refused, single and bulk, nothing
+        /// reaches the target, and the approval is not spent.
+        #[tokio::test]
+        async fn test_promote_refuses_an_approval_for_bytes_written_after_it() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-pswap-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-pswap-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "pswap-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "pswap-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "pswap").await;
+            let requester = make_admin(&pool, "pswap-r").await;
+            sqlx::query("UPDATE repositories SET require_approval = true WHERE id = $1")
+                .bind(src)
+                .execute(&pool)
+                .await
+                .expect("require approval");
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "pswap").await;
+            let approval = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO promotion_approvals (id, artifact_id, source_repo_id, target_repo_id, \
+                 requested_by, status, skip_policy_check, reviewed_by, reviewed_at, consumed_at) \
+                 VALUES ($1, $2, $3, $4, $5, 'approved', true, $6, NOW(), NULL)",
+            )
+            .bind(approval)
+            .bind(artifact)
+            .bind(src)
+            .bind(tgt)
+            .bind(requester)
+            .bind(user)
+            .execute(&pool)
+            .await
+            .expect("approved approval");
+            let written =
+                overwrite_in_place(&pool, &storage, artifact, b"bytes written after approval")
+                    .await;
+
+            let single = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+            let bulk = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![artifact],
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+            let promoted: Vec<String> = sqlx::query_scalar(
+                "SELECT checksum_sha256 FROM artifacts WHERE repository_id = $1",
+            )
+            .bind(tgt)
+            .fetch_all(&pool)
+            .await
+            .expect("target rows");
+            let (unspent,): (bool,) =
+                sqlx::query_as("SELECT consumed_at IS NULL FROM promotion_approvals WHERE id = $1")
+                    .bind(approval)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("approval row");
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(requester)
+                .execute(&pool)
+                .await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            let mut failures = Vec::new();
+            match &single {
+                Err(AppError::Conflict(msg)) if msg.contains("bytes it holds now") => {}
+                other => failures.push(format!(
+                    "an approval for other bytes answers the OtherBytes 409, got {:?}",
+                    other
+                        .as_ref()
+                        .map(|r| r.0.promoted)
+                        .map_err(|e| e.to_string())
+                )),
+            }
+            match bulk {
+                Ok(res)
+                    if res.0.promoted == 0
+                        && res.0.failed == 1
+                        && res.0.results.iter().all(|r| {
+                            r.message
+                                .as_deref()
+                                .is_some_and(|m| m.contains("bytes it holds now"))
+                        }) => {}
+                other => failures.push(format!(
+                    "the bulk item fails with the OtherBytes refusal, got {:?}",
+                    other.map(|r| r.0.results).map_err(|e| e.to_string())
+                )),
+            }
+            if !promoted.is_empty() {
+                failures.push(format!(
+                    "nothing may reach the target, found {promoted:?} (overwritten: {written})"
+                ));
+            }
+            if !unspent {
+                failures.push("the refused promotion spent the approval".into());
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// The source row is read again where the copy is recorded. If it was
+        /// rejected and trashed while its bytes were copied, or overwritten
+        /// with other bytes, the copy is not recorded: the commit answers 409
+        /// and the target gets no row.
+        #[tokio::test]
+        async fn test_a_source_trashed_or_overwritten_during_the_copy_is_not_recorded() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-tcopy-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-tcopy-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "tcopy-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "tcopy-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "tcopy").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let mut failures = Vec::new();
+            for case in ["rejected then trashed", "overwritten"] {
+                let id = make_artifact(&pool, src, &storage, "tcopy").await;
+                // What the promotion read and copied.
+                let captured = fetch_source_artifact(&pool, id, src)
+                    .await
+                    .expect("read source")
+                    .expect("live source");
+                let scope = SourceHoldScope::new(
+                    captured.id,
+                    captured.repository_id,
+                    &captured.path,
+                    &captured.checksum_sha256,
+                );
+                // Meanwhile, during the copy.
+                if case == "overwritten" {
+                    overwrite_in_place(&pool, &storage, id, b"bytes written during the copy").await;
+                } else {
+                    sqlx::query(
+                        "UPDATE artifacts SET quarantine_status = 'rejected' WHERE id = $1",
+                    )
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .expect("reject");
+                    sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+                        .bind(id)
+                        .execute(&pool)
+                        .await
+                        .expect("trash");
+                }
+                let recorded = insert_promoted_artifact_row(
+                    pool.begin().await.unwrap(),
+                    &pool,
+                    Uuid::new_v4(),
+                    tgt,
+                    &captured,
+                    user,
+                    None,
+                    None,
+                    None,
+                    Some(&scope),
+                    false,
+                )
+                .await;
+                if !matches!(
+                    recorded,
+                    Err(PromotedInsertError::Held(AppError::Conflict(_)))
+                ) {
+                    failures.push(format!(
+                        "a source {case} during the copy is refused with 409, got {recorded:?}"
+                    ));
+                }
+                let copies: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                        .bind(tgt)
+                        .fetch_one(&pool)
+                        .await
+                        .expect("copies");
+                if copies != 0 {
+                    failures.push(format!(
+                        "a source {case} during the copy reached the target"
+                    ));
+                    let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+                        .bind(tgt)
+                        .execute(&pool)
+                        .await;
+                }
+            }
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// An index's child manifests are copied with it (#4578), so a hold on
+        /// a child holds the promotion: an unheld index tag whose child is
+        /// quarantined is refused with the hold's 409, and nothing (no row,
+        /// no object) reaches the target.
+        #[tokio::test]
+        async fn test_promote_refuses_an_index_with_a_held_child() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-child-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-child-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "child-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "child-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "child").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let target_storage = storage_for(&state, &pool, tgt).await;
+            // A complete image: the child's config blob is in the source.
+            let config = b"{}";
+            let config_digest = {
+                use sha2::{Digest, Sha256};
+                format!("sha256:{:x}", Sha256::digest(config))
+            };
+            let config_key = format!("oci-blobs/{config_digest}");
+            storage
+                .put(&config_key, bytes::Bytes::from_static(config))
+                .await
+                .expect("put config");
+            sqlx::query(
+                "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
+                 VALUES ($1, $2, 2, $3)",
+            )
+            .bind(src)
+            .bind(&config_digest)
+            .bind(&config_key)
+            .execute(&pool)
+            .await
+            .expect("blob row");
+            let child = format!(
+                r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{config_digest}","size":2}},"layers":[]}}"#
+            );
+            let child = child.as_bytes();
+            let (_, child_digest) = put_manifest_row(
+                &pool,
+                src,
+                &storage,
+                "app",
+                None,
+                child,
+                Some("quarantined"),
+            )
+            .await;
+            let index = format!(
+                r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{child_digest}","size":{}}}]}}"#,
+                child.len()
+            );
+            let (root, index_digest) = put_manifest_row(
+                &pool,
+                src,
+                &storage,
+                "app",
+                Some("v1"),
+                index.as_bytes(),
+                None,
+            )
+            .await;
+            tag_manifest(
+                &pool,
+                src,
+                "app",
+                "v1",
+                &index_digest,
+                "application/vnd.oci.image.index.v1+json",
+            )
+            .await;
+
+            let single = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), root)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+            let copies: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("copies");
+            let child_copied = target_storage
+                .exists(&crate::api::handlers::oci_v2::manifest_storage_key(
+                    &child_digest,
+                ))
+                .await
+                .unwrap_or(false);
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            let mut failures = Vec::new();
+            if !matches!(single, Err(AppError::Conflict(_))) {
+                failures.push(format!(
+                    "an index with a held child answers 409, got {:?}",
+                    single.map(|r| r.0.promoted)
+                ));
+            }
+            if copies != 0 {
+                failures.push(format!("no row may reach the target, found {copies}"));
+            }
+            if child_copied {
+                failures.push("the held child's object was copied to the target".into());
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
         /// #6549: the approval execute path is the third promote route and
         /// announces its copy through the same helper.
         #[test]
@@ -5645,6 +7438,8 @@ mod tests {
             let admin = make_admin(&pool, "b5153a").await;
             let tenant_admin = make_tenant_admin(&pool, "b5153t").await;
             grant_repo(&pool, tenant_admin, src).await;
+            // GHSA-gj2p-hv3v-g2cr: a public target takes a grant like any other.
+            grant_repo(&pool, tenant_admin, tgt).await;
             tdh::publish_repo(&pool, tgt).await;
             sqlx::query(
                 "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
@@ -5851,6 +7646,80 @@ mod tests {
             assert!(target_has_artifact(&pool, tgt, "st").await);
 
             cleanup(&pool, &[src, tgt], corp_admin).await;
+        }
+
+        /// GHSA-gj2p-hv3v-g2cr: a public target carries no tenant, but writing
+        /// into it is still a write: an admin bound to the source has no
+        /// standing in the target until it holds a grant there.
+        #[tokio::test]
+        async fn test_promote_into_public_target_takes_a_grant() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-pub-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-pub-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "pub-corp-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "pub-open-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            tdh::publish_repo(&pool, tgt).await;
+            let corp_admin = make_tenant_admin(&pool, "pub-corp").await;
+            grant_repo(&pool, corp_admin, src).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "pub").await;
+
+            let single = || {
+                promote_artifact(
+                    State(state.clone()),
+                    Extension(admin_ext(corp_admin)),
+                    Path((src_key.clone(), artifact)),
+                    Json(PromoteArtifactRequest {
+                        target_repository: Some(tgt_key.clone()),
+                        skip_policy_check: false,
+                        notes: None,
+                    }),
+                )
+            };
+            let refused_single = single().await;
+            let refused_bulk = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(corp_admin)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![artifact],
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await;
+            let copied_when_refused = target_has_artifact(&pool, tgt, "pub").await;
+            // Control: the grant is the only thing missing.
+            grant_repo(&pool, corp_admin, tgt).await;
+            let granted = single().await;
+            let copied_when_granted = target_has_artifact(&pool, tgt, "pub").await;
+            cleanup(&pool, &[src, tgt], corp_admin).await;
+
+            assert!(
+                matches!(refused_single, Err(AppError::Authorization(_))),
+                "single: {:?}",
+                refused_single.map(|r| r.0.promoted)
+            );
+            assert!(
+                matches!(refused_bulk, Err(AppError::Authorization(_))),
+                "bulk: {:?}",
+                refused_bulk.map(|_| ())
+            );
+            assert!(
+                !copied_when_refused,
+                "the artifact must not reach the public repository"
+            );
+            assert!(
+                granted.is_ok_and(|r| r.0.promoted),
+                "a grant on the public target promotes"
+            );
+            assert!(copied_when_granted);
         }
 
         // ---- #2042: grantable promote:artifacts scope on service-account tokens
@@ -6973,6 +8842,898 @@ mod tests {
             let _ = std::fs::remove_dir_all(&sdir);
             let _ = std::fs::remove_dir_all(&tdir);
         }
+
+        // ---- GHSA-v5vh-rj82-h9p9: repository-restricted tokens -----------
+        //
+        // A token restricted to repository A must not promote, reject, file,
+        // approve or reject approvals for a pair outside its allowlist, even
+        // when its owner holds grants on both repositories or the repository
+        // is public. Each denial case fails on the unpatched handlers; the
+        // allowlisted cases pass on both.
+        mod ghsa_v5vh {
+            use super::*;
+            use crate::api::handlers::approval;
+            use crate::models::access_scope::AccessScope;
+
+            struct World {
+                pool: PgPool,
+                state: SharedState,
+                a_key: String,
+                b_key: String,
+                pub_key: String,
+                a: Uuid,
+                b: Uuid,
+                c: Uuid,
+                public: Uuid,
+                owner: Uuid,
+                admin: Uuid,
+                approver: Uuid,
+                storage: Arc<dyn crate::storage::StorageBackend>,
+                pub_storage: Arc<dyn crate::storage::StorageBackend>,
+            }
+
+            async fn set_staging(pool: &PgPool, id: Uuid) {
+                sqlx::query("UPDATE repositories SET repo_type = 'staging' WHERE id = $1")
+                    .bind(id)
+                    .execute(pool)
+                    .await
+                    .expect("make staging");
+            }
+
+            /// staging-a (private staging), release-b and release-c (private
+            /// local), staging-pub (public staging). `owner` holds grants on
+            /// A and B; `admin` and `approver` are global admins.
+            async fn world() -> Option<World> {
+                let pool = tdh::try_pool().await?;
+                let dir =
+                    |t: &str| std::env::temp_dir().join(format!("v5vh-{t}-{}", Uuid::new_v4()));
+                let (ad, bd, cd, pd) = (dir("a"), dir("b"), dir("c"), dir("p"));
+                let a_key = make_repo_key(&pool, "v5vh-a", &ad).await;
+                let b_key = make_repo_key(&pool, "v5vh-b", &bd).await;
+                let c_key = make_repo_key(&pool, "v5vh-c", &cd).await;
+                let pub_key = make_repo_key(&pool, "v5vh-p", &pd).await;
+                let a = repo_id_for_key(&pool, &a_key).await;
+                let b = repo_id_for_key(&pool, &b_key).await;
+                let c = repo_id_for_key(&pool, &c_key).await;
+                let public = repo_id_for_key(&pool, &pub_key).await;
+                set_staging(&pool, a).await;
+                set_staging(&pool, public).await;
+                sqlx::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
+                    .bind(public)
+                    .execute(&pool)
+                    .await
+                    .expect("make public");
+                let owner = make_tenant_admin(&pool, "v5vh-ci").await;
+                grant_repo(&pool, owner, a).await;
+                grant_repo(&pool, owner, b).await;
+                let admin = make_admin(&pool, "v5vh-adm").await;
+                let approver = make_admin(&pool, "v5vh-apr").await;
+                let state = tdh::build_state(pool.clone(), ad.to_str().unwrap());
+                let storage = storage_for(&state, &pool, a).await;
+                let pub_storage = storage_for(&state, &pool, public).await;
+                Some(World {
+                    pool,
+                    state,
+                    a_key,
+                    b_key,
+                    pub_key,
+                    a,
+                    b,
+                    c,
+                    public,
+                    owner,
+                    admin,
+                    approver,
+                    storage,
+                    pub_storage,
+                })
+            }
+
+            impl World {
+                async fn teardown(self) {
+                    cleanup(
+                        &self.pool,
+                        &[self.a, self.b, self.c, self.public],
+                        self.owner,
+                    )
+                    .await;
+                    cleanup(&self.pool, &[], self.admin).await;
+                    cleanup(&self.pool, &[], self.approver).await;
+                }
+            }
+
+            /// The `ci` token: non-admin, `promote:artifacts`, restricted.
+            fn ci_token(user: Uuid, allowed: Vec<Uuid>) -> AuthExtension {
+                let mut ext = scoped_token_ext(user, &["promote:artifacts"]);
+                ext.allowed_repo_ids = AccessScope::Restricted(allowed);
+                ext
+            }
+
+            /// The `approver` token: admin with the `admin` scope, restricted.
+            fn admin_token(user: Uuid, allowed: Vec<Uuid>) -> AuthExtension {
+                let mut ext = admin_ext(user);
+                ext.is_api_token = true;
+                ext.scopes = Some(vec!["admin".to_string()]);
+                ext.allowed_repo_ids = AccessScope::Restricted(allowed);
+                ext
+            }
+
+            /// The error of a request the test expects to be refused.
+            fn denied<T>(res: Result<T>, what: &str) -> AppError {
+                match res {
+                    Err(e) => e,
+                    Ok(_) => panic!("{what}"),
+                }
+            }
+
+            /// Out of scope by key answers like a key that does not exist.
+            fn is_missing_key(err: &AppError) -> bool {
+                matches!(err, AppError::NotFound(m) if m == "Repository not found")
+            }
+
+            fn is_missing_release_key(err: &AppError) -> bool {
+                matches!(err, AppError::Validation(m) if m.starts_with("Release repository") && m.ends_with("not found"))
+            }
+
+            fn is_token_scope_denial(err: &AppError) -> bool {
+                matches!(err, AppError::Authorization(m) if m.contains("Token does not have access"))
+            }
+
+            fn review() -> approval::ReviewRequest {
+                approval::ReviewRequest {
+                    notes: None,
+                    skip_policy_check: false,
+                    expected_checksum_sha256: None,
+                }
+            }
+
+            async fn file_approval(w: &World, artifact: Uuid) -> Uuid {
+                let id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO promotion_approvals (id, artifact_id, source_repo_id, target_repo_id, \
+                     requested_by, status, skip_policy_check) \
+                     VALUES ($1, $2, $3, $4, $5, 'pending', false)",
+                )
+                .bind(id)
+                .bind(artifact)
+                .bind(w.a)
+                .bind(w.b)
+                .bind(w.admin)
+                .execute(&w.pool)
+                .await
+                .expect("file approval");
+                id
+            }
+
+            async fn approval_status(pool: &PgPool, id: Uuid) -> String {
+                sqlx::query_scalar("SELECT status FROM promotion_approvals WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .expect("approval status")
+            }
+
+            fn promote_req(target: &str) -> PromoteArtifactRequest {
+                PromoteArtifactRequest {
+                    target_repository: Some(target.to_string()),
+                    skip_policy_check: false,
+                    notes: None,
+                }
+            }
+
+            /// A promotion decision needs BOTH repositories in the token:
+            /// either one alone is refused. No database.
+            #[test]
+            fn pair_check_needs_source_and_target() {
+                let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+                let user = Uuid::new_v4();
+                let pair = |allowed: Vec<Uuid>| {
+                    require_token_scope_for_pair(&ci_token(user, allowed), a, b)
+                };
+                assert!(pair(vec![a, b]).is_ok(), "both named");
+                let source_only = denied(pair(vec![a]), "source only");
+                assert!(is_token_scope_denial(&source_only), "{source_only:?}");
+                let target_only = denied(pair(vec![b]), "target only");
+                assert!(is_token_scope_denial(&target_only), "{target_only:?}");
+                assert!(pair(vec![]).is_err(), "empty allowlist");
+                assert!(
+                    require_token_scope_for_pair(&scoped_token_ext(user, &[]), a, b).is_ok(),
+                    "an unrestricted token passes"
+                );
+            }
+
+            /// Approve and reject with a token naming only one end.
+            #[tokio::test]
+            async fn approve_and_reject_naming_one_end_denied() {
+                let Some(w) = world().await else { return };
+                let a10 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a10").await;
+                let ap = file_approval(&w, a10).await;
+                let mut results = Vec::new();
+                for allowed in [vec![w.a], vec![w.b]] {
+                    results.push(
+                        approval::approve_promotion(
+                            State(w.state.clone()),
+                            Extension(admin_token(w.approver, allowed.clone())),
+                            Path(ap),
+                            Json(review()),
+                        )
+                        .await
+                        .map(|_| ()),
+                    );
+                    results.push(
+                        approval::reject_promotion(
+                            State(w.state.clone()),
+                            Extension(admin_token(w.approver, allowed)),
+                            Path(ap),
+                            Json(review()),
+                        )
+                        .await
+                        .map(|_| ()),
+                    );
+                }
+                let status = approval_status(&w.pool, ap).await;
+                let leaked = target_has_artifact(&w.pool, w.b, "v5vh-a10").await;
+                w.teardown().await;
+                for (i, res) in results.into_iter().enumerate() {
+                    let err = denied(res, "one end outside the allowlist");
+                    assert!(is_token_scope_denial(&err), "case {i}: {err:?}");
+                }
+                assert_eq!(status, "pending");
+                assert!(!leaked, "nothing may land in release-b");
+            }
+
+            /// A public source passes the visibility check for any token, so
+            /// only the allowlist keeps an approval request out of it.
+            #[tokio::test]
+            async fn approval_request_from_public_source_outside_allowlist_denied() {
+                let Some(w) = world().await else { return };
+                let p2 = make_artifact(&w.pool, w.public, &w.pub_storage, "v5vh-p2").await;
+                let res = approval::request_approval(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.b])),
+                    Json(approval::ApprovalRequest {
+                        source_repository: w.pub_key.clone(),
+                        target_repository: w.b_key.clone(),
+                        artifact_id: p2,
+                        notes: None,
+                        skip_policy_check: false,
+                    }),
+                )
+                .await;
+                let filed: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM promotion_approvals WHERE artifact_id = $1",
+                )
+                .bind(p2)
+                .fetch_one(&w.pool)
+                .await
+                .expect("count");
+                w.teardown().await;
+                let err = denied(res, "request from a public source outside the allowlist");
+                assert!(is_missing_key(&err), "request: {err:?}");
+                assert_eq!(filed, 0, "no approval row may be written");
+            }
+
+            /// Bulk promotion from a source the token does not name.
+            #[tokio::test]
+            async fn bulk_promote_from_out_of_scope_source_hidden() {
+                let Some(w) = world().await else { return };
+                let a11 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a11").await;
+                let res = promote_artifacts_bulk(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.b])),
+                    Path(w.a_key.clone()),
+                    Json(BulkPromoteRequest {
+                        target_repository: Some(w.b_key.clone()),
+                        artifact_ids: vec![a11],
+                        skip_policy_check: false,
+                        notes: None,
+                    }),
+                )
+                .await;
+                let leaked = target_has_artifact(&w.pool, w.b, "v5vh-a11").await;
+                w.teardown().await;
+                let err = denied(res, "bulk promote from an out-of-scope source");
+                assert!(is_missing_key(&err), "bulk: {err:?}");
+                assert!(!leaked, "nothing may land in release-b");
+            }
+
+            /// The refusal for a target other than the linked release
+            /// repository names that repository only to a caller who can
+            /// read it.
+            #[tokio::test]
+            async fn release_link_refusal_names_the_link_only_to_a_reader() {
+                let Some(w) = world().await else { return };
+                let a12 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a12").await;
+                let c_key: String =
+                    sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                        .bind(w.c)
+                        .fetch_one(&w.pool)
+                        .await
+                        .expect("c key");
+                sqlx::query(
+                    "INSERT INTO repository_config (repository_id, key, value) \
+                     VALUES ($1, 'release_repository_id', $2)",
+                )
+                .bind(w.a)
+                .bind(w.c.to_string())
+                .execute(&w.pool)
+                .await
+                .expect("link staging-a to release-c");
+                let promote = |auth: AuthExtension| {
+                    promote_artifact(
+                        State(w.state.clone()),
+                        Extension(auth),
+                        Path((w.a_key.clone(), a12)),
+                        Json(promote_req(&w.b_key)),
+                    )
+                };
+                let scoped = promote(ci_token(w.owner, vec![w.a, w.b])).await;
+                let admin = promote(admin_ext(w.admin)).await;
+                let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+                    .bind(w.a)
+                    .execute(&w.pool)
+                    .await;
+                w.teardown().await;
+                let scoped = denied(scoped, "a target other than the link");
+                assert!(
+                    matches!(&scoped, AppError::Validation(m)
+                        if m.contains("linked to a release repository") && !m.contains(&c_key)),
+                    "the link must not be named: {scoped:?}"
+                );
+                let admin = denied(admin, "a target other than the link");
+                assert!(
+                    matches!(&admin, AppError::Validation(m) if m.contains(&c_key)),
+                    "an admin is still told the link: {admin:?}"
+                );
+            }
+
+            /// Through the production router with a real API token pinned to
+            /// staging-a: the credential the middleware actually builds.
+            #[tokio::test]
+            async fn real_restricted_token_through_the_router() {
+                let Some(w) = world().await else { return };
+                let a13 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a13").await;
+                let auth_service = crate::services::auth_service::AuthService::new(
+                    w.state.db.clone(),
+                    Arc::new(w.state.config.clone()),
+                );
+                let mut tokens = Vec::new();
+                for repos in [vec![w.a], vec![w.a, w.b]] {
+                    let (token, token_id) = auth_service
+                        .generate_api_token(
+                            w.owner,
+                            "v5vh-router",
+                            vec!["promote:artifacts".to_string()],
+                            None,
+                        )
+                        .await
+                        .expect("mint API token");
+                    for repo in repos {
+                        sqlx::query(
+                            "INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)",
+                        )
+                        .bind(token_id)
+                        .bind(repo)
+                        .execute(&w.pool)
+                        .await
+                        .expect("pin token to repo");
+                    }
+                    tokens.push(token);
+                }
+                let app = crate::api::routes::create_router(w.state.clone());
+                let send = |token: String| {
+                    let req = axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!(
+                            "/api/v1/promotion/repositories/{}/artifacts/{a13}/promote",
+                            w.a_key
+                        ))
+                        .header("content-type", "application/json")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(axum::body::Body::from(
+                            serde_json::json!({ "target_repository": w.b_key }).to_string(),
+                        ))
+                        .expect("request");
+                    tdh::send(app.clone(), req)
+                };
+                let (refused, refused_body) = send(tokens[0].clone()).await;
+                let leaked = target_has_artifact(&w.pool, w.b, "v5vh-a13").await;
+                let (allowed, allowed_body) = send(tokens[1].clone()).await;
+                let landed = target_has_artifact(&w.pool, w.b, "v5vh-a13").await;
+                w.teardown().await;
+                assert_eq!(
+                    refused,
+                    axum::http::StatusCode::NOT_FOUND,
+                    "{}",
+                    String::from_utf8_lossy(&refused_body)
+                );
+                assert!(!leaked, "nothing may land in release-b");
+                assert_eq!(
+                    allowed,
+                    axum::http::StatusCode::OK,
+                    "{}",
+                    String::from_utf8_lossy(&allowed_body)
+                );
+                assert!(landed, "a token naming both repositories promotes");
+            }
+
+            #[tokio::test]
+            async fn single_and_bulk_promote_outside_allowlist_denied() {
+                let Some(w) = world().await else { return };
+                let a1 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a1").await;
+                let a3 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a3").await;
+
+                let single = promote_artifact(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a])),
+                    Path((w.a_key.clone(), a1)),
+                    Json(promote_req(&w.b_key)),
+                )
+                .await;
+                let bulk = promote_artifacts_bulk(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a])),
+                    Path(w.a_key.clone()),
+                    Json(BulkPromoteRequest {
+                        target_repository: Some(w.b_key.clone()),
+                        artifact_ids: vec![a3],
+                        skip_policy_check: false,
+                        notes: None,
+                    }),
+                )
+                .await;
+                let leaked_1 = target_has_artifact(&w.pool, w.b, "v5vh-a1").await;
+                let leaked_3 = target_has_artifact(&w.pool, w.b, "v5vh-a3").await;
+                // Allowlisted control: the same token naming both repositories.
+                let allowed = promote_artifact(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a, w.b])),
+                    Path((w.a_key.clone(), a1)),
+                    Json(promote_req(&w.b_key)),
+                )
+                .await;
+                w.teardown().await;
+
+                let single = denied(single, "single promote A->B must be refused");
+                assert!(is_missing_key(&single), "single: {single:?}");
+                let bulk = denied(bulk, "bulk promote A->B must be refused");
+                assert!(is_missing_key(&bulk), "bulk: {bulk:?}");
+                assert!(!leaked_1 && !leaked_3, "nothing may land in release-b");
+                assert!(
+                    allowed.map(|r| r.0.promoted).unwrap_or(false),
+                    "a token naming both repositories still promotes"
+                );
+            }
+
+            #[tokio::test]
+            async fn reject_in_public_staging_outside_allowlist_denied() {
+                let Some(w) = world().await else { return };
+                let p1 = make_artifact(&w.pool, w.public, &w.pub_storage, "v5vh-p1").await;
+                // Rejecting writes to the repository, and a public repository
+                // is open to read only (GHSA-gj2p-hv3v-g2cr), so the owner
+                // holds a grant here: what differs between the two calls is
+                // the token's allowlist alone.
+                grant_repo(&w.pool, w.owner, w.public).await;
+                let req = || RejectArtifactRequest {
+                    reason: "x".to_string(),
+                    notes: None,
+                };
+                let res = reject_artifact(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a])),
+                    Path((w.pub_key.clone(), p1)),
+                    Json(req()),
+                )
+                .await;
+                let allowed = reject_artifact(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a, w.public])),
+                    Path((w.pub_key.clone(), p1)),
+                    Json(req()),
+                )
+                .await;
+                w.teardown().await;
+                let err = denied(res, "reject in a public repo outside the allowlist");
+                assert!(is_missing_key(&err), "reject: {err:?}");
+                assert!(allowed.is_ok(), "allowlisted reject: {:?}", allowed.err());
+            }
+
+            #[tokio::test]
+            async fn approval_request_naming_target_outside_allowlist_denied() {
+                let Some(w) = world().await else { return };
+                let a2 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a2").await;
+                let req = || approval::ApprovalRequest {
+                    source_repository: w.a_key.clone(),
+                    target_repository: w.b_key.clone(),
+                    artifact_id: a2,
+                    notes: None,
+                    skip_policy_check: false,
+                };
+                let res = approval::request_approval(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a])),
+                    Json(req()),
+                )
+                .await;
+                let filed: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM promotion_approvals WHERE artifact_id = $1",
+                )
+                .bind(a2)
+                .fetch_one(&w.pool)
+                .await
+                .expect("count");
+                let allowed = approval::request_approval(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a, w.b])),
+                    Json(req()),
+                )
+                .await;
+                w.teardown().await;
+                let err = denied(res, "request naming release-b must be refused");
+                assert!(is_missing_key(&err), "request: {err:?}");
+                assert_eq!(filed, 0, "no approval row may be written");
+                assert!(allowed.is_ok(), "allowlisted request: {:?}", allowed.err());
+            }
+
+            #[tokio::test]
+            async fn approve_and_reject_with_admin_token_outside_allowlist_denied() {
+                let Some(w) = world().await else { return };
+                let a4 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a4").await;
+                let a5 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a5").await;
+                let ap4 = file_approval(&w, a4).await;
+                let ap5 = file_approval(&w, a5).await;
+
+                let approve = approval::approve_promotion(
+                    State(w.state.clone()),
+                    Extension(admin_token(w.approver, vec![w.c])),
+                    Path(ap4),
+                    Json(review()),
+                )
+                .await;
+                let reject = approval::reject_promotion(
+                    State(w.state.clone()),
+                    Extension(admin_token(w.approver, vec![w.c])),
+                    Path(ap5),
+                    Json(review()),
+                )
+                .await;
+                let s4 = approval_status(&w.pool, ap4).await;
+                let s5 = approval_status(&w.pool, ap5).await;
+                let leaked = target_has_artifact(&w.pool, w.b, "v5vh-a4").await;
+                let allowed = approval::reject_promotion(
+                    State(w.state.clone()),
+                    Extension(admin_token(w.approver, vec![w.a, w.b])),
+                    Path(ap5),
+                    Json(review()),
+                )
+                .await;
+                w.teardown().await;
+
+                let approve = denied(approve, "approve outside the allowlist");
+                assert!(is_token_scope_denial(&approve), "approve: {approve:?}");
+                let reject = denied(reject, "reject outside the allowlist");
+                assert!(is_token_scope_denial(&reject), "reject: {reject:?}");
+                assert_eq!((s4.as_str(), s5.as_str()), ("pending", "pending"));
+                assert!(!leaked, "a refused approve must not copy the artifact");
+                assert!(allowed.is_ok(), "allowlisted reject: {:?}", allowed.err());
+            }
+
+            #[tokio::test]
+            async fn unfiltered_approval_listings_refuse_scoped_admin_token() {
+                let Some(w) = world().await else { return };
+                let pending_q = || approval::PendingQuery {
+                    page: None,
+                    per_page: None,
+                    source_repository: None,
+                };
+                let pending = approval::list_pending_approvals(
+                    State(w.state.clone()),
+                    Extension(admin_token(w.approver, vec![w.c])),
+                    axum::extract::Query(pending_q()),
+                )
+                .await;
+                let history = approval::list_approval_history(
+                    State(w.state.clone()),
+                    Extension(admin_token(w.approver, vec![w.c])),
+                    axum::extract::Query(approval::ApprovalHistoryQuery {
+                        page: None,
+                        per_page: None,
+                        status: None,
+                        source_repository: None,
+                    }),
+                )
+                .await;
+                let unscoped = approval::list_pending_approvals(
+                    State(w.state.clone()),
+                    Extension(admin_ext(w.approver)),
+                    axum::extract::Query(pending_q()),
+                )
+                .await;
+                w.teardown().await;
+                assert!(
+                    matches!(pending, Err(AppError::Authorization(_))),
+                    "pending"
+                );
+                assert!(
+                    matches!(history, Err(AppError::Authorization(_))),
+                    "history"
+                );
+                assert!(unscoped.is_ok(), "an unscoped admin still lists approvals");
+            }
+
+            #[tokio::test]
+            async fn release_link_to_public_repo_outside_allowlist_denied() {
+                let Some(w) = world().await else { return };
+                // A public LOCAL release repository outside the allowlist.
+                sqlx::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
+                    .bind(w.c)
+                    .execute(&w.pool)
+                    .await
+                    .expect("make release-c public");
+                let c_key: String =
+                    sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                        .bind(w.c)
+                        .fetch_one(&w.pool)
+                        .await
+                        .expect("c key");
+                let mut token = admin_token(w.admin, vec![w.a]);
+                token.scopes = Some(vec!["admin".to_string(), "write:repositories".to_string()]);
+                let res = set_release_target(
+                    State(w.state.clone()),
+                    Extension(token),
+                    Path(w.a_key.clone()),
+                    Json(SetReleaseTargetRequest {
+                        release_repository_key: Some(c_key),
+                    }),
+                )
+                .await;
+                let linked: Option<String> = sqlx::query_scalar(
+                    "SELECT value FROM repository_config \
+                     WHERE repository_id = $1 AND key = 'release_repository_id'",
+                )
+                .bind(w.a)
+                .fetch_optional(&w.pool)
+                .await
+                .expect("read link");
+                let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+                    .bind(w.a)
+                    .execute(&w.pool)
+                    .await;
+                w.teardown().await;
+                let err = denied(res, "link to a repo outside the allowlist");
+                assert!(is_missing_release_key(&err), "release link: {err:?}");
+                assert!(linked.is_none(), "no link may be stored");
+            }
+
+            #[tokio::test]
+            async fn promote_from_out_of_scope_source_and_empty_allowlist_hidden() {
+                let Some(w) = world().await else { return };
+                let a6 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a6").await;
+                // Token names only the target.
+                let source_out = promote_artifact(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.b])),
+                    Path((w.a_key.clone(), a6)),
+                    Json(promote_req(&w.b_key)),
+                )
+                .await;
+                // An empty allowlist denies everything.
+                let empty = promote_artifact(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![])),
+                    Path((w.a_key.clone(), a6)),
+                    Json(promote_req(&w.b_key)),
+                )
+                .await;
+                let empty_request = approval::request_approval(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![])),
+                    Json(approval::ApprovalRequest {
+                        source_repository: w.a_key.clone(),
+                        target_repository: w.b_key.clone(),
+                        artifact_id: a6,
+                        notes: None,
+                        skip_policy_check: false,
+                    }),
+                )
+                .await;
+                // A key that does not exist answers the same.
+                let missing = promote_artifact(
+                    State(w.state.clone()),
+                    Extension(ci_token(w.owner, vec![w.a])),
+                    Path((w.a_key.clone(), a6)),
+                    Json(promote_req("v5vh-no-such-repo")),
+                )
+                .await;
+                let leaked = target_has_artifact(&w.pool, w.b, "v5vh-a6").await;
+                w.teardown().await;
+                let source_out = denied(source_out, "out-of-scope source");
+                assert!(is_missing_key(&source_out), "source: {source_out:?}");
+                let empty = denied(empty, "empty allowlist promote");
+                assert!(is_missing_key(&empty), "empty: {empty:?}");
+                let empty_request = denied(empty_request, "empty allowlist request");
+                assert!(is_missing_key(&empty_request), "request: {empty_request:?}");
+                let missing = denied(missing, "missing target");
+                assert!(
+                    is_missing_key(&missing),
+                    "out of scope must look like missing: {missing:?}"
+                );
+                assert!(!leaked, "nothing may land in release-b");
+            }
+
+            #[tokio::test]
+            async fn promote_to_release_linked_target_outside_allowlist_hidden() {
+                let Some(w) = world().await else { return };
+                // staging-a is linked to release-c; the token names only A.
+                sqlx::query(
+                    "INSERT INTO repository_config (repository_id, key, value) \
+                     VALUES ($1, 'release_repository_id', $2)",
+                )
+                .bind(w.a)
+                .bind(w.c.to_string())
+                .execute(&w.pool)
+                .await
+                .expect("link release-c");
+                let a7 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a7").await;
+                let res = promote_artifact(
+                    State(w.state.clone()),
+                    Extension(admin_token(w.admin, vec![w.a])),
+                    Path((w.a_key.clone(), a7)),
+                    Json(PromoteArtifactRequest {
+                        target_repository: None,
+                        skip_policy_check: false,
+                        notes: None,
+                    }),
+                )
+                .await;
+                let leaked = target_has_artifact(&w.pool, w.c, "v5vh-a7").await;
+                let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+                    .bind(w.a)
+                    .execute(&w.pool)
+                    .await;
+                w.teardown().await;
+                let err = denied(res, "implicit release-linked target outside the allowlist");
+                assert!(is_missing_key(&err), "linked: {err:?}");
+                assert!(!leaked, "nothing may land in release-c");
+            }
+
+            /// Review fix 1: `PATCH /repositories/{key}` with
+            /// `release_repository_key` is the twin of the release-target
+            /// route. Out of scope, unreadable and missing answer alike.
+            #[tokio::test]
+            async fn patch_release_link_outside_allowlist_or_unreadable_hidden() {
+                let Some(w) = world().await else { return };
+                let c_key: String =
+                    sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                        .bind(w.c)
+                        .fetch_one(&w.pool)
+                        .await
+                        .expect("c key");
+                let patch = |auth: AuthExtension, release_key: &str| {
+                    let payload: crate::api::handlers::repositories::UpdateRepositoryRequest =
+                        serde_json::from_value(
+                            serde_json::json!({ "release_repository_key": release_key }),
+                        )
+                        .expect("payload");
+                    crate::api::handlers::repositories::update_repository(
+                        State(w.state.clone()),
+                        Extension(Some(auth)),
+                        Path(w.a_key.clone()),
+                        crate::api::extractors::Json(payload),
+                    )
+                };
+                let mut scoped = admin_token(w.admin, vec![w.a]);
+                scoped.scopes = Some(vec!["admin".to_string(), "write:repositories".to_string()]);
+                // Public release repository outside the allowlist.
+                sqlx::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
+                    .bind(w.c)
+                    .execute(&w.pool)
+                    .await
+                    .expect("make release-c public");
+                let out_of_scope = patch(scoped.clone(), &c_key).await;
+                let missing = patch(scoped, "v5vh-no-such-release").await;
+                // Private release repository the owner cannot read: owner
+                // holds grants on A and B only.
+                sqlx::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
+                    .bind(w.c)
+                    .execute(&w.pool)
+                    .await
+                    .expect("make release-c private");
+                // Repository admin on staging-a, so the PATCH reaches the link.
+                sqlx::query(
+                    "INSERT INTO role_assignments (user_id, role_id, repository_id) \
+                     SELECT $1, r.id, $2 FROM roles r WHERE r.name = 'admin' \
+                     ON CONFLICT (user_id, role_id, repository_id) DO NOTHING",
+                )
+                .bind(w.owner)
+                .bind(w.a)
+                .execute(&w.pool)
+                .await
+                .expect("grant repo admin on staging-a");
+                let mut owner = scoped_token_ext(w.owner, &["write:repositories"]);
+                owner.allowed_repo_ids = AccessScope::Restricted(vec![w.a, w.c]);
+                let unreadable = patch(owner, &c_key).await;
+                let linked: Option<String> = sqlx::query_scalar(
+                    "SELECT value FROM repository_config \
+                     WHERE repository_id = $1 AND key = 'release_repository_id'",
+                )
+                .bind(w.a)
+                .fetch_optional(&w.pool)
+                .await
+                .expect("read link");
+                let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+                    .bind(w.a)
+                    .execute(&w.pool)
+                    .await;
+                w.teardown().await;
+                let out_of_scope = denied(out_of_scope, "link outside the allowlist");
+                assert!(
+                    is_missing_release_key(&out_of_scope),
+                    "scope: {out_of_scope:?}"
+                );
+                let missing = denied(missing, "link to a missing key");
+                assert!(is_missing_release_key(&missing), "missing: {missing:?}");
+                let unreadable = denied(unreadable, "link to an unreadable repo");
+                assert!(
+                    is_missing_release_key(&unreadable),
+                    "unreadable: {unreadable:?}"
+                );
+                assert!(linked.is_none(), "no link may be stored");
+            }
+
+            /// Review nit: a tenant-scoped admin rejecting another tenant's
+            /// approval gets the same 404 as a nonexistent approval, whether
+            /// it is pending or already decided, and nothing changes.
+            #[tokio::test]
+            async fn reject_approval_cross_tenant_answers_like_missing() {
+                let Some(w) = world().await else { return };
+                let a8 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a8").await;
+                let a9 = make_artifact(&w.pool, w.a, &w.storage, "v5vh-a9").await;
+                let pending = file_approval(&w, a8).await;
+                let decided = file_approval(&w, a9).await;
+                sqlx::query("UPDATE promotion_approvals SET status = 'rejected' WHERE id = $1")
+                    .bind(decided)
+                    .execute(&w.pool)
+                    .await
+                    .expect("decide approval");
+                // Admin-capable, but holds grants only on release-c.
+                let other_tenant = make_tenant_admin(&w.pool, "v5vh-xt").await;
+                grant_repo(&w.pool, other_tenant, w.c).await;
+                let reject = |id: Uuid| {
+                    approval::reject_promotion(
+                        State(w.state.clone()),
+                        Extension(admin_ext(other_tenant)),
+                        Path(id),
+                        Json(review()),
+                    )
+                };
+                let on_pending = reject(pending).await;
+                let on_decided = reject(decided).await;
+                let on_missing = reject(Uuid::new_v4()).await;
+                let status = approval_status(&w.pool, pending).await;
+                cleanup(&w.pool, &[], other_tenant).await;
+                w.teardown().await;
+                let msg = |r: Result<Json<approval::ApprovalResponse>>| match denied(
+                    r,
+                    "cross-tenant reject",
+                ) {
+                    AppError::NotFound(m) => m,
+                    other => panic!("expected the missing-approval 404, got {other:?}"),
+                };
+                let missing = msg(on_missing);
+                assert_eq!(
+                    msg(on_pending),
+                    missing,
+                    "pending approval of another tenant"
+                );
+                assert_eq!(
+                    msg(on_decided),
+                    missing,
+                    "decided approval of another tenant"
+                );
+                assert_eq!(status, "pending", "a refused reject changes nothing");
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -7601,6 +10362,1132 @@ mod tests {
             );
             assert_eq!(readable_repo_key(None, None, &readable), "");
             assert_eq!(readable_repo_key(Some(open), None, &readable), "");
+        }
+    }
+}
+
+/// GHSA-6vhh-x2pp-j3q8: a promotion onto a version the target already holds
+/// is refused without touching the target's object. On the repo-isolated
+/// filesystem backend path-keyed formats (Helm, Maven) use the same key string
+/// in both repositories, so the check has to run before the copy is written.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod promote_target_overwrite_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::api::middleware::auth::AuthExtension;
+    use crate::api::SharedState;
+    use crate::error::AppError;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use bytes::Bytes;
+    use sha2::{Digest, Sha256};
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    fn sha(b: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(b))
+    }
+
+    fn tgz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, body) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, path, *body).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&tar).unwrap();
+        enc.finish().unwrap()
+    }
+
+    /// A Helm chart `name`-`version` whose bytes depend on `flavour`.
+    fn chart(name: &str, version: &str, flavour: &str) -> Vec<u8> {
+        let yaml =
+            format!("apiVersion: v2\nname: {name}\nversion: {version}\ndescription: {flavour}\n");
+        let values = format!("flavour: {flavour}\n");
+        tgz(&[
+            (&format!("{name}/Chart.yaml"), yaml.as_bytes()),
+            (&format!("{name}/values.yaml"), values.as_bytes()),
+        ])
+    }
+
+    /// A pacman package (zstd tar with .PKGINFO) whose bytes depend on `flavour`.
+    fn pacman_pkg(name: &str, version: &str, flavour: &str) -> (String, Vec<u8>) {
+        let pkginfo = format!("pkgname = {name}\npkgver = {version}\narch = any\n");
+        let body = format!("#!/bin/sh\necho {flavour}\n");
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, b) in [
+            (".PKGINFO", pkginfo.as_bytes()),
+            ("usr/bin/tool", body.as_bytes()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(b.len() as u64);
+            header.set_cksum();
+            builder.append_data(&mut header, path, b).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        (
+            format!("{name}-{version}-any.pkg.tar.zst"),
+            zstd::encode_all(&tar[..], 1).unwrap(),
+        )
+    }
+
+    fn multipart(boundary: &str, field: &str, filename: &str, content: &[u8]) -> Bytes {
+        let mut body: Vec<u8> = Vec::new();
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(b"Content-Type: application/octet-stream\r\n\r\n");
+        body.extend_from_slice(content);
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        Bytes::from(body)
+    }
+
+    struct Env {
+        pool: PgPool,
+        state: SharedState,
+        admin: Uuid,
+        src: (Uuid, String, std::path::PathBuf),
+        tgt: (Uuid, String, std::path::PathBuf),
+        extra_users: Vec<Uuid>,
+    }
+
+    fn admin_ext(user_id: Uuid) -> AuthExtension {
+        AuthExtension {
+            is_admin: true,
+            ..tdh::make_auth(user_id, "pto-admin")
+        }
+    }
+
+    impl Env {
+        async fn setup(format: &str) -> Option<Self> {
+            let pool = tdh::try_pool().await?;
+            let admin = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
+                 VALUES ($1, $2, $3, 'x', 'local', true, true)",
+            )
+            .bind(admin)
+            .bind(format!("pto-admin-{admin}"))
+            .bind(format!("pto-admin-{admin}@test.local"))
+            .execute(&pool)
+            .await
+            .expect("admin user");
+            // Global (NULL-scoped) admin role, like the seeded super-admin:
+            // passes the promotion tenant gate on both repositories.
+            sqlx::query(
+                "INSERT INTO role_assignments (user_id, role_id) \
+                 SELECT $1, r.id FROM roles r WHERE r.name = 'admin'",
+            )
+            .bind(admin)
+            .execute(&pool)
+            .await
+            .expect("global admin role");
+            let src = tdh::create_repo(&pool, "local", format).await;
+            let tgt = tdh::create_repo(&pool, "local", format).await;
+            let backend: (String, String) = sqlx::query_as(
+                "SELECT storage_backend, (SELECT storage_backend FROM repositories WHERE id = $2) \
+                 FROM repositories WHERE id = $1",
+            )
+            .bind(src.0)
+            .bind(tgt.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            eprintln!(
+                "setup format={format} src={} ({}) tgt={} ({}) backends={backend:?} \
+                 src_dir={} tgt_dir={}",
+                src.1,
+                src.0,
+                tgt.1,
+                tgt.0,
+                src.2.display(),
+                tgt.2.display()
+            );
+            let state = tdh::build_state(pool.clone(), src.2.to_str().unwrap());
+            Some(Self {
+                pool,
+                state,
+                admin,
+                src,
+                tgt,
+                extra_users: Vec::new(),
+            })
+        }
+
+        async fn helm_upload(&self, repo_key: &str, name: &str, version: &str, bytes: &[u8]) {
+            let app = tdh::router_with_auth_ext(
+                crate::api::handlers::helm::router(),
+                self.state.clone(),
+                admin_ext(self.admin),
+            );
+            let req = tdh::post(
+                format!("/{repo_key}/api/charts"),
+                "multipart/form-data; boundary=BOUNDARY",
+                multipart("BOUNDARY", "chart", &format!("{name}-{version}.tgz"), bytes),
+            );
+            let (status, body) = tdh::send(app, req).await;
+            eprintln!(
+                "helm upload {repo_key} {name}-{version}: {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(status, StatusCode::CREATED, "setup upload must succeed");
+        }
+
+        async fn helm_download(&self, repo_key: &str, filename: &str) -> (StatusCode, Bytes) {
+            let app = tdh::router_with_auth_ext(
+                crate::api::handlers::helm::router(),
+                self.state.clone(),
+                admin_ext(self.admin),
+            );
+            tdh::send(app, tdh::get(format!("/{repo_key}/charts/{filename}"))).await
+        }
+
+        async fn pacman_upload(&self, repo_key: &str, filename: &str, bytes: &[u8]) {
+            let app = tdh::router_with_auth_ext(
+                crate::api::handlers::pacman::router(),
+                self.state.clone(),
+                admin_ext(self.admin),
+            );
+            let (status, body) = tdh::send(
+                app,
+                tdh::put(
+                    format!("/{repo_key}/{filename}"),
+                    Bytes::from(bytes.to_vec()),
+                ),
+            )
+            .await;
+            eprintln!(
+                "pacman upload {repo_key} {filename}: {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(status, StatusCode::CREATED, "setup upload must succeed");
+        }
+
+        async fn pacman_download(&self, repo_key: &str, filename: &str) -> (StatusCode, Bytes) {
+            let app = tdh::router_with_auth_ext(
+                crate::api::handlers::pacman::router(),
+                self.state.clone(),
+                admin_ext(self.admin),
+            );
+            tdh::send(app, tdh::get(format!("/{repo_key}/any/{filename}"))).await
+        }
+
+        /// (artifact id, path, storage_key, checksum) of the live row whose
+        /// path ends with `suffix`.
+        async fn row(&self, repo: Uuid, suffix: &str) -> (Uuid, String, String, String) {
+            sqlx::query_as(
+                "SELECT id, path, storage_key, checksum_sha256 FROM artifacts \
+                 WHERE repository_id = $1 AND path LIKE '%' || $2 AND is_deleted = false",
+            )
+            .bind(repo)
+            .bind(suffix)
+            .fetch_one(&self.pool)
+            .await
+            .expect("artifact row")
+        }
+
+        /// sha256 of the object at `key` in `repo`'s own storage.
+        async fn stored_sha(&self, repo: Uuid, key: &str) -> String {
+            let r = crate::services::repository_service::RepositoryService::new(self.pool.clone())
+                .get_by_id(repo)
+                .await
+                .unwrap();
+            let storage = self.state.storage_for_repo(&r.storage_location()).unwrap();
+            match storage.get(key).await {
+                Ok(b) => sha(&b),
+                Err(e) => format!("<missing: {e}>"),
+            }
+        }
+
+        async fn promote_single(&self, auth: AuthExtension, artifact: Uuid) -> (StatusCode, Bytes) {
+            let app = tdh::router_with_auth_ext(super::router(), self.state.clone(), auth);
+            let req = tdh::post(
+                format!("/repositories/{}/artifacts/{artifact}/promote", self.src.1),
+                "application/json",
+                Bytes::from(
+                    serde_json::json!({"target_repository": self.tgt.1, "skip_policy_check": false})
+                        .to_string(),
+                ),
+            );
+            let t = std::time::Instant::now();
+            let out = tdh::send(app, req).await;
+            eprintln!(
+                "single promote -> {} in {:?}: {}",
+                out.0,
+                t.elapsed(),
+                String::from_utf8_lossy(&out.1)
+            );
+            out
+        }
+
+        async fn promote_bulk(&self, artifact: Uuid) -> (StatusCode, Bytes) {
+            let app = tdh::router_with_auth_ext(
+                super::router(),
+                self.state.clone(),
+                admin_ext(self.admin),
+            );
+            let req = tdh::post(
+                format!("/repositories/{}/promote", self.src.1),
+                "application/json",
+                Bytes::from(
+                    serde_json::json!({
+                        "target_repository": self.tgt.1,
+                        "artifact_ids": [artifact],
+                        "skip_policy_check": false
+                    })
+                    .to_string(),
+                ),
+            );
+            let out = tdh::send(app, req).await;
+            eprintln!(
+                "bulk promote -> {}: {}",
+                out.0,
+                String::from_utf8_lossy(&out.1)
+            );
+            out
+        }
+
+        async fn approve(&mut self, artifact: Uuid) -> (StatusCode, Bytes) {
+            let (requester, _) = tdh::create_user(&self.pool).await;
+            self.extra_users.push(requester);
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO promotion_approvals (id, artifact_id, source_repo_id, target_repo_id, \
+                 requested_by, status, skip_policy_check) \
+                 VALUES ($1, $2, $3, $4, $5, 'pending', false)",
+            )
+            .bind(id)
+            .bind(artifact)
+            .bind(self.src.0)
+            .bind(self.tgt.0)
+            .bind(requester)
+            .execute(&self.pool)
+            .await
+            .expect("pending approval");
+            let app = tdh::router_with_auth_ext(
+                crate::api::handlers::approval::router(),
+                self.state.clone(),
+                admin_ext(self.admin),
+            );
+            let req = tdh::post(
+                format!("/{id}/approve"),
+                "application/json",
+                Bytes::from(serde_json::json!({"notes": "pto"}).to_string()),
+            );
+            let out = tdh::send(app, req).await;
+            eprintln!("approve -> {}: {}", out.0, String::from_utf8_lossy(&out.1));
+            out
+        }
+
+        async fn teardown(self) {
+            for r in [self.src.0, self.tgt.0] {
+                for sql in [
+                    "DELETE FROM promotion_approvals WHERE source_repo_id = $1 OR target_repo_id = $1",
+                    "DELETE FROM promotion_history WHERE source_repo_id = $1 OR target_repo_id = $1",
+                    "DELETE FROM artifacts WHERE repository_id = $1",
+                    "DELETE FROM repositories WHERE id = $1",
+                ] {
+                    let _ = sqlx::query(sql).bind(r).execute(&self.pool).await;
+                }
+            }
+            for u in self.extra_users.iter().chain([&self.admin]) {
+                let _ = sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
+                    .bind(u)
+                    .execute(&self.pool)
+                    .await;
+                tdh::cleanup_user(&self.pool, *u).await;
+            }
+            let _ = std::fs::remove_dir_all(&self.src.2);
+            let _ = std::fs::remove_dir_all(&self.tgt.2);
+        }
+    }
+
+    /// Target R holds Helm chart x-1.0.0 with bytes A; staging S holds
+    /// x-1.0.0 with bytes B. Returns (S artifact id, A, B, R row before).
+    async fn helm_collision(env: &Env, name: &str) -> (Uuid, Vec<u8>, Vec<u8>) {
+        let a = chart(name, "1.0.0", "release-A");
+        let b = chart(name, "1.0.0", "staging-B");
+        assert_ne!(sha(&a), sha(&b));
+        env.helm_upload(&env.tgt.1, name, "1.0.0", &a).await;
+        env.helm_upload(&env.src.1, name, "1.0.0", &b).await;
+        let file = format!("{name}-1.0.0.tgz");
+        let (sid, spath, skey, ssum) = env.row(env.src.0, &file).await;
+        let (_, tpath, tkey, tsum) = env.row(env.tgt.0, &file).await;
+        eprintln!("src row path={spath} key={skey} sha={ssum}");
+        eprintln!("tgt row path={tpath} key={tkey} sha={tsum}");
+        eprintln!("sha(A)={} sha(B)={}", sha(&a), sha(&b));
+        assert_eq!(tsum, sha(&a));
+        assert_eq!(env.stored_sha(env.tgt.0, &tkey).await, sha(&a));
+        (sid, a, b)
+    }
+
+    /// Report and assert the target's state after a refused promotion.
+    async fn assert_helm_target_keeps_a(env: &Env, name: &str, a: &[u8], b: &[u8], what: &str) {
+        let file = format!("{name}-1.0.0.tgz");
+        let (_, _, tkey, tsum) = env.row(env.tgt.0, &file).await;
+        let stored = env.stored_sha(env.tgt.0, &tkey).await;
+        let (dl_status, dl) = env.helm_download(&env.tgt.1, &file).await;
+        let served = if dl == a {
+            "A (release bytes)"
+        } else if dl == b {
+            "B (the promoted bytes)"
+        } else {
+            "other"
+        };
+        if served == "other" {
+            eprintln!(
+                "[{what}] download body: {}",
+                String::from_utf8_lossy(&dl[..dl.len().min(400)])
+            );
+        }
+        eprintln!(
+            "[{what}] after: tgt row sha={tsum} stored_object_sha={stored} \
+             download={dl_status} serves={served} (row==A: {}, stored==A: {}, stored==B: {})",
+            tsum == sha(a),
+            stored == sha(a),
+            stored == sha(b)
+        );
+        assert_eq!(tsum, sha(a), "[{what}] target row checksum must stay A");
+        assert_eq!(
+            stored,
+            sha(a),
+            "[{what}] target's stored object must still hash to A (it hashes to {})",
+            if stored == sha(b) {
+                "B"
+            } else {
+                "something else"
+            }
+        );
+        assert_eq!(dl_status, StatusCode::OK);
+        assert!(
+            dl == a,
+            "[{what}] target download must serve A; it serves {served}"
+        );
+    }
+
+    /// Helm, single promote route.
+    #[tokio::test]
+    async fn single_promote_onto_an_existing_version_keeps_the_target_bytes() {
+        let Some(env) = Env::setup("helm").await else {
+            return;
+        };
+        let (sid, a, b) = helm_collision(&env, "ptosingle").await;
+        let (status, _) = env.promote_single(admin_ext(env.admin), sid).await;
+        let result = std::panic::AssertUnwindSafe(async {
+            assert_eq!(status, StatusCode::CONFLICT, "promotion must be refused");
+            assert_helm_target_keeps_a(&env, "ptosingle", &a, &b, "helm single").await;
+        });
+        let r = futures::FutureExt::catch_unwind(result).await;
+        env.teardown().await;
+        if let Err(p) = r {
+            std::panic::resume_unwind(p);
+        }
+    }
+
+    /// Pacman: the key embeds the repository id, so the copy never named the
+    /// target's object; the promotion is refused before it is written now.
+    #[tokio::test]
+    async fn pacman_promote_onto_an_existing_version_keeps_the_target_bytes() {
+        let Some(env) = Env::setup("pacman").await else {
+            return;
+        };
+        let (fa, a) = pacman_pkg("ptopac", "1.0-1", "release-A");
+        let (fb, b) = pacman_pkg("ptopac", "1.0-1", "staging-B");
+        assert_eq!(fa, fb);
+        assert_ne!(sha(&a), sha(&b));
+        env.pacman_upload(&env.tgt.1, &fa, &a).await;
+        env.pacman_upload(&env.src.1, &fb, &b).await;
+        let (sid, spath, skey, _) = env.row(env.src.0, &fa).await;
+        let (_, tpath, tkey, _) = env.row(env.tgt.0, &fa).await;
+        eprintln!("pacman src row path={spath} key={skey}");
+        eprintln!("pacman tgt row path={tpath} key={tkey}");
+        let (status, _) = env.promote_single(admin_ext(env.admin), sid).await;
+        let (_, _, tkey, tsum) = env.row(env.tgt.0, &fa).await;
+        let stored = env.stored_sha(env.tgt.0, &tkey).await;
+        let (dl_status, dl) = env.pacman_download(&env.tgt.1, &fa).await;
+        let stray = env.stored_sha(env.tgt.0, &skey).await;
+        eprintln!(
+            "[pacman] after: status={status} tgt row sha={tsum} stored={stored} \
+             download={dl_status} serves_A={} serves_B={} stray_copy_at_src_key_in_tgt={stray}",
+            dl == a,
+            dl == b
+        );
+        env.teardown().await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(tsum, sha(&a));
+        assert_eq!(stored, sha(&a));
+        assert_eq!(dl_status, StatusCode::OK);
+        assert!(dl == a, "pacman target must still serve A");
+        assert!(
+            stray.starts_with("<missing"),
+            "a refused promotion writes nothing into the target: {stray}"
+        );
+    }
+
+    /// A target without the version takes the copy and serves it.
+    #[tokio::test]
+    async fn promote_into_a_target_without_the_version_serves_the_copy() {
+        let Some(env) = Env::setup("helm").await else {
+            return;
+        };
+        let b = chart("ptofresh", "1.0.0", "staging-B");
+        env.helm_upload(&env.src.1, "ptofresh", "1.0.0", &b).await;
+        let (sid, _, _, _) = env.row(env.src.0, "ptofresh-1.0.0.tgz").await;
+        let (status, body) = env.promote_single(admin_ext(env.admin), sid).await;
+        let (dl_status, dl) = env.helm_download(&env.tgt.1, "ptofresh-1.0.0.tgz").await;
+        eprintln!(
+            "[positive] status={status} download={dl_status} serves_B={}",
+            dl == b
+        );
+        env.teardown().await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["promoted"], true, "{v}");
+        assert_eq!(dl_status, StatusCode::OK);
+        assert!(dl == b);
+    }
+
+    /// Bulk route: the item fails, the batch answers 200.
+    #[tokio::test]
+    async fn bulk_promote_onto_an_existing_version_keeps_the_target_bytes() {
+        let Some(env) = Env::setup("helm").await else {
+            return;
+        };
+        let (sid, a, b) = helm_collision(&env, "ptobulk").await;
+        let (status, body) = env.promote_bulk(sid).await;
+        let result = std::panic::AssertUnwindSafe(async {
+            assert_eq!(status, StatusCode::OK, "bulk reports per item");
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["promoted"], 0, "{v}");
+            assert_helm_target_keeps_a(&env, "ptobulk", &a, &b, "helm bulk").await;
+        });
+        let r = futures::FutureExt::catch_unwind(result).await;
+        env.teardown().await;
+        if let Err(p) = r {
+            std::panic::resume_unwind(p);
+        }
+    }
+
+    /// Approval-execute route.
+    #[tokio::test]
+    async fn approval_execute_onto_an_existing_version_keeps_the_target_bytes() {
+        let Some(mut env) = Env::setup("helm").await else {
+            return;
+        };
+        let (sid, a, b) = helm_collision(&env, "ptoappr").await;
+        let (status, _) = env.approve(sid).await;
+        let result = std::panic::AssertUnwindSafe(async {
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "approval execute must be refused"
+            );
+            assert_helm_target_keeps_a(&env, "ptoappr", &a, &b, "helm approval").await;
+        });
+        let r = futures::FutureExt::catch_unwind(result).await;
+        env.teardown().await;
+        if let Err(p) = r {
+            std::panic::resume_unwind(p);
+        }
+    }
+
+    /// Maven: path-keyed `maven/{path}` on filesystem. Release jar A in the
+    /// target, staging jar B with the same coordinates in the source.
+    #[tokio::test]
+    async fn maven_promote_onto_an_existing_version_keeps_the_target_bytes() {
+        let Some(env) = Env::setup("maven").await else {
+            return;
+        };
+        let rel = "com/acme/pto/lib/1.0/lib-1.0.jar";
+        let a = tdh::maven_jar_fixture("com.acme.pto", "lib", "1.0");
+        let b = tdh::maven_jar_fixture("com.acme.pto", "lib", "1.0");
+        assert_ne!(sha(&a), sha(&b));
+        for (repo, bytes) in [(&env.tgt.1, &a), (&env.src.1, &b)] {
+            let app = tdh::router_with_auth_ext(
+                crate::api::handlers::maven::router(),
+                env.state.clone(),
+                admin_ext(env.admin),
+            );
+            let (status, body) = tdh::send(
+                app,
+                tdh::put(format!("/{repo}/{rel}"), Bytes::from(bytes.clone())),
+            )
+            .await;
+            eprintln!(
+                "maven upload {repo}: {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert!(status.is_success(), "setup upload must succeed");
+        }
+        let (sid, _, skey, _) = env.row(env.src.0, "lib-1.0.jar").await;
+        let (_, _, tkey, _) = env.row(env.tgt.0, "lib-1.0.jar").await;
+        eprintln!("maven src key={skey} tgt key={tkey}");
+        let (status, _) = env.promote_single(admin_ext(env.admin), sid).await;
+        let (_, _, tkey, tsum) = env.row(env.tgt.0, "lib-1.0.jar").await;
+        let stored = env.stored_sha(env.tgt.0, &tkey).await;
+        let app = tdh::router_with_auth_ext(
+            crate::api::handlers::maven::router(),
+            env.state.clone(),
+            admin_ext(env.admin),
+        );
+        let (dl_status, dl) = tdh::send(app, tdh::get(format!("/{}/{rel}", env.tgt.1))).await;
+        if dl != a && dl != b {
+            eprintln!(
+                "[maven] download body: {}",
+                String::from_utf8_lossy(&dl[..dl.len().min(400)])
+            );
+        }
+        eprintln!(
+            "[maven] after: status={status} tgt row sha={tsum} (==A: {}) stored={stored} \
+             (==A: {}, ==B: {}) download={dl_status} serves_A={} serves_B={}",
+            tsum == sha(&a),
+            stored == sha(&a),
+            stored == sha(&b),
+            dl == a,
+            dl == b
+        );
+        env.teardown().await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stored, sha(&a), "maven target object must still hash to A");
+        assert!(dl == a, "maven target must still serve A");
+    }
+
+    /// sbt stores under `sbt/{path}` and its download route does not check the
+    /// served bytes against the row, so an overwritten object would be served
+    /// as the release.
+    #[tokio::test]
+    async fn sbt_promote_onto_an_existing_version_keeps_the_target_bytes() {
+        let Some(env) = Env::setup("sbt").await else {
+            return;
+        };
+        let rel = "com.acme/ptolib_2.13/1.0/jars/ptolib_2.13-1.0.jar";
+        let a: Vec<u8> = b"sbt release jar bytes A".to_vec();
+        let b: Vec<u8> = b"sbt staging jar bytes B!!".to_vec();
+        for (repo, bytes) in [(&env.tgt.1, &a), (&env.src.1, &b)] {
+            let app = tdh::router_with_auth_ext(
+                crate::api::handlers::sbt::router(),
+                env.state.clone(),
+                admin_ext(env.admin),
+            );
+            let (status, body) = tdh::send(
+                app,
+                tdh::put(format!("/{repo}/{rel}"), Bytes::from(bytes.clone())),
+            )
+            .await;
+            eprintln!(
+                "sbt upload {repo}: {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert!(status.is_success(), "setup upload must succeed");
+        }
+        let (sid, _, _, _) = env.row(env.src.0, "ptolib_2.13-1.0.jar").await;
+        let (status, body) = env.promote_single(admin_ext(env.admin), sid).await;
+        let (_, _, tkey, tsum) = env.row(env.tgt.0, "ptolib_2.13-1.0.jar").await;
+        let stored = env.stored_sha(env.tgt.0, &tkey).await;
+        let app = tdh::router_with_auth_ext(
+            crate::api::handlers::sbt::router(),
+            env.state.clone(),
+            admin_ext(env.admin),
+        );
+        let (dl_status, dl) = tdh::send(app, tdh::get(format!("/{}/{rel}", env.tgt.1))).await;
+        eprintln!(
+            "[sbt] after: promote={status} {} row==A: {} stored==A: {} stored==B: {} \
+             download={dl_status} serves_A={} serves_B={}",
+            String::from_utf8_lossy(&body),
+            tsum == sha(&a),
+            stored == sha(&a),
+            stored == sha(&b),
+            dl == a,
+            dl == b
+        );
+        env.teardown().await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stored, sha(&a), "sbt target object must still hash to A");
+        assert!(dl == a, "sbt target must still serve A");
+    }
+
+    /// A non-admin service-account API token with the `promote:artifacts`
+    /// scope and developer grants on both repositories gets the same 409.
+    #[tokio::test]
+    async fn scoped_token_promote_onto_an_existing_version_keeps_the_target_bytes() {
+        let Some(mut env) = Env::setup("helm").await else {
+            return;
+        };
+        let (sid, a, b) = helm_collision(&env, "ptotok").await;
+        let (sa, _) = tdh::create_service_account(&env.pool).await;
+        env.extra_users.push(sa);
+        tdh::grant_repo_access(&env.pool, env.src.0, sa).await;
+        tdh::grant_repo_access(&env.pool, env.tgt.0, sa).await;
+        let token = AuthExtension {
+            is_admin: false,
+            is_api_token: true,
+            is_service_account: true,
+            scopes: Some(vec!["promote:artifacts".to_string()]),
+            ..tdh::make_auth(sa, "pto-ci")
+        };
+        let (status, _) = env.promote_single(token, sid).await;
+        let result = std::panic::AssertUnwindSafe(async {
+            assert_ne!(
+                status,
+                StatusCode::FORBIDDEN,
+                "the scoped token is a valid promoter (positive precondition)"
+            );
+            assert_eq!(status, StatusCode::CONFLICT, "promotion must be refused");
+            assert_helm_target_keeps_a(&env, "ptotok", &a, &b, "helm scoped token").await;
+        });
+        let r = futures::FutureExt::catch_unwind(result).await;
+        env.teardown().await;
+        if let Err(p) = r {
+            std::panic::resume_unwind(p);
+        }
+    }
+
+    /// Insert a live (or trashed) row into `repo` directly.
+    async fn insert_row(
+        pool: &PgPool,
+        repo: Uuid,
+        path: &str,
+        key: &str,
+        sum: &str,
+        deleted: bool,
+    ) {
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+             content_type, storage_key, is_deleted) \
+             VALUES ($1, $2, 'pto', 1, $3, 'application/octet-stream', $4, $5)",
+        )
+        .bind(repo)
+        .bind(path)
+        .bind(sum)
+        .bind(key)
+        .bind(deleted)
+        .execute(pool)
+        .await
+        .expect("insert artifact row");
+    }
+
+    async fn reserve(env: &Env, path: &str, key: &str, sum: &str) -> super::TargetReservation {
+        let repo = crate::services::repository_service::RepositoryService::new(env.pool.clone())
+            .get_by_id(env.tgt.0)
+            .await
+            .unwrap();
+        super::reserve_promotion_target(&env.pool, &repo, path, key, sum)
+            .await
+            .expect("reserve")
+    }
+
+    fn taken(r: &super::TargetReservation) -> Option<super::TargetTaken> {
+        match r {
+            super::TargetReservation::Free(_) => None,
+            super::TargetReservation::Taken(t) => Some(*t),
+        }
+    }
+
+    /// What the target check counts: a live row at the path; a deleted row at
+    /// the path with other bytes that names the object or is a released
+    /// version; any other row of other bytes at the key. A row of the same
+    /// bytes at the key (content-addressed keys) does not, and a deleted row
+    /// the copy may replace is purged inside the reservation.
+    #[tokio::test]
+    async fn the_target_check_decides_on_the_path_the_deleted_row_and_the_key() {
+        let Some(env) = Env::setup("generic").await else {
+            return;
+        };
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        insert_row(&env.pool, env.tgt.0, "live/1.0/x.bin", "k/live", &a, false).await;
+        insert_row(&env.pool, env.tgt.0, "cas/one.bin", "cas/aaaa", &a, false).await;
+        // Deleted rows: at a path the copy would take, same key; at such a
+        // path, other key, a released version; at another path, same key.
+        insert_row(&env.pool, env.tgt.0, "t1/1.0/x.bin", "k/t1", &a, true).await;
+        insert_row(&env.pool, env.tgt.0, "t2/1.0/x.bin", "k/t2", &a, true).await;
+        insert_row(&env.pool, env.tgt.0, "t3/1.0/x.bin", "k/t3", &a, true).await;
+        sqlx::query("UPDATE artifacts SET version = '1.0' WHERE repository_id = $1 AND path = 't2/1.0/x.bin'")
+            .bind(env.tgt.0)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        let deleted_rows = |path: &'static str| {
+            let pool = env.pool.clone();
+            let repo = env.tgt.0;
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM artifacts \
+                     WHERE repository_id = $1 AND path = $2 AND is_deleted",
+                )
+                .bind(repo)
+                .bind(path)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let result = std::panic::AssertUnwindSafe(async {
+            let r = reserve(&env, "live/1.0/x.bin", "k/other", &b).await;
+            assert_eq!(taken(&r), Some(super::TargetTaken::Path));
+            drop(r);
+            let r = reserve(&env, "fresh/1.0/x.bin", "k/live", &b).await;
+            assert_eq!(taken(&r), Some(super::TargetTaken::StorageKey));
+            drop(r);
+            let r = reserve(&env, "cas/two.bin", "cas/aaaa", &a).await;
+            assert_eq!(taken(&r), None, "the same bytes at a shared key");
+            drop(r);
+            let r = reserve(&env, "t1/1.0/x.bin", "k/t1", &b).await;
+            assert_eq!(
+                taken(&r),
+                Some(super::TargetTaken::TrashedPath),
+                "other bytes over a deleted row's own object"
+            );
+            drop(r);
+            let r = reserve(&env, "t2/1.0/x.bin", "k/t2-new", &b).await;
+            assert_eq!(
+                taken(&r),
+                Some(super::TargetTaken::TrashedPath),
+                "other bytes over a deleted released version"
+            );
+            drop(r);
+            let r = reserve(&env, "fresh/2.0/x.bin", "k/t3", &b).await;
+            assert_eq!(
+                taken(&r),
+                Some(super::TargetTaken::StorageKey),
+                "a deleted row at another path names the object"
+            );
+            drop(r);
+            // The same bytes over a deleted row: purged in the reserved
+            // transaction, restored when it rolls back.
+            let r = reserve(&env, "t1/1.0/x.bin", "k/t1", &a).await;
+            let super::TargetReservation::Free(mut tx) = r else {
+                panic!("the same bytes may replace a deleted row");
+            };
+            let purged: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND path = 't1/1.0/x.bin'",
+            )
+            .bind(env.tgt.0)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(purged, 0, "purged inside the reservation");
+            assert_eq!(deleted_rows("t1/1.0/x.bin").await, 1, "not yet for others");
+            tx.rollback().await.unwrap();
+            assert_eq!(
+                deleted_rows("t1/1.0/x.bin").await,
+                1,
+                "a rollback restores it"
+            );
+            let r = reserve(&env, "fresh/1.0/x.bin", "k/fresh", &b).await;
+            assert_eq!(taken(&r), None);
+            drop(r);
+            assert_eq!(
+                super::TargetTaken::Path
+                    .conflict("p", "k")
+                    .into_response()
+                    .status(),
+                StatusCode::CONFLICT
+            );
+        });
+        let r = futures::FutureExt::catch_unwind(result).await;
+        env.teardown().await;
+        if let Err(p) = r {
+            std::panic::resume_unwind(p);
+        }
+    }
+
+    /// The reservation holds the target's lock for the object until its
+    /// transaction ends: a second promotion of the same object waits, then
+    /// sees the row the first committed and is refused before writing.
+    #[tokio::test]
+    async fn a_concurrent_promotion_of_the_same_object_waits_for_the_first() {
+        let Some(env) = Env::setup("helm").await else {
+            return;
+        };
+        let sum = "c".repeat(64);
+        let path = "ptolock/1.0.0/ptolock-1.0.0.tgz";
+        let key = "helm/ptolock/1.0.0/ptolock-1.0.0.tgz";
+        let result = std::panic::AssertUnwindSafe(async {
+            let super::TargetReservation::Free(mut first) = reserve(&env, path, key, &sum).await
+            else {
+                panic!("an empty target is free");
+            };
+            let second = reserve(&env, path, key, &sum);
+            tokio::pin!(second);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(300), &mut second)
+                    .await
+                    .is_err(),
+                "the second reservation waits for the first"
+            );
+            sqlx::query(
+                "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+                 content_type, storage_key) \
+                 VALUES ($1, $2, 'ptolock', 1, $3, 'application/gzip', $4)",
+            )
+            .bind(env.tgt.0)
+            .bind(path)
+            .bind(&sum)
+            .bind(key)
+            .execute(&mut *first)
+            .await
+            .unwrap();
+            first.commit().await.unwrap();
+            let r = second.await;
+            assert_eq!(taken(&r), Some(super::TargetTaken::Path));
+        });
+        let r = futures::FutureExt::catch_unwind(result).await;
+        env.teardown().await;
+        if let Err(p) = r {
+            std::panic::resume_unwind(p);
+        }
+    }
+
+    /// The lock wait is bounded: past it the promotion answers 503. An
+    /// obvious refusal is decided before the lock, so it never waits.
+    #[tokio::test]
+    async fn the_lock_wait_is_bounded_and_obvious_refusals_take_no_lock() {
+        let Some(env) = Env::setup("helm").await else {
+            return;
+        };
+        let sum = "d".repeat(64);
+        let key = "helm/ptowait/1.0.0/ptowait-1.0.0.tgz";
+        insert_row(
+            &env.pool,
+            env.tgt.0,
+            "ptolive/1.0.0/x.tgz",
+            "k/ptolive",
+            &sum,
+            false,
+        )
+        .await;
+        let repo = crate::services::repository_service::RepositoryService::new(env.pool.clone())
+            .get_by_id(env.tgt.0)
+            .await
+            .unwrap();
+        let result = std::panic::AssertUnwindSafe(async {
+            let super::TargetReservation::Free(first) =
+                reserve(&env, "ptowait/1.0.0/ptowait-1.0.0.tgz", key, &sum).await
+            else {
+                panic!("an empty target is free");
+            };
+            let busy = super::reserve_promotion_target_waiting(
+                &env.pool,
+                &repo,
+                ("ptowait/1.0.0/ptowait-1.0.0.tgz", key, &sum),
+                "200ms",
+            )
+            .await;
+            match busy {
+                Err(AppError::ServiceUnavailable(msg)) => {
+                    assert_eq!(msg, super::super::publish_lock::PUBLISH_BUSY_MESSAGE)
+                }
+                Err(e) => panic!("expected 503, got {e:?}"),
+                Ok(_) => panic!("expected 503, got a reservation"),
+            }
+            let obvious = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                reserve(&env, "ptolive/1.0.0/x.tgz", key, &sum),
+            )
+            .await
+            .expect("a live path is refused without waiting for the lock");
+            assert_eq!(taken(&obvious), Some(super::TargetTaken::Path));
+            drop(first);
+        });
+        let r = futures::FutureExt::catch_unwind(result).await;
+        env.teardown().await;
+        if let Err(p) = r {
+            std::panic::resume_unwind(p);
+        }
+    }
+
+    /// A hosted Maven deploy of the object a promotion has reserved waits for
+    /// the promotion, then sees its row and writes nothing.
+    #[tokio::test]
+    async fn a_maven_deploy_waits_for_a_promotion_of_the_same_object() {
+        let Some(env) = Env::setup("maven").await else {
+            return;
+        };
+        let rel = "com/acme/pto/lock/1.0/lock-1.0.jar";
+        let repo = crate::services::repository_service::RepositoryService::new(env.pool.clone())
+            .get_by_id(env.tgt.0)
+            .await
+            .unwrap();
+        // The key the deploy writes and locks.
+        let key = crate::storage::StorageKeyScheme::from_env().write_key(
+            &repo.storage_backend,
+            "maven",
+            repo.id,
+            rel,
+        );
+        let jar = tdh::maven_jar_fixture("com.acme.pto", "lock", "1.0");
+        let sum = sha(&jar);
+        let result = std::panic::AssertUnwindSafe(async {
+            let super::TargetReservation::Free(mut first) = reserve(&env, rel, &key, &sum).await
+            else {
+                panic!("an empty target is free");
+            };
+            let app = tdh::router_with_auth_ext(
+                crate::api::handlers::maven::router(),
+                env.state.clone(),
+                admin_ext(env.admin),
+            );
+            let deploy = tdh::send(
+                app,
+                tdh::put(format!("/{}/{rel}", env.tgt.1), Bytes::from(jar.clone())),
+            );
+            tokio::pin!(deploy);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(500), &mut deploy)
+                    .await
+                    .is_err(),
+                "the deploy waits for the promotion's lock"
+            );
+            sqlx::query(
+                "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+                 checksum_sha256, content_type, storage_key) \
+                 VALUES ($1, $2, 'lock', '1.0', 1, $3, 'application/java-archive', $4)",
+            )
+            .bind(env.tgt.0)
+            .bind(rel)
+            .bind("e".repeat(64))
+            .bind(&key)
+            .execute(&mut *first)
+            .await
+            .unwrap();
+            first.commit().await.unwrap();
+            let (status, body) = deploy.await;
+            assert!(
+                !status.is_success(),
+                "the deploy sees the promoted row: {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert!(
+                env.stored_sha(env.tgt.0, &key)
+                    .await
+                    .starts_with("<missing"),
+                "the refused deploy wrote nothing"
+            );
+        });
+        let r = futures::FutureExt::catch_unwind(result).await;
+        env.teardown().await;
+        if let Err(p) = r {
+            std::panic::resume_unwind(p);
+        }
+    }
+
+    /// Through the route: another row of the target naming the object with
+    /// other bytes refuses the promotion, and the object is left as it was.
+    #[tokio::test]
+    async fn promote_onto_a_key_another_artifact_uses_keeps_its_object() {
+        let Some(env) = Env::setup("helm").await else {
+            return;
+        };
+        let b = chart("ptokey", "1.0.0", "staging-B");
+        env.helm_upload(&env.src.1, "ptokey", "1.0.0", &b).await;
+        let (sid, _, skey, _) = env.row(env.src.0, "ptokey-1.0.0.tgz").await;
+        let other = b"another artifact's object".to_vec();
+        insert_row(
+            &env.pool,
+            env.tgt.0,
+            "elsewhere/1.0/o.bin",
+            &skey,
+            &sha(&other),
+            false,
+        )
+        .await;
+        let repo = crate::services::repository_service::RepositoryService::new(env.pool.clone())
+            .get_by_id(env.tgt.0)
+            .await
+            .unwrap();
+        env.state
+            .storage_for_repo(&repo.storage_location())
+            .unwrap()
+            .put(&skey, Bytes::from(other.clone()))
+            .await
+            .unwrap();
+        let (status, body) = env.promote_single(admin_ext(env.admin), sid).await;
+        let stored = env.stored_sha(env.tgt.0, &skey).await;
+        env.teardown().await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(
+            String::from_utf8_lossy(&body).contains("Another artifact in the target repository"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            stored,
+            sha(&other),
+            "the other artifact's object is untouched"
+        );
+    }
+
+    /// Through the route: a deleted release with other bytes at the target
+    /// path refuses the promotion; the deleted row and its object stay, so it
+    /// can still be restored.
+    #[tokio::test]
+    async fn promote_onto_a_deleted_release_keeps_it_restorable() {
+        let Some(env) = Env::setup("helm").await else {
+            return;
+        };
+        let (sid, a, _b) = helm_collision(&env, "ptotrash").await;
+        let file = "ptotrash-1.0.0.tgz";
+        let (tid, _, tkey, _) = env.row(env.tgt.0, file).await;
+        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+            .bind(tid)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        let (status, body) = env.promote_single(admin_ext(env.admin), sid).await;
+        let kept: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM artifacts WHERE id = $1 AND is_deleted)",
+        )
+        .bind(tid)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        let stored = env.stored_sha(env.tgt.0, &tkey).await;
+        env.teardown().await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(kept, "the deleted release is kept");
+        assert_eq!(stored, sha(&a), "its object still holds the release bytes");
+    }
+
+    /// A promotion copy takes the hosted publish lock of the handler that
+    /// serves the format, where it has one: the full mapping.
+    #[test]
+    fn promotion_copies_share_the_hosted_publish_lock() {
+        use crate::api::handlers::publish_lock::{
+            publish_lock_namespace, CARGO_PUBLISH_LOCK_NAMESPACE, MAVEN_PUBLISH_LOCK_NAMESPACE,
+            NPM_PUBLISH_LOCK_NAMESPACE, SHARED_PUBLISH_LOCK_NAMESPACE,
+        };
+        use crate::models::repository::RepositoryFormat as F;
+        for f in F::ALL {
+            let expected = match f {
+                F::Maven | F::Gradle => MAVEN_PUBLISH_LOCK_NAMESPACE,
+                F::Npm | F::Yarn | F::Pnpm | F::Bower => NPM_PUBLISH_LOCK_NAMESPACE,
+                F::Cargo => CARGO_PUBLISH_LOCK_NAMESPACE,
+                _ => SHARED_PUBLISH_LOCK_NAMESPACE,
+            };
+            assert_eq!(publish_lock_namespace(f), expected, "{f:?}");
         }
     }
 }

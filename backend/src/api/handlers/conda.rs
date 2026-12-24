@@ -53,6 +53,7 @@ use tracing::info;
 
 use crate::api::handlers::cache_headers::{check_conditional_request, compute_etag};
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{LockedPublish, PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic, require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::conda_native::CondaNativeHandler;
@@ -1105,8 +1106,16 @@ async fn authenticate_with_token(
                 .unwrap()
         })?;
     // #5484: this is a password check for the user named "token"; an account
-    // with TOTP enrolled must present an API token instead.
-    if crate::api::middleware::auth::format_route_password_refusal(&user).is_some() {
+    // the password-only policy refuses must present an API token instead.
+    // A failed policy lookup is a retryable 503, as on every other format
+    // route, never a 500 the client does not retry.
+    let refusal = crate::api::middleware::auth::format_route_password_refusal(&auth_service, &user)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "password-only policy lookup failed; refusing");
+            crate::api::middleware::auth::service_unavailable_response()
+        })?;
+    if refusal.is_some() {
         return Err(Response::builder()
             .status(StatusCode::UNAUTHORIZED)
             .header("WWW-Authenticate", "Basic realm=\"conda\"")
@@ -7520,6 +7529,7 @@ async fn serve_scanned_conda_package(
     let file = CondaScannedPackage {
         proxy,
         upstream_url,
+        streaming_fill_mode: crate::services::proxy_service::StreamingFillMode::DetachOnDrop,
     };
     proxy_helpers::serve_scanned_proxy_file(state, proxy, &req, &file).await
 }
@@ -7608,11 +7618,13 @@ pub(crate) async fn warm_remote_package(
                 let file = CondaScannedPackage {
                     proxy,
                     upstream_url,
+                    streaming_fill_mode:
+                        crate::services::proxy_service::StreamingFillMode::StopOnDrop,
                 };
                 return proxy_helpers::serve_scanned_proxy_file(state, proxy, &req, &file).await;
             }
         }
-        proxy_helpers::proxy_fetch_streaming_with_disposition_and_format(
+        proxy_helpers::proxy_fetch_streaming_with_disposition_and_format_with_mode(
             proxy,
             remote.id,
             &remote.key,
@@ -7622,6 +7634,7 @@ pub(crate) async fn warm_remote_package(
             Some(filename),
             crate::models::repository::RepositoryFormat::Conda,
             false,
+            crate::services::proxy_service::StreamingFillMode::StopOnDrop,
         )
         .await
     }
@@ -7673,6 +7686,9 @@ pub(crate) async fn warm_scan_policy(
 struct CondaScannedPackage<'a> {
     proxy: &'a crate::services::proxy_service::ProxyService,
     upstream_url: &'a str,
+    /// A warm enforces its own item deadline, so its over-cap fill must stop
+    /// with the body (#6488). A client download keeps the detached drain.
+    streaming_fill_mode: crate::services::proxy_service::StreamingFillMode,
 }
 
 #[async_trait::async_trait]
@@ -7733,7 +7749,7 @@ impl proxy_helpers::ScannedProxyFile for CondaScannedPackage<'_> {
         // UNRECORDED-PROXY-SERVE: counted by the caller,
         // `proxy_helpers::serve_scanned_proxy_file`, which records this
         // over-cap serve once it resolves.
-        proxy_helpers::proxy_fetch_streaming_with_disposition_and_format(
+        proxy_helpers::proxy_fetch_streaming_with_disposition_and_format_with_mode(
             self.proxy,
             req.repo_id,
             req.repo_key,
@@ -7743,6 +7759,7 @@ impl proxy_helpers::ScannedProxyFile for CondaScannedPackage<'_> {
             Some(req.filename),
             crate::models::repository::RepositoryFormat::Conda,
             req.is_head(),
+            self.streaming_fill_mode,
         )
         .await
     }
@@ -10730,44 +10747,12 @@ async fn store_conda_package(
         (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
     })?;
 
+    let taken = || (StatusCode::CONFLICT, "Package already exists").into_response();
     if existing.is_some() {
-        return Err((StatusCode::CONFLICT, "Package already exists").into_response());
+        return Err(taken());
     }
 
-    super::cleanup_soft_deleted_artifact_checked(
-        &state.db,
-        &crate::models::repository::RepositoryFormat::Conda,
-        repo.id,
-        &artifact_path,
-        &computed_sha256,
-    )
-    .await
-    .map_err(|e| e.into_response())?;
-
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        content.len() as i64,
-    )
-    .await?;
-    // Store the file
     let storage_key = build_conda_storage_key(&repo.id, subdir, filename);
-    let storage = state
-        .storage_for_repo(&repo.storage_location())
-        .map_err(|e| e.into_response())?;
-    storage
-        .put(&storage_key, content.clone())
-        .await
-        .map_err(|e| {
-            // #4609: a full disk is the server's capacity, not a bad request
-            // and not an opaque 500: 507 + Retry-After, logged with the cause.
-            super::upload_body::storage_failure_response(&e).unwrap_or_else(|| {
-                tracing::error!("Storage error writing conda package: {}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
-            })
-        })?;
-
     let size_bytes = content.len() as i64;
     let content_type = if filename.ends_with(".conda") {
         "application/octet-stream"
@@ -10775,58 +10760,48 @@ async fn store_conda_package(
         "application/x-tar"
     };
 
-    // The upload hold the repository asks for, applied in the insert's
-    // transaction below (#6525).
-    let hold_until =
-        crate::services::quarantine_service::upload_hold_until(&state.db, repo.id).await;
-
-    // Insert artifact record
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
+    // Store the file and its artifact record
+    let artifact = proxy_helpers::NewArtifact {
+        repository_id: repo.id,
+        path: &artifact_path,
+        name: &pkg_name,
+        version: &pkg_version,
         size_bytes,
-    )
-    .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        pkg_name,
-        pkg_version,
-        size_bytes,
-        computed_sha256,
+        checksum_sha256: &computed_sha256,
         content_type,
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| {
-        tracing::error!("Database error inserting artifact: {}", e);
-        (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
-    })?;
-    // #6525: the upload hold and the indexing time are decided in the row's
-    // own transaction, so no build can list (and date) the package in the
-    // instant between the commit and the hold: held or under a scan policy it
-    // waits for its first listing, otherwise it is indexed at its creation.
-    crate::services::index_time::settle_written_row(&mut tx, artifact_id, hold_until)
-        .await
-        .map_err(|e| {
-            tracing::error!("Database error inserting artifact: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
-        })?;
-    tx.commit().await.map_err(|e| {
-        tracing::error!("Database error committing artifact: {}", e);
-        (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
-    })?;
+        storage_key: &storage_key,
+        uploaded_by: user_id,
+    };
+    let trashed = TrashedRow::Released(&crate::models::repository::RepositoryFormat::Conda);
+    let rules = PublishRules::new(trashed, taken)
+        .own_keys()
+        .storage_errors(|e| {
+            // #4609: a full disk is the server's capacity, not a bad request
+            // and not an opaque 500: 507 + Retry-After, logged with the cause.
+            super::upload_body::storage_failure_response(&e).unwrap_or_else(|| {
+                tracing::error!("Storage error writing conda package: {}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
+            })
+        });
+    let mut publish = LockedPublish::begin(state, repo, rules, &[(&artifact).into()]).await?;
+    let outcome = async {
+        publish.put_bytes(&storage_key, content).await?;
+        let artifact_id = publish.insert_published_unheld(artifact).await?;
+        // #6525: the upload hold and the indexing time are decided in the row's
+        // own transaction, so no build can list (and date) the package in the
+        // instant between the commit and the hold: held or under a scan policy
+        // it waits for its first listing, otherwise it is indexed at its
+        // creation.
+        let tx = publish.tx()?;
+        let hold_until =
+            crate::services::quarantine_service::upload_hold_until(&mut **tx, repo.id).await;
+        crate::services::index_time::settle_written_row(tx, artifact_id, hold_until)
+            .await
+            .map_err(crate::api::handlers::db_err)?;
+        Ok(artifact_id)
+    }
+    .await;
+    let artifact_id = publish.finish(outcome).await?;
 
     // #4041/#4042: the identity the advisory path queries with. `pkg:conda/<name>`
     // on its own matches nothing — OSV and the GitHub Advisory Database have no
@@ -19606,6 +19581,61 @@ mod tests {
             vec!["linux-64/numpy-1.26.4-py312h02b7e37_0.conda".to_string()],
             "only the client upload queues a push task; the replicated one must not"
         );
+    }
+
+    /// An upload of one package file whose payload names the publisher.
+    fn race_package(
+        key: &str,
+        publisher: &str,
+    ) -> crate::api::handlers::test_db_helpers::RacingPublish {
+        let payload = [("lib/race.txt", publisher.as_bytes().to_vec())];
+        let package = build_test_conda_v2_package_with_payload(&minimal_info_files(), &payload);
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/{key}/upload"))
+            .header("X-Conda-Subdir", "linux-64")
+            .header("X-Package-Filename", "numpy-1.26.4-py312h02b7e37_0.conda")
+            .body(axum::body::Body::from(package.clone()))
+            .unwrap();
+        (request, vec![package.into()])
+    }
+
+    /// #6972: two racing uploads of one package must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_uploads_of_one_package_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        tdh::assert_publish_race("conda", super::router, race_package).await;
+    }
+
+    /// #6972: a promoted copy of a deleted package does not refuse its upload.
+    #[tokio::test]
+    async fn a_promoted_package_can_be_published_again_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        tdh::assert_republish_after_promotion("conda", super::router, race_package).await;
+    }
+
+    /// #6972: the locked upload answers a refused storage write as before.
+    #[tokio::test]
+    async fn a_refused_write_keeps_its_answer_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let want = [
+            (
+                StatusCode::INSUFFICIENT_STORAGE,
+                true,
+                "insufficient_storage",
+            ),
+            (StatusCode::SERVICE_UNAVAILABLE, true, "STORAGE_UNAVAILABLE"),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                false,
+                "Internal server error",
+            ),
+        ];
+        tdh::assert_refused_write_answers("conda", super::router, race_package, want).await;
     }
 }
 
@@ -28788,6 +28818,7 @@ mod duplicate_entry_tests {
         let file = CondaScannedPackage {
             proxy: &proxy,
             upstream_url: "http://upstream.invalid",
+            streaming_fill_mode: crate::services::proxy_service::StreamingFillMode::DetachOnDrop,
         };
         let good: &[u8] = br#"{"name":"demo","version":"1.0.0"}"#;
         let other: &[u8] = br#"{"name":"other","version":"9.9.9"}"#;
@@ -28885,5 +28916,117 @@ mod path_token_totp_5484 {
             Some(axum::http::StatusCode::UNAUTHORIZED)
         );
         assert_eq!(allowed.ok(), Some(id));
+    }
+
+    /// GHSA-jfxh-j4rh-4crg, GHSA-fgc8-hm6g-q68p: the path token, checked as
+    /// a password, is held to the whole password-only policy: a TOTP policy
+    /// that requires enrolment, local login disabled under SSO, and a
+    /// password that must be changed. Each case runs on a database of its
+    /// own, which also lets it own the fixed `token` username.
+    #[tokio::test]
+    async fn path_token_password_honours_the_password_only_policy() {
+        let mut admitted = Vec::new();
+        let mut control = None;
+        for case in [
+            "no_policy",
+            "enrolment_required",
+            "sso_only",
+            "must_change_password",
+        ] {
+            let Some(db) = crate::testing::try_isolated_pool().await else {
+                return;
+            };
+            let pool = db.pool.clone();
+            let id = Uuid::new_v4();
+            let hash = bcrypt::hash("conda-path-secret-5484", 4).expect("hash");
+            sqlx::query(
+                "INSERT INTO users (id, username, email, password_hash, auth_provider, is_active, \
+                 is_admin, must_change_password) \
+                 VALUES ($1, 'token', 'token@test.local', $2, 'local', true, $3, $4)",
+            )
+            .bind(id)
+            .bind(&hash)
+            .bind(case == "enrolment_required")
+            .bind(case == "must_change_password")
+            .execute(&pool)
+            .await
+            .expect("seed user");
+            if case == "sso_only" {
+                sqlx::query(
+                    "INSERT INTO ldap_configs (name, server_url, user_base_dn, is_enabled) \
+                     VALUES ('conda-policy-ldap', 'ldap://test.invalid', 'dc=test', true)",
+                )
+                .execute(&pool)
+                .await
+                .expect("seed enabled LDAP provider");
+            }
+            let dir = std::env::temp_dir().join(format!("conda-policy-{id}"));
+            let state = tdh::build_state_with(pool.clone(), dir.to_string_lossy().as_ref(), |c| {
+                if case == "enrolment_required" {
+                    c.totp_policy =
+                        Some(crate::services::totp_policy::TotpPolicy::RequiredForAdmins);
+                }
+            });
+            let outcome =
+                authenticate_with_token(&state.db, &state.config, "conda-path-secret-5484").await;
+            let status = outcome.as_ref().err().map(|r| r.status());
+            eprintln!("[{case}] conda path token (password) -> {status:?}");
+            if case == "no_policy" {
+                // The positive control: the same password with no policy.
+                control = Some(outcome.ok() == Some(id));
+            } else if status != Some(axum::http::StatusCode::UNAUTHORIZED) {
+                admitted.push(case);
+            }
+        }
+        assert_eq!(
+            control,
+            Some(true),
+            "control: no policy admits the password"
+        );
+        assert!(admitted.is_empty(), "path token admitted for {admitted:?}");
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_index_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    const HELD: StatusCode = StatusCode::CONFLICT;
+    const OK: StatusCode = StatusCode::OK;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream dates a channel's repodata at its last sync, so on
+    /// main it was held. The young package stays held.
+    #[tokio::test]
+    async fn age_policy_serves_the_repodata_and_holds_the_young_package_7237() {
+        let repodata = br#"{"info":{"subdir":"noarch"},"packages":{},"packages.conda":{}}"#;
+        tdh::assert_age_policy_statuses(
+            "conda",
+            super::router,
+            vec![
+                file("channeldata.json", br#"{"packages":{}}"#, true),
+                file("noarch/current_repodata.json", repodata, true),
+                file("noarch/repodata.json", repodata, true),
+                file("noarch/old-1.0-0.tar.bz2", b"old package", false),
+                file("noarch/young-2.0-0.tar.bz2", b"young package", true),
+            ],
+            &[
+                ("noarch/old-1.0-0.tar.bz2", OK),
+                ("noarch/young-2.0-0.tar.bz2", HELD),
+                ("channeldata.json", OK),
+                ("noarch/current_repodata.json", OK),
+                ("noarch/repodata.json", OK),
+            ],
+        )
+        .await;
     }
 }

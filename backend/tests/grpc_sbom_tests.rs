@@ -57,6 +57,7 @@ fn mint_token(is_admin: bool, scopes: Option<Vec<String>>) -> String {
         username: "grpc-test".to_string(),
         email: "grpc-test@test.local".to_string(),
         is_admin,
+        is_service_account: false,
         allowed_repo_ids: None,
         iat: now,
         iat_ms: Some(now.saturating_mul(1000)),
@@ -64,8 +65,10 @@ fn mint_token(is_admin: bool, scopes: Option<Vec<String>>) -> String {
         token_type: "access".to_string(),
         jti: None,
         family_id: None,
+        root_family_id: None,
         scan_pull_repo: None,
         scopes,
+        session: false,
     };
     encode(
         &Header::default(),

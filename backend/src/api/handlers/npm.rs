@@ -40,6 +40,9 @@ use crate::api::handlers::cache_headers::{check_conditional_request, compute_eta
 use crate::api::handlers::error_helpers::{map_db_err, map_storage_err};
 use crate::api::handlers::proxy_helpers::AgeGateOutcome;
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{
+    LockedPublish, PublishRepo, PublishRules, PublishTarget, TrashedRow, NPM_PUBLISH_LOCK_NAMESPACE,
+};
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::AppError;
@@ -544,6 +547,11 @@ fn packument_cache_eligible(repo_type: &str, age_gate_bypasses: bool) -> bool {
 /// recompute exactly the document its key names.
 #[derive(Clone)]
 struct PackumentScope {
+    /// The repository the request resolved to. It, not `repo_key`, scopes the
+    /// cache entry: a key can be reused by a different repository (rename, or
+    /// delete and create), and one repository's packument must never answer
+    /// for another's.
+    repo_id: uuid::Uuid,
     repo_key: String,
     package: String,
     base_url: String,
@@ -560,6 +568,7 @@ struct PackumentScope {
 
 impl PackumentScope {
     fn new(
+        repo_id: uuid::Uuid,
         repo_key: &str,
         package: &str,
         base_url: &str,
@@ -572,6 +581,7 @@ impl PackumentScope {
             (Arc::new(members), digest)
         });
         Self {
+            repo_id,
             repo_key: repo_key.to_string(),
             package: package.to_string(),
             base_url: base_url.to_string(),
@@ -600,7 +610,7 @@ impl PackumentScope {
 
     fn cache_key(&self, gzip: bool) -> String {
         packument_cache::member_scoped_cache_key(
-            &self.repo_key,
+            self.repo_id,
             &self.package,
             self.member_list(),
             self.want_abbreviated,
@@ -611,7 +621,7 @@ impl PackumentScope {
 
     fn flight_key(&self) -> String {
         packument_cache::member_scoped_flight_key(
-            &self.repo_key,
+            self.repo_id,
             &self.package,
             self.member_list(),
             self.want_abbreviated,
@@ -665,7 +675,7 @@ async fn get_package_metadata_cached(
     );
     // Server-side caching is safe for Remote AND Virtual, because #2490's
     // LISTEN/NOTIFY fanout (`invalidate_package_and_virtuals`, which explicitly
-    // walks `virtual_repo_keys`) drops the entry on every replica the moment a
+    // walks `virtual_repo_ids`) drops the entry on every replica the moment a
     // member publishes.
     //
     // A CLIENT-side freshness window is only safe for Remote. A Virtual repo may
@@ -716,8 +726,14 @@ async fn get_package_metadata_cached(
     } else {
         None
     };
-    let mut scope =
-        PackumentScope::new(repo_key, package_name, base_url, want_abbreviated, members);
+    let mut scope = PackumentScope::new(
+        repo.id,
+        repo_key,
+        package_name,
+        base_url,
+        want_abbreviated,
+        members,
+    );
     if repo.repo_type == RepositoryType::Virtual {
         // One indexed config read on hits too: the toggle is part of the key.
         let isolate = fetch_npm_virtual_isolate(&state.db, repo.id)
@@ -818,12 +834,12 @@ async fn evict_missing_packument(cache: &NpmPackumentCache, scope: &PackumentSco
     match scope.member_list() {
         Some(list) => {
             cache
-                .invalidate_member_list(&scope.repo_key, &scope.package, list)
+                .invalidate_member_list(scope.repo_id, &scope.package, list)
                 .await
         }
         None => {
             cache
-                .invalidate_package(&scope.repo_key, &scope.package)
+                .invalidate_package(scope.repo_id, &scope.package)
                 .await
         }
     }
@@ -857,7 +873,7 @@ async fn compute_and_store_packument(
 ) -> Result<CachedPackument, Response> {
     // Capture the invalidation generation BEFORE computing, so a publish
     // that lands mid-compute wins over the data computed from before it.
-    let store_guard = cache.begin_store(&scope.repo_key, &scope.package);
+    let store_guard = cache.begin_store(scope.repo_id, &scope.package);
     // No caller is threaded here, deliberately (#3323). This computes a SHARED
     // cache entry — including from the background stale-refresh task, which
     // has no caller at all — so it must not depend on who asked. A Remote
@@ -913,6 +929,16 @@ async fn compute_and_store_packument(
     if !is_cacheable_packument_content_type(&content_type) {
         return Err(response);
     }
+    // A Remote document is computed by resolving `repo_key` again. If that key
+    // stopped naming `scope.repo_id` meanwhile (a rename, or a delete and a
+    // new repository under the key), the body is another repository's, and
+    // storing it under this id would serve it to this repository's readers.
+    // It still answers this request, which addressed the key.
+    let storable = scope.virtual_repo.is_some()
+        || matches!(
+            resolve_npm_repo(&state.db, &scope.repo_key).await,
+            Ok(current) if current.id == scope.repo_id
+        );
 
     // STREAMING-EXEMPT: capped metadata read (a computed npm packument JSON, not an artifact blob); bounded to <=128 MiB via NPM_PACKUMENT_BUFFER_CAP so a hostile/broken upstream cannot OOM us; over-cap is surfaced as an error and left uncached; tracked under #1608
     let body_bytes = axum::body::to_bytes(response.into_body(), NPM_PACKUMENT_BUFFER_CAP)
@@ -932,13 +958,15 @@ async fn compute_and_store_packument(
         content_encoding: None,
         etag: etag.clone(),
     };
-    cache
-        .store_guarded(
-            &store_guard,
-            &scope.cache_key(false),
-            identity_entry.clone(),
-        )
-        .await;
+    if storable {
+        cache
+            .store_guarded(
+                &store_guard,
+                &scope.cache_key(false),
+                identity_entry.clone(),
+            )
+            .await;
+    }
 
     // Encoder failure is not fatal: the identity variant serves this client
     // and later gzip clients recompute.
@@ -950,9 +978,11 @@ async fn compute_and_store_packument(
                 content_encoding: Some("gzip".to_string()),
                 etag,
             };
-            cache
-                .store_guarded(&store_guard, &scope.cache_key(true), entry.clone())
-                .await;
+            if storable {
+                cache
+                    .store_guarded(&store_guard, &scope.cache_key(true), entry.clone())
+                    .await;
+            }
             Some(entry)
         }
         Err(_) => None,
@@ -998,14 +1028,12 @@ pub(crate) fn is_npm_family_format_key(format: &str) -> bool {
 pub(crate) async fn invalidate_packument_caches(
     state: &SharedState,
     repo_id: uuid::Uuid,
-    repo_key: &str,
     package: &str,
 ) {
     let Some(cache) = state.npm_packument_cache.as_ref() else {
         return;
     };
-    packument_cache::invalidate_package_and_virtuals(&state.db, cache, repo_id, repo_key, package)
-        .await;
+    packument_cache::invalidate_package_and_virtuals(&state.db, cache, repo_id, package).await;
 }
 
 use crate::api::middleware::auth::require_auth_with_bearer_fallback;
@@ -1591,8 +1619,9 @@ fn normalize_npm_shasum(raw: &str) -> Option<String> {
 
 /// Match a packument's `versions.*.dist` entries to a tarball request by the
 /// tarball URL's FILENAME — never by parsing a version out of the requested
-/// filename (hyphenated names and prerelease tags make that ambiguous; the
-/// curation gate refuses to for the same reason, #2930). `dist.integrity`
+/// filename alone (hyphenated names and prerelease tags make that ambiguous
+/// without knowing the package; the curation gate knows it from the route and
+/// strips it, see `npm_tarball_version`). `dist.integrity`
 /// (SRI) is preferred over the legacy `dist.shasum` (SHA-1 hex).
 #[cfg(test)]
 fn npm_integrity_for_filename(
@@ -3308,6 +3337,7 @@ struct NpmMetadataArtifact {
     path: String,
     version: Option<String>,
     checksum_sha256: String,
+    checksum_sha1: Option<String>,
     metadata: Option<serde_json::Value>,
     created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -3393,6 +3423,7 @@ fn build_npm_metadata_value(
         let version_obj = build_npm_version_entry(&NpmArtifactInfo {
             version: version.clone(),
             checksum_sha256: artifact.checksum_sha256.clone(),
+            checksum_sha1: artifact.checksum_sha1.clone(),
             tarball_url,
             version_metadata,
             package_name: package_name.to_string(),
@@ -3546,11 +3577,13 @@ async fn fetch_npm_artifacts(
     repository_id: uuid::Uuid,
     package_name: &str,
 ) -> Result<Vec<NpmMetadataArtifact>, Response> {
-    let rows = sqlx::query!(
+    use sqlx::Row;
+
+    let rows = sqlx::query(
         r#"
-        SELECT a.id, a.path, a.name, a.version, a.size_bytes, a.checksum_sha256,
-               a.storage_key, a.created_at,
-               am.metadata as "metadata?"
+        SELECT a.path, a.version, a.checksum_sha256, a.checksum_sha1,
+               am.metadata,
+               a.created_at
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1
@@ -3558,21 +3591,22 @@ async fn fetch_npm_artifacts(
           AND a.name = $2
         ORDER BY a.created_at ASC
         "#,
-        repository_id,
-        package_name
     )
+    .bind(repository_id)
+    .bind(package_name)
     .fetch_all(db)
     .await
     .map_err(map_db_err)?;
 
     Ok(rows
         .into_iter()
-        .map(|a| NpmMetadataArtifact {
-            path: a.path,
-            version: a.version,
-            checksum_sha256: a.checksum_sha256,
-            metadata: a.metadata,
-            created_at: a.created_at,
+        .map(|row| NpmMetadataArtifact {
+            path: row.get("path"),
+            version: row.get("version"),
+            checksum_sha256: row.get("checksum_sha256"),
+            checksum_sha1: row.get("checksum_sha1"),
+            metadata: row.get("metadata"),
+            created_at: row.get("created_at"),
         })
         .collect())
 }
@@ -5471,6 +5505,18 @@ fn remote_member_outranked_by_owner(owner_min_priority: i32, remote_priority: Op
     owner_min_priority < remote_priority.unwrap_or(i32::MAX)
 }
 
+/// The version in a registry tarball file name, `<unscoped name>-<version>.tgz`,
+/// for the package the route names. `None` when the file name is not of that
+/// shape or what is left is not a SemVer version.
+fn npm_tarball_version<'a>(package_name: &str, filename: &'a str) -> Option<&'a str> {
+    let unscoped = package_name.rsplit('/').next().unwrap_or(package_name);
+    let version = filename
+        .strip_prefix(unscoped)?
+        .strip_prefix('-')?
+        .strip_suffix(".tgz")?;
+    semver::Version::parse(version).ok().map(|_| version)
+}
+
 async fn serve_tarball(
     state: &SharedState,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
@@ -5483,11 +5529,18 @@ async fn serve_tarball(
 
     // Curation enforcement (#2930): a `block` rule on this remote/virtual repo
     // must block the tarball pull, the same way the pypi seam gates simple-index
-    // + download. No-op for hosted repos and when curation is disabled. Version
-    // is not passed: an npm tarball filename (`pkg-1.2.3.tgz`, prerelease
-    // suffixes and hyphenated names included) cannot be split into name/version
-    // unambiguously, so name-pattern rules (the block-a-package case) apply.
-    proxy_helpers::enforce_curation(&state.db, &repo, package_name, None).await?;
+    // + download. No-op for hosted repos and when curation is disabled. The
+    // route names the package, so the version is what is left of the registry
+    // tarball name (`<unscoped name>-<version>.tgz`) and version-constrained
+    // rules apply; a file name of any other shape carries no version and gets
+    // the name-pattern rules only.
+    proxy_helpers::enforce_curation(
+        &state.db,
+        &repo,
+        package_name,
+        npm_tarball_version(package_name, filename),
+    )
+    .await?;
 
     // Tarball URLs keep the scope separator as a literal `/`
     // (`@scope/pkg/-/file.tgz`); only metadata uses `%2F`. Encoding it here
@@ -6129,7 +6182,7 @@ fn npm_identity_metadata_limited(
     use crate::util::bounded_archive as bounded;
     use std::path::{Component, Path};
 
-    let decoded = flate2::read::GzDecoder::new(tarball);
+    let decoded = flate2::read::MultiGzDecoder::new(tarball);
     let mut archive = tar::Archive::new(bounded::budgeted_to(decoded, max_total));
     let invalid = |error: std::io::Error| {
         AppError::Validation(format!("Invalid npm identity archive: {error}"))
@@ -6544,6 +6597,7 @@ struct NpmVersionToPublish {
     tarball_filename: String,
     tarball_bytes: Vec<u8>,
     sha256: String,
+    sha1: String,
 }
 
 /// Parse and validate the raw npm publish JSON body into structured data.
@@ -6660,6 +6714,7 @@ fn extract_version_tarball(
     let mut hasher = Sha256::new();
     hasher.update(&tarball_bytes);
     let sha256 = format!("{:x}", hasher.finalize());
+    let sha1 = compute_npm_sha1(&tarball_bytes);
 
     Ok(NpmVersionToPublish {
         version: version.to_string(),
@@ -6667,11 +6722,9 @@ fn extract_version_tarball(
         tarball_filename,
         tarball_bytes,
         sha256,
+        sha1,
     })
 }
-
-/// Lock-name namespace of the hosted npm publish lock (#5399).
-const NPM_PUBLISH_LOCK_NAMESPACE: &str = "npm-publish";
 
 /// The 409 a publish of an already-published `name@version` answers.
 fn npm_version_exists(package_name: &str, version: &str) -> Response {
@@ -6718,101 +6771,50 @@ async fn store_npm_version(
         return Err(npm_version_exists(package_name, &ver.version));
     }
 
-    super::cleanup_soft_deleted_artifact_checked(
-        &state.db,
-        &crate::models::repository::RepositoryFormat::Npm,
-        repo_id,
-        &artifact_path,
-        &ver.sha256,
-    )
-    .await
-    .map_err(|e| e.into_response())?;
-
-    // Storage quota (#2474 / #2475): the repository's own quota and, when it
-    // belongs to a project with a finite quota, the project aggregate. For a
-    // publish addressed at a virtual repository `repo_id` is already the
-    // resolved deployment-target member, so the MEMBER's repository and
-    // project quotas are the ones charged. This unlocked preflight rejects
-    // before any bytes are written; the authoritative admission happens
-    // under lock in the same transaction as the artifact INSERT below.
     let size_bytes = ver.tarball_bytes.len() as i64;
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo_id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        size_bytes,
-    )
-    .await?;
 
-    // On a shared cloud namespace the key is repo-scoped (#4293), so the guard
-    // below only ever refuses a key another repository could own on the
-    // legacy flat scheme (`STORAGE_KEY_SCHEME=flat`).
+    // On a shared cloud namespace the key is repo-scoped (#4293), so the
+    // ownership guard of the publish only ever refuses a key another repository
+    // could own on the legacy flat scheme (`STORAGE_KEY_SCHEME=flat`).
     let storage_key = build_npm_storage_key(
         crate::storage::StorageKeyScheme::from_env(),
         &location.backend,
         repo_id,
         &artifact_path,
     );
-    proxy_helpers::guard_cross_repo_write(state, repo_id, &location.backend, &storage_key).await?;
-    let storage = state.storage_for_repo_or_500(location)?;
 
-    // #5399: every publish of one `name@version` writes the same
-    // path-derived key, so the duplicate check above cannot decide a race.
-    // The storage write runs INSIDE the publishing transaction, after
-    // `lock_publish_key`: concurrent publishes of one version serialise here,
-    // and a loser sees the winner's committed row under the lock BEFORE its
-    // write and answers 409 without touching the winner's object. Every
-    // failure after the write rolls the row back and runs
-    // `discard_unreferenced_publish_object`, which takes the same lock and
-    // removes the object only when no committed row names it.
-    let published: Result<uuid::Uuid, Response> = async {
-        let mut tx = state.db.begin().await.map_err(map_db_err)?;
-        super::publish_lock::lock_publish_key(
-            &mut tx,
-            NPM_PUBLISH_LOCK_NAMESPACE,
-            repo_id,
-            &location.backend,
-            &storage_key,
-        )
-        .await
-        .map_err(map_db_err)?;
-        let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM artifacts \
-             WHERE repository_id = $1 AND path = $2 AND is_deleted = false)",
-        )
-        .bind(repo_id)
-        .bind(&artifact_path)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
-        if taken {
-            return Err(npm_version_exists(package_name, &ver.version));
-        }
-
-        // Write while holding only this key's publish lock. The
-        // repository-wide locks this transaction takes next (the quota
-        // admission's ledger and project rows, and the usage-ledger row the
-        // `artifacts` insert trigger updates) are acquired after the write, so
-        // a slow object write never stalls other publishes into the same
-        // repository or project (the ordering of #4892).
-        storage
-            .put(&storage_key, Bytes::from(ver.tarball_bytes.clone()))
-            .await
-            .map_err(map_storage_err)?;
-
-        // Atomic quota admission, in the same transaction as the INSERT so
-        // concurrent publishes into the repository (or any sibling repository
-        // of a capped project) cannot jointly over-admit. A denial here is
-        // only reachable when a concurrent upload consumed the headroom after
-        // the preflight above.
-        super::publish_quota::admit_publish_in_tx(
-            &mut tx,
-            &state.db,
-            repo_id,
-            &artifact_path,
-            size_bytes,
-        )
-        .await?;
+    // #5399: every publish of one `name@version` writes the same path-derived
+    // key, so the duplicate check above cannot decide a race. `LockedPublish`
+    // stores the tarball inside the publishing transaction, under the key's
+    // publish lock: a loser sees the winner's committed row before its write
+    // and answers 409 without touching the winner's object.
+    //
+    // Storage quota (#2474 / #2475): the repository's own quota and, when it
+    // belongs to a project with a finite quota, the project aggregate. For a
+    // publish addressed at a virtual repository `repo_id` is already the
+    // resolved deployment-target member, so the MEMBER's repository and
+    // project quotas are the ones charged.
+    let repo = PublishRepo {
+        id: repo_id,
+        location: location.clone(),
+        namespace: NPM_PUBLISH_LOCK_NAMESPACE,
+    };
+    let taken = || npm_version_exists(package_name, &ver.version);
+    let rules = PublishRules::new(TrashedRow::Released(&RepositoryFormat::Npm), taken)
+        .storage_errors(map_storage_err);
+    let target = PublishTarget {
+        path: Some(&artifact_path),
+        storage_key: &storage_key,
+        checksum_sha256: &ver.sha256,
+        size_bytes,
+    };
+    let mut publish = LockedPublish::begin(state, repo, rules, &[target]).await?;
+    let outcome = async {
+        publish
+            .put_bytes(&storage_key, Bytes::from(ver.tarball_bytes.clone()))
+            .await?;
+        publish.admit_row(&artifact_path, size_bytes).await?;
+        let tx = publish.tx()?;
 
         // `ON CONFLICT DO NOTHING` returns no row when a writer that does not
         // take the publish lock committed this path first: answer the same
@@ -6822,9 +6824,9 @@ async fn store_npm_version(
             r#"
             INSERT INTO artifacts (
                 repository_id, path, name, version, size_bytes,
-                checksum_sha256, content_type, storage_key, uploaded_by
+                checksum_sha256, checksum_sha1, content_type, storage_key, uploaded_by
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT (repository_id, path) DO NOTHING
             RETURNING id
             "#,
@@ -6835,13 +6837,14 @@ async fn store_npm_version(
         .bind(&ver.version)
         .bind(size_bytes)
         .bind(&ver.sha256)
+        .bind(&ver.sha1)
         .bind("application/gzip")
         .bind(&storage_key)
         .bind(user_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(map_db_err)?
-        .ok_or_else(|| npm_version_exists(package_name, &ver.version))?;
+        .ok_or_else(taken)?;
 
         let npm_metadata = serde_json::json!({
             "name": package_name,
@@ -6855,31 +6858,18 @@ async fn store_npm_version(
         )
         .bind(artifact_id)
         .bind(&npm_metadata)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(map_db_err)?;
-        tx.commit().await.map_err(map_db_err)?;
+        // The upload hold commits with the row (GHSA-7jgx-44vm-93pr).
+        crate::services::quarantine_service::apply_upload_hold_hosted(tx, repo_id, artifact_id)
+            .await
+            .map_err(IntoResponse::into_response)?;
         Ok(artifact_id)
     }
     .await;
-    let artifact_id = match published {
-        Ok(id) => id,
-        Err(response) => {
-            super::publish_lock::discard_unreferenced_publish_object(
-                &state.db,
-                &storage,
-                NPM_PUBLISH_LOCK_NAMESPACE,
-                repo_id,
-                &location.backend,
-                &storage_key,
-            )
-            .await;
-            return Err(response);
-        }
-    };
+    let artifact_id = publish.finish(outcome).await?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo_id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -7079,7 +7069,7 @@ async fn publish_package(
     .execute(&state.db)
     .await;
 
-    invalidate_packument_caches(state, repo.id, &repo.key, package_name).await;
+    invalidate_packument_caches(state, repo.id, package_name).await;
 
     Ok(build_json_metadata_response(
         serde_json::to_string(&serde_json::json!({"ok": true})).unwrap(),
@@ -7208,7 +7198,7 @@ async fn dist_tags_put(
     .await
     .map_err(map_db_err)?;
 
-    invalidate_packument_caches(&state, repo.id, &repo.key, &package).await;
+    invalidate_packument_caches(&state, repo.id, &package).await;
 
     Ok(build_json_metadata_response(
         serde_json::to_string(&serde_json::json!({"ok": true})).unwrap(),
@@ -7267,7 +7257,7 @@ async fn dist_tags_delete(
         .into_response());
     }
 
-    invalidate_packument_caches(&state, repo.id, &repo.key, &package).await;
+    invalidate_packument_caches(&state, repo.id, &package).await;
 
     Ok(build_json_metadata_response(
         serde_json::to_string(&serde_json::json!({"ok": true})).unwrap(),
@@ -7511,11 +7501,39 @@ async fn unpublish_npm_rows(
         .bind(repo.id)
         .execute(&state.db)
         .await;
-    invalidate_packument_caches(state, repo.id, &repo.key, package).await;
+    invalidate_packument_caches(state, repo.id, package).await;
     info!(
         "npm unpublish: {} versions {:?} from repo {}",
         package, removed_versions, repo.key
     );
+    Ok(())
+}
+
+/// Refuse an unpublish that would remove a released version, as the REST
+/// artifact delete does (#5780, GHSA-cqqm-742r-xx65): 409 for a non-admin when
+/// any of `rows` is a release, with the REST answer. Administrators keep the
+/// escape hatch. Checked over every selected row before any is removed, so a
+/// refused unpublish removes nothing.
+#[allow(clippy::result_large_err)]
+fn refuse_unpublish_of_releases(
+    auth: Option<&AuthExtension>,
+    rows: &[&NpmPackageRow],
+) -> Result<(), Response> {
+    let is_admin = auth.is_some_and(|a| a.is_admin);
+    if rows.iter().any(|row| {
+        // Npm: the stored-path classification of the npm-family formats this
+        // handler serves (Yarn, pnpm, Bower) is the npm one.
+        crate::api::handlers::repositories::delete_blocked_by_immutability(
+            &RepositoryFormat::Npm,
+            &row.path,
+            is_admin,
+        )
+    }) {
+        return Err(
+            AppError::Conflict("Cannot delete an immutable/released artifact".to_string())
+                .into_response(),
+        );
+    }
     Ok(())
 }
 
@@ -7561,6 +7579,7 @@ async fn unpublish_versions_for(
         .filter_map(|r| r.version.as_deref())
         .collect();
     check_npm_unpublish_rev(&rows, rev, Some(removed_versions.len()))?;
+    refuse_unpublish_of_releases(auth, &removed)?;
     unpublish_npm_rows(state, auth, &repo, package, &removed).await?;
     Ok(npm_ok_response())
 }
@@ -7580,6 +7599,7 @@ async fn unpublish_package_for(
     }
     check_npm_unpublish_rev(&rows, rev, None)?;
     let all: Vec<&NpmPackageRow> = rows.iter().collect();
+    refuse_unpublish_of_releases(auth, &all)?;
     unpublish_npm_rows(state, auth, &repo, package, &all).await?;
     let _ = sqlx::query("DELETE FROM npm_dist_tags WHERE repository_id = $1 AND name = $2")
         .bind(repo.id)
@@ -7611,6 +7631,7 @@ async fn unpublish_tarball_for(
                 .into_response(),
         );
     }
+    refuse_unpublish_of_releases(auth, &matching)?;
     unpublish_npm_rows(state, auth, &repo, package, &matching).await?;
     Ok(npm_ok_response())
 }
@@ -7937,6 +7958,12 @@ fn compute_npm_integrity(sha256_hex: &str) -> String {
     )
 }
 
+/// Compute the SHA-1 hex digest used by npm's legacy `dist.shasum` field.
+fn compute_npm_sha1(bytes: &[u8]) -> String {
+    use sha1::Digest;
+    format!("{:x}", sha1::Sha1::digest(bytes))
+}
+
 /// Build the artifact path for an npm tarball.
 fn build_npm_artifact_path(package_name: &str, version: &str, tarball_filename: &str) -> String {
     format!("{}/{}/{}", package_name, version, tarball_filename)
@@ -8011,6 +8038,7 @@ fn build_npm_tarball_url(
 struct NpmArtifactInfo {
     version: String,
     checksum_sha256: String,
+    checksum_sha1: Option<String>,
     tarball_url: String,
     version_metadata: Option<serde_json::Value>,
     package_name: String,
@@ -8032,13 +8060,14 @@ fn build_npm_version_entry(info: &NpmArtifactInfo) -> serde_json::Value {
         .or_insert_with(|| serde_json::Value::String(info.package_name.clone()));
     obj.entry("version".to_string())
         .or_insert_with(|| serde_json::Value::String(info.version.clone()));
-    obj.insert(
-        "dist".to_string(),
-        serde_json::json!({
-            "tarball": info.tarball_url,
-            "integrity": integrity,
-        }),
-    );
+    let mut dist = serde_json::json!({
+        "tarball": info.tarball_url,
+        "integrity": integrity,
+    });
+    if let Some(shasum) = info.checksum_sha1.as_deref() {
+        dist["shasum"] = serde_json::Value::String(shasum.to_string());
+    }
+    obj.insert("dist".to_string(), dist);
 
     version_obj
 }
@@ -8050,6 +8079,30 @@ fn build_npm_version_entry(info: &NpmArtifactInfo) -> serde_json::Value {
 mod tests {
     use super::*;
     use axum::http::header::IF_NONE_MATCH;
+
+    /// The version a tarball request carries, for version-constrained
+    /// curation rules (GHSA-mgvw-7cm5-2jcr).
+    #[test]
+    fn tarball_file_name_yields_the_version_for_the_named_package() {
+        for (package, file, version) in [
+            ("left-pad", "left-pad-1.9.0.tgz", Some("1.9.0")),
+            ("@scope/pkg", "pkg-2.0.0-rc.1.tgz", Some("2.0.0-rc.1")),
+            ("my-pkg-2", "my-pkg-2-1.0.0.tgz", Some("1.0.0")),
+            ("a", "a-1.0.0+build.1.tgz", Some("1.0.0+build.1")),
+            // Not this package's tarball name, or no version in it.
+            ("left-pad", "other-1.9.0.tgz", None),
+            ("left-pad", "left-pad-1.9.0.tar.gz", None),
+            ("left-pad", "left-pad.tgz", None),
+            ("left-pad", "left-pad-latest.tgz", None),
+            ("left-pad", "left-pad-1.9.tgz", None),
+        ] {
+            assert_eq!(
+                npm_tarball_version(package, file),
+                version,
+                "{package} {file}"
+            );
+        }
+    }
 
     // -----------------------------------------------------------------------
     // npm scope policy (#2327)
@@ -12033,6 +12086,7 @@ mod tests {
         NpmArtifactInfo {
             version: version.to_string(),
             checksum_sha256: sha256.to_string(),
+            checksum_sha1: None,
             tarball_url,
             version_metadata: metadata,
             package_name: pkg.to_string(),
@@ -12076,6 +12130,35 @@ mod tests {
         ));
         assert_eq!(preserved["name"], "custom-name");
         assert_eq!(preserved["version"], "0.9.0");
+    }
+
+    #[test]
+    fn test_build_npm_version_entry_includes_shasum_when_known() {
+        let mut info = make_artifact_info("mylib", "1.0.0", SHA256_EMPTY, None);
+        info.checksum_sha1 = Some("da39a3ee5e6b4b0d3255bfef95601890afd80709".to_string());
+
+        let entry = build_npm_version_entry(&info);
+        assert_eq!(
+            entry["dist"]["shasum"].as_str(),
+            Some("da39a3ee5e6b4b0d3255bfef95601890afd80709")
+        );
+        assert!(entry["dist"]["integrity"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256-"));
+
+        let abbreviated = abbreviate_version(&entry);
+        assert_eq!(
+            abbreviated["dist"]["shasum"].as_str(),
+            Some("da39a3ee5e6b4b0d3255bfef95601890afd80709")
+        );
+    }
+
+    #[test]
+    fn test_build_npm_version_entry_omits_shasum_when_unknown() {
+        let entry =
+            build_npm_version_entry(&make_artifact_info("mylib", "1.0.0", SHA256_EMPTY, None));
+        assert!(entry["dist"].get("shasum").is_none());
     }
 
     // -----------------------------------------------------------------------
@@ -12303,6 +12386,7 @@ mod tests {
         let mut hasher = Sha256::new();
         hasher.update(content);
         assert_eq!(ver.sha256, format!("{:x}", hasher.finalize()));
+        assert_eq!(ver.sha1, compute_npm_sha1(content));
     }
 
     // -----------------------------------------------------------------------
@@ -12317,10 +12401,12 @@ mod tests {
             tarball_filename: "pkg-3.0.0.tgz".to_string(),
             tarball_bytes: vec![1, 2, 3],
             sha256: "abc".to_string(),
+            sha1: "def".to_string(),
         };
         assert_eq!(ver.version, "3.0.0");
         assert_eq!(ver.tarball_bytes.len(), 3);
         assert_eq!(ver.version_data["description"], "test");
+        assert_eq!(ver.sha1, "def");
     }
 
     #[test]
@@ -12497,6 +12583,7 @@ mod tests {
             path: path.to_string(),
             version: Some(version.to_string()),
             checksum_sha256: sha256.to_string(),
+            checksum_sha1: None,
             metadata: None,
             created_at: chrono::DateTime::UNIX_EPOCH,
         }
@@ -12621,6 +12708,7 @@ mod tests {
             path: "fastlib/2.0.0/fastlib-2.0.0.tgz".to_string(),
             version: Some("2.0.0".to_string()),
             checksum_sha256: SHA256_ZEROS.to_string(),
+            checksum_sha1: None,
             metadata: Some(serde_json::json!({
                 "version_data": {
                     "description": "A fast library",
@@ -12651,6 +12739,7 @@ mod tests {
                 path: "pkg/unknown/pkg-unknown.tgz".to_string(),
                 version: None,
                 checksum_sha256: SHA256_ABCD.to_string(),
+                checksum_sha1: None,
                 metadata: None,
                 created_at: chrono::DateTime::UNIX_EPOCH,
             },
@@ -12917,6 +13006,7 @@ mod tests {
             version: Some("2.0.0".to_string()),
             checksum_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 .to_string(),
+            checksum_sha1: None,
             metadata: None,
             created_at: chrono::DateTime::UNIX_EPOCH,
         }];
@@ -12925,6 +13015,7 @@ mod tests {
             version: Some("2.0.0".to_string()),
             checksum_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                 .to_string(),
+            checksum_sha1: None,
             metadata: None,
             created_at: chrono::DateTime::UNIX_EPOCH,
         }];
@@ -13466,8 +13557,7 @@ mod tests {
         let count = || async {
             sqlx::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM proxy_download_statistics d \
-                 JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-                 WHERE a.repository_id = $1 AND a.path = $2",
+                 WHERE d.repository_id = $1 AND d.path = $2",
             )
             .bind(fx.repo_id)
             .bind(TARBALL)
@@ -16832,6 +16922,7 @@ mod tests {
                 repo_miss_cache: state_b.repo_miss_cache.clone(),
                 permission_service: state_b.permission_service.clone(),
                 npm_packument_cache: state_b.npm_packument_cache.clone(),
+                cargo_index_cache: None,
             },
             shutdown.clone(),
         )
@@ -16896,6 +16987,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|r| panic!("resolve members: HTTP {}", r.status()));
         let warm_key = PackumentScope::new(
+            virtual_id,
             &virtual_key,
             "widget",
             base_url,
@@ -19494,6 +19586,135 @@ mod db_cov_tests {
         // upstream fetch across both requests.
     }
 
+    /// The computed-packument cache belongs to a repository, not to its key. A
+    /// private Remote's cached packument must not be served once a different,
+    /// public repository takes the same key (rename, or delete and create).
+    #[tokio::test]
+    async fn packument_cache_entry_does_not_follow_a_reused_repository_key() {
+        use axum::http::StatusCode;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let packument = |version: &str| {
+            serde_json::json!({
+                "name": "reused-widget",
+                "dist-tags": { "latest": version },
+                "versions": {
+                    version: {
+                        "name": "reused-widget",
+                        "version": version,
+                        "dist": {
+                            "tarball": format!(
+                                "https://registry.example.test/reused-widget/-/reused-widget-{version}.tgz"
+                            )
+                        }
+                    }
+                }
+            })
+        };
+        let private_upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/reused-widget"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(packument("6.6.6-private")))
+            .mount(&private_upstream)
+            .await;
+        let public_upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/reused-widget"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(packument("1.0.0")))
+            .mount(&public_upstream)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = false WHERE id = $2")
+            .bind(private_upstream.uri())
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("configure the private remote");
+
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy(fx.pool.clone(), fx.storage_dir.to_str().unwrap(), proxy);
+        let (warm, _, warmed) = fetch_packument_json(&state, &fx.repo_key, "reused-widget").await;
+
+        // Let the warm request's upstream fetch settle first: the proxy layer
+        // coalesces in-flight fetches by repository key and path, which is a
+        // separate concern from this cache. This read joins that fetch if it
+        // is still running and returns once it is done.
+        let _ = super::get_package_metadata(
+            &state,
+            None,
+            &fx.repo_key,
+            "reused-widget",
+            "http://localhost",
+            false,
+        )
+        .await;
+
+        // The private repository gives up its key, and a public repository
+        // with its own upstream takes it.
+        sqlx::query("UPDATE repositories SET key = key || '-old' WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("rename the private repository");
+        let (new_id, _new_key, new_dir) = tdh::create_repo(&fx.pool, "remote", "npm").await;
+        sqlx::query(
+            "UPDATE repositories SET key = $1, is_public = true, upstream_url = $2 WHERE id = $3",
+        )
+        .bind(&fx.repo_key)
+        .bind(public_upstream.uri())
+        .bind(new_id)
+        .execute(&fx.pool)
+        .await
+        .expect("a public repository takes the key");
+
+        // Read through a replica sharing only the packument cache (as replicas
+        // share its Redis tier), whose own proxy storage holds nothing for the
+        // key, so only the packument cache can carry the old document over.
+        let replica_dir = std::env::temp_dir().join(format!("npm-key-reuse-{new_id}"));
+        std::fs::create_dir_all(&replica_dir).expect("replica storage dir");
+        let replica_path = replica_dir.to_str().unwrap();
+        let replica_proxy = std::sync::Arc::new(crate::services::proxy_service::ProxyService::new(
+            fx.pool.clone(),
+            std::sync::Arc::new(crate::services::storage_service::StorageService::new(
+                std::sync::Arc::new(crate::services::storage_service::FilesystemBackend::new(
+                    replica_dir.clone(),
+                )),
+            )),
+            crate::services::proxy_cache_scope::ProxyCacheScope::from_deployment_id(new_id),
+        ));
+        let mut replica = tdh::build_state_with_proxy(fx.pool.clone(), replica_path, replica_proxy);
+        std::sync::Arc::get_mut(&mut replica)
+            .expect("fresh replica state")
+            .npm_packument_cache = state.npm_packument_cache.clone();
+        let (status, _, served) =
+            fetch_packument_json(&replica, &fx.repo_key, "reused-widget").await;
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(new_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = std::fs::remove_dir_all(new_dir);
+        let _ = std::fs::remove_dir_all(&replica_dir);
+        fx.teardown().await;
+
+        assert_eq!(warm, StatusCode::OK, "premise: packument served and cached");
+        assert!(
+            warmed["versions"]["6.6.6-private"].is_object(),
+            "premise: {warmed}"
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            served["versions"]["6.6.6-private"].is_null()
+                && served["versions"]["1.0.0"].is_object(),
+            "the new repository's own upstream must answer, got {served}"
+        );
+    }
+
     /// Regression test for the missing HTTP caching this change adds: on an
     /// unpatched build a packument response carries no `ETag` and no
     /// `Cache-Control`, and a conditional re-request is answered with another
@@ -20165,7 +20386,7 @@ mod db_cov_tests {
             return;
         };
         let package = "trash-restore-5779";
-        let (member_id, member_key, member_dir) = virtual_with_two_versions(&fx, package).await;
+        let (member_id, _member_key, member_dir) = virtual_with_two_versions(&fx, package).await;
 
         // Into the trash behind the handlers' back, then a fresh Virtual entry without it
         let trashed: uuid::Uuid = sqlx::query_scalar(
@@ -20177,7 +20398,7 @@ mod db_cov_tests {
         .fetch_one(&fx.pool)
         .await
         .expect("trash 1.0.0");
-        super::invalidate_packument_caches(&fx.state, member_id, &member_key, package).await;
+        super::invalidate_packument_caches(&fx.state, member_id, package).await;
         let (_, _, warm) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
         assert!(warm["versions"]["1.0.0"].is_null(), "got {warm:?}");
         assert!(warm["versions"]["2.0.0"].is_object(), "got {warm:?}");
@@ -23347,6 +23568,16 @@ mod unpublish_4025_tests {
         fx.router_with_auth(super::router())
     }
 
+    /// The same user as an administrator: unpublishing a released version
+    /// needs one (GHSA-cqqm-742r-xx65), as the REST delete does (#5780).
+    fn unpublisher_router(fx: &tdh::Fixture) -> axum::Router {
+        tdh::router_with_auth(
+            super::router(),
+            fx.state.clone(),
+            tdh::admin_auth(fx.user_id, &fx.username),
+        )
+    }
+
     async fn make_owner(fx: &tdh::Fixture) {
         tdh::grant_repo_role(&fx.pool, fx.repo_id, fx.user_id, "repository-owner").await;
     }
@@ -23557,7 +23788,7 @@ mod unpublish_4025_tests {
         publish(&fx, pkg, pkg, "2.0.0").await;
 
         let (stale_delete, _) = tdh::send(
-            owner_router(&fx),
+            unpublisher_router(&fx),
             request(
                 "DELETE",
                 format!("/{}/{pkg}/-rev/{rev_a}", fx.repo_key),
@@ -23565,13 +23796,26 @@ mod unpublish_4025_tests {
             ),
         )
         .await;
-        let (stale_put, stale_body) =
-            put_packument_without(owner_router(&fx), &fx, pkg, read_b.clone(), "1.0.0", &rev_b)
-                .await;
-        let (legacy_put, _) =
-            put_packument_without(owner_router(&fx), &fx, pkg, read_b, "1.0.0", "undefined").await;
+        let (stale_put, stale_body) = put_packument_without(
+            unpublisher_router(&fx),
+            &fx,
+            pkg,
+            read_b.clone(),
+            "1.0.0",
+            &rev_b,
+        )
+        .await;
+        let (legacy_put, _) = put_packument_without(
+            unpublisher_router(&fx),
+            &fx,
+            pkg,
+            read_b,
+            "1.0.0",
+            "undefined",
+        )
+        .await;
         let (_, after_stale) = packument(&fx, pkg).await;
-        let (fresh, _) = npm_unpublish_version(&fx, owner_router(&fx), pkg, "1.0.0").await;
+        let (fresh, _) = npm_unpublish_version(&fx, unpublisher_router(&fx), pkg, "1.0.0").await;
         let (_, after_fresh) = packument(&fx, pkg).await;
         fx.teardown().await;
 
@@ -23638,12 +23882,13 @@ mod unpublish_4025_tests {
         )
         .await;
 
-        let (status, body) = npm_unpublish_version(&fx, owner_router(&fx), pkg, "2.0.0").await;
+        let (status, body) =
+            npm_unpublish_version(&fx, unpublisher_router(&fx), pkg, "2.0.0").await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
         // The client's follow-up tarball DELETE: the version is already gone.
         let (status, _) = tdh::send(
-            owner_router(&fx),
+            unpublisher_router(&fx),
             request(
                 "DELETE",
                 format!("/{}/{pkg}/-/{pkg}-2.0.0.tgz/-rev/undefined", fx.repo_key),
@@ -23689,7 +23934,7 @@ mod unpublish_4025_tests {
         publish(&fx, pkg, pkg, "1.0.0").await;
         publish(&fx, pkg, pkg, "2.0.0").await;
         let (status, _) = tdh::send(
-            owner_router(&fx),
+            unpublisher_router(&fx),
             request(
                 "DELETE",
                 format!("/{}/{pkg}/-/{pkg}-1.0.0.tgz/-rev/3-deadbeef", fx.repo_key),
@@ -23715,7 +23960,7 @@ mod unpublish_4025_tests {
         publish(&fx, pkg, pkg, "1.0.0").await;
         publish(&fx, pkg, pkg, "2.0.0").await;
         let (status, body) = tdh::send(
-            owner_router(&fx),
+            unpublisher_router(&fx),
             request(
                 "DELETE",
                 format!("/{}/{pkg}/-rev/undefined", fx.repo_key),
@@ -23727,7 +23972,7 @@ mod unpublish_4025_tests {
         let tar = tarball_status(&fx, &format!("{pkg}/-/{pkg}-1.0.0.tgz")).await;
         // A second whole-package unpublish has nothing left to remove.
         let (again, _) = tdh::send(
-            owner_router(&fx),
+            unpublisher_router(&fx),
             request(
                 "DELETE",
                 format!("/{}/{pkg}/-rev/undefined", fx.repo_key),
@@ -23757,18 +24002,18 @@ mod unpublish_4025_tests {
 
         // Version unpublish through the encoded single segment.
         let (status, body) =
-            npm_unpublish_version(&fx, owner_router(&fx), "@unpub%2fscoped", "3.0.0").await;
+            npm_unpublish_version(&fx, unpublisher_router(&fx), "@unpub%2fscoped", "3.0.0").await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         // Version unpublish through the two-segment form.
         let (status, body) =
-            npm_unpublish_version(&fx, owner_router(&fx), "@unpub/scoped", "2.0.0").await;
+            npm_unpublish_version(&fx, unpublisher_router(&fx), "@unpub/scoped", "2.0.0").await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let (_, mid) = packument(&fx, "@unpub/scoped").await;
         let gone = tarball_status(&fx, "@unpub/scoped/-/scoped-3.0.0.tgz").await;
 
         // Scoped tarball DELETE of what is left, then the whole package.
         let (tar_del, _) = tdh::send(
-            owner_router(&fx),
+            unpublisher_router(&fx),
             request(
                 "DELETE",
                 format!(
@@ -23781,7 +24026,7 @@ mod unpublish_4025_tests {
         .await;
         publish(&fx, "@unpub/scoped", name, "4.0.0").await;
         let (pkg_del, _) = tdh::send(
-            owner_router(&fx),
+            unpublisher_router(&fx),
             request(
                 "DELETE",
                 format!("/{}/@unpub%2fscoped/-rev/undefined", fx.repo_key),
@@ -23941,6 +24186,32 @@ mod duplicate_entry_tests {
         matches!(identity, ProxyScanIdentity::Unestablished)
     }
 
+    /// npm reads on past a single zero block, the reader and the scan
+    /// extractor stop there
+    #[tokio::test]
+    async fn a_tarball_that_goes_on_after_one_zero_block_is_not_established() {
+        let (_dir, proxy) = proxy_for_test();
+        let file = NpmScannedTarball {
+            proxy: &proxy,
+            package_name: "left",
+        };
+        let good: &[u8] = br#"{"name":"left","version":"1.0.0"}"#;
+        let mut tar = tar_with(&[("package/package.json", good), ("package/index.js", b"1")]);
+        tar.truncate(tar.len() - 1024);
+        tar.extend_from_slice(&[0; 512]);
+        tar.extend_from_slice(&tar_with(&[("package/index.js", b"evil();\n")]));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar).unwrap();
+        let (own, gate) = identities_for_test(
+            &file,
+            DupFormat::Npm,
+            "left-1.0.0.tgz",
+            &gz.finish().unwrap(),
+        );
+        assert!(established(&own));
+        assert!(unestablished(&gate));
+    }
+
     #[tokio::test]
     async fn a_tarball_with_two_package_json_entries_is_not_established() {
         let (_dir, proxy) = proxy_for_test();
@@ -23967,6 +24238,65 @@ mod duplicate_entry_tests {
         }
         let single = tar_gz_with(&[("package/package.json", good), ("package/index.js", b"1")]);
         assert!(established(&check(&single).1));
+    }
+
+    /// #6918: pnpm packs the `main` file a second time under `./`
+    /// (pnpm/pnpm#6193), byte for byte the same.
+    #[tokio::test]
+    async fn a_tarball_with_identical_copies_of_one_path_is_established_6918() {
+        let (_dir, proxy) = proxy_for_test();
+        let file = NpmScannedTarball {
+            proxy: &proxy,
+            package_name: "agent-base",
+        };
+        let manifest: &[u8] =
+            br#"{"name":"agent-base","version":"7.1.4","main":"./dist/index.js"}"#;
+        let js: &[u8] = b"module.exports = 1;\n";
+        let check = |bytes: &[u8]| {
+            identities_for_test(&file, DupFormat::Npm, "agent-base-7.1.4.tgz", bytes).1
+        };
+        for (first, second) in [
+            ("package/./dist/index.js", "package/dist/index.js"),
+            ("package/package.json", "./package/package.json"),
+        ] {
+            let body = |path: &str| if path.ends_with(".js") { js } else { manifest };
+            let pnpm = tar_gz_with(&[
+                ("package/package.json", manifest),
+                (first, body(first)),
+                (second, body(second)),
+            ]);
+            assert!(established(&check(&pnpm)), "{second}");
+        }
+
+        let differs = tar_gz_with(&[
+            ("package/package.json", manifest),
+            ("package/./dist/index.js", js),
+            ("package/dist/index.js", b"module.exports = 2;\n"),
+        ]);
+        assert!(unestablished(&check(&differs)));
+    }
+
+    /// npm decodes every gzip member, a repeat in the second one is a repeat
+    #[tokio::test]
+    async fn a_repeat_in_a_second_gzip_member_is_not_established() {
+        let (_dir, proxy) = proxy_for_test();
+        let file = NpmScannedTarball {
+            proxy: &proxy,
+            package_name: "left",
+        };
+        let good: &[u8] = br#"{"name":"left","version":"1.0.0"}"#;
+        let mut first = tar_with(&[("package/package.json", good), ("package/index.js", b"1")]);
+        first.truncate(first.len() - 1024);
+        let gz = |bytes: &[u8]| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut gz, bytes).unwrap();
+            gz.finish().unwrap()
+        };
+        let mut tgz = gz(&first);
+        tgz.extend_from_slice(&gz(&tar_with(&[("package/index.js", b"evil();\n")])));
+        let (own, gate) = identities_for_test(&file, DupFormat::Npm, "left-1.0.0.tgz", &tgz);
+        assert!(established(&own));
+        assert!(unestablished(&gate));
     }
 }
 
@@ -25328,15 +25658,16 @@ mod publish_race_5399_tests {
         .expect("seed live row");
 
         for key in [&orphan, &live] {
-            crate::api::handlers::publish_lock::discard_unreferenced_publish_object(
-                &pool,
-                &storage,
-                super::NPM_PUBLISH_LOCK_NAMESPACE,
-                repo_id,
-                "s3",
-                key,
-            )
-            .await;
+            let repo = super::PublishRepo {
+                id: repo_id,
+                location: crate::storage::StorageLocation {
+                    backend: "s3".to_string(),
+                    path: String::new(),
+                },
+                namespace: super::NPM_PUBLISH_LOCK_NAMESPACE,
+            };
+            crate::api::handlers::publish_lock::discard_publish_object(&pool, &storage, repo, key)
+                .await;
         }
         let objects = mem.objects.lock().unwrap().clone();
         tdh::cleanup(&pool, repo_id, user_id).await;
@@ -25349,6 +25680,35 @@ mod publish_race_5399_tests {
             objects.contains_key(&live),
             "a committed row's object is kept"
         );
+    }
+
+    /// A publish of one version whose tarball names the publisher.
+    fn race_tarball(key: &str, publisher: &str) -> tdh::RacingPublish {
+        let tarball = bytes::Bytes::from(format!("{publisher} tarball"));
+        let body = publish_body("race-6972", "1.0.0", &tarball);
+        let uri = format!("/{key}/race-6972");
+        (tdh::put_json(uri, body), vec![tarball])
+    }
+
+    /// #6972: a version trashed while another publish of it waits for the lock
+    /// gives way to it, row and tarball alike, as it does without a race. The
+    /// second publish used to answer 409 and delete the trashed row's tarball.
+    #[tokio::test]
+    async fn a_version_trashed_during_a_publish_gives_way_as_a_whole_6972() {
+        tdh::assert_trash_during_publish_gives_way(
+            "npm",
+            super::router,
+            super::NPM_PUBLISH_LOCK_NAMESPACE,
+            race_tarball,
+        )
+        .await;
+    }
+
+    /// #6972: the publish answers a refused storage write as before.
+    #[tokio::test]
+    async fn a_refused_write_keeps_its_answer_6972() {
+        let want = tdh::APP_STORAGE_ERRORS;
+        tdh::assert_refused_write_answers("npm", super::router, race_tarball, want).await;
     }
 }
 
@@ -25383,5 +25743,199 @@ mod hosted_serve_verification_4989_tests {
         fx.teardown().await;
         tdh::assert_integrity_refusal(get_0, &body_0, b"stored bytes 498X");
         assert_eq!(head_0, StatusCode::OK, "a HEAD reads and verifies nothing");
+    }
+}
+
+/// GHSA-cqqm-742r-xx65: `npm unpublish` removes a released version through
+/// the `-rev` routes, so they apply the release-immutability guard the REST
+/// artifact delete applies (#5780): a non-admin's unpublish of a released
+/// version is refused with 409, and an administrator keeps the escape hatch.
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod unpublish_release_guard_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+
+    const PKG: &str = "unpub-released";
+
+    fn publish_body(version: &str) -> bytes::Bytes {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(format!("tgz-{version}"));
+        bytes::Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "name": PKG,
+                "dist-tags": { "latest": version },
+                "versions": { version: { "name": PKG, "version": version } },
+                "_attachments": { format!("{PKG}-{version}.tgz"): { "data": data } }
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn request(
+        method: &str,
+        uri: String,
+        body: bytes::Bytes,
+    ) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Route {
+        /// `PUT /{pkg}/-rev/{rev}` with a packument that drops 1.0.0.
+        VersionRewrite,
+        /// `DELETE /{pkg}/-/{file}/-rev/{rev}`.
+        Tarball,
+        /// `DELETE /{pkg}/-rev/{rev}`.
+        Package,
+    }
+
+    impl Route {
+        fn request(self, key: &str) -> axum::http::Request<axum::body::Body> {
+            match self {
+                Route::VersionRewrite => request(
+                    "PUT",
+                    format!("/{key}/{PKG}/-rev/undefined"),
+                    bytes::Bytes::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "name": PKG,
+                            "versions": { "2.0.0": { "name": PKG, "version": "2.0.0" } }
+                        }))
+                        .unwrap(),
+                    ),
+                ),
+                Route::Tarball => request(
+                    "DELETE",
+                    format!("/{key}/{PKG}/-/{PKG}-1.0.0.tgz/-rev/undefined"),
+                    bytes::Bytes::new(),
+                ),
+                Route::Package => request(
+                    "DELETE",
+                    format!("/{key}/{PKG}/-rev/undefined"),
+                    bytes::Bytes::new(),
+                ),
+            }
+        }
+    }
+
+    /// A hosted npm repository whose fixture user owns it (read, write and
+    /// delete) without being an administrator, holding 1.0.0 and 2.0.0.
+    async fn released_package() -> Option<tdh::Fixture> {
+        let fx = tdh::Fixture::setup("local", "npm").await?;
+        tdh::grant_repo_role(&fx.pool, fx.repo_id, fx.user_id, "repository-owner").await;
+        for version in ["1.0.0", "2.0.0"] {
+            let (status, body) = tdh::send(
+                fx.router_with_auth(super::router()),
+                tdh::put_json(format!("/{}/{PKG}", fx.repo_key), publish_body(version)),
+            )
+            .await;
+            assert!(
+                status.is_success(),
+                "publish {version}: {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        Some(fx)
+    }
+
+    async fn live_versions(fx: &tdh::Fixture) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT version FROM artifacts WHERE repository_id = $1 AND name = $2 \
+             AND is_deleted = false ORDER BY version",
+        )
+        .bind(fx.repo_id)
+        .bind(PKG)
+        .fetch_all(&fx.pool)
+        .await
+        .expect("live versions")
+    }
+
+    async fn unpublish(route: Route, admin: bool) -> (StatusCode, String, Vec<String>) {
+        let fx = released_package().await.expect("database required");
+        let auth = if admin {
+            tdh::admin_auth(fx.user_id, &fx.username)
+        } else {
+            tdh::make_auth(fx.user_id, &fx.username)
+        };
+        let (status, body) = tdh::send(
+            tdh::router_with_auth(super::router(), fx.state.clone(), auth),
+            route.request(&fx.repo_key),
+        )
+        .await;
+        let live = live_versions(&fx).await;
+        fx.teardown().await;
+        let body = String::from_utf8_lossy(&body).into_owned();
+        println!("unpublish {route:?} admin={admin}: {status} {body:?} live={live:?}");
+        (status, body, live)
+    }
+
+    async fn assert_refused_to_a_non_admin(route: Route) {
+        let (status, body, live) = unpublish(route, false).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "a non-admin's unpublish of a released version is refused as the REST delete is: {body}"
+        );
+        assert!(body.contains("immutable"), "{body}");
+        assert_eq!(live, ["1.0.0", "2.0.0"], "nothing is removed");
+    }
+
+    #[tokio::test]
+    async fn non_admin_version_unpublish_of_a_release_is_refused() {
+        assert_refused_to_a_non_admin(Route::VersionRewrite).await;
+    }
+
+    #[tokio::test]
+    async fn non_admin_tarball_unpublish_of_a_release_is_refused() {
+        assert_refused_to_a_non_admin(Route::Tarball).await;
+    }
+
+    #[tokio::test]
+    async fn non_admin_package_unpublish_of_a_release_is_refused() {
+        assert_refused_to_a_non_admin(Route::Package).await;
+    }
+
+    /// Control: an administrator still unpublishes through every route.
+    #[tokio::test]
+    async fn admin_unpublishes_a_release_through_every_route() {
+        for (route, left) in [
+            (Route::VersionRewrite, vec!["2.0.0"]),
+            (Route::Tarball, vec!["2.0.0"]),
+            (Route::Package, vec![]),
+        ] {
+            let (status, body, live) = unpublish(route, true).await;
+            assert_eq!(status, StatusCode::OK, "{route:?}: {body}");
+            assert_eq!(live, left, "{route:?}");
+        }
+    }
+
+    /// Control: the REST artifact delete of the same release, by the same
+    /// non-admin, is refused with 409 (#5780).
+    #[tokio::test]
+    async fn non_admin_rest_delete_of_a_release_is_refused() {
+        use axum::extract::{Path, Query, State};
+        let fx = released_package().await.expect("database required");
+        let result = crate::api::handlers::repositories::delete_artifact(
+            State(fx.state.clone()),
+            axum::Extension(Some(tdh::make_auth(fx.user_id, &fx.username))),
+            Path((fx.repo_key.clone(), format!("{PKG}/1.0.0/{PKG}-1.0.0.tgz"))),
+            Query(crate::api::handlers::repositories::DeleteArtifactQuery::default()),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
+        let live = live_versions(&fx).await;
+        fx.teardown().await;
+        let status = match result {
+            Ok(()) => StatusCode::OK,
+            Err(e) => axum::response::IntoResponse::into_response(e).status(),
+        };
+        println!("REST delete as non-admin: {status} live={live:?}");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(live, ["1.0.0", "2.0.0"]);
     }
 }

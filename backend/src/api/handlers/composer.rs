@@ -28,6 +28,7 @@ use tracing::info;
 
 use crate::api::extractors::RequestBaseUrl;
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishIdentity, PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::validation::validate_outbound_url;
 use crate::api::SharedState;
@@ -897,13 +898,16 @@ fn v1_template_path(template: &str, package: Option<&str>, hash: Option<&str>) -
     if template.contains("://") {
         return None;
     }
-    let mut path = template.to_string();
-    if let Some(pkg) = package {
-        path = path.replace("%package%", pkg);
-    }
-    if let Some(h) = hash {
-        path = path.replace("%hash%", h);
-    }
+    // One pass (GHSA-pmhv-9r7x-w9rh): the package name comes from the request,
+    // so a placeholder inside it is never expanded. A placeholder left unfilled
+    // stays literal and is refused below, as is a name that contains one.
+    let path = crate::util::template::expand_markers(
+        template,
+        &[
+            ("%package%", package.unwrap_or("%package%")),
+            ("%hash%", hash.unwrap_or("%hash%")),
+        ],
+    );
     if path.contains("%package%") || path.contains("%hash%") {
         return None;
     }
@@ -2292,32 +2296,14 @@ async fn upload(
         crate::api::handlers::db_err(e)
     })?;
 
+    let taken = || {
+        let message = format!("Version {} of {} already exists", version, full_name);
+        (StatusCode::CONFLICT, message).into_response()
+    };
     if existing.is_some() {
-        return Err((
-            StatusCode::CONFLICT,
-            format!("Version {} of {} already exists", version, full_name),
-        )
-            .into_response());
+        return Err(taken());
     }
 
-    super::cleanup_soft_deleted_artifact_checked(
-        &state.db,
-        &crate::models::repository::RepositoryFormat::Composer,
-        repo.id,
-        &artifact_path,
-        &sha256,
-    )
-    .await
-    .map_err(|e| e.into_response())?;
-
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        body.len() as i64,
-    )
-    .await?;
-    // Store the archive.
     // Repo-scoped on a shared cloud namespace (#5662), so two repositories
     // holding the same package version do not collide on one key; reads go
     // through the row's storage_key, so legacy flat-key rows keep serving.
@@ -2327,52 +2313,37 @@ async fn upload(
         repo.id,
         &format!("{}/{}/{}.zip", full_name, version, sha256),
     );
-    proxy_helpers::guard_cross_repo_write(&state, repo.id, &repo.storage_backend, &storage_key)
-        .await?;
-    let storage = state
-        .storage_for_repo(&repo.storage_location())
-        .map_err(|e| e.into_response())?;
-    storage
-        .put(&storage_key, body.clone())
-        .await
-        .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
-
     let size_bytes = body.len() as i64;
 
-    // Insert artifact record
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        size_bytes,
+    // Store the archive and its artifact record. The path contains the digest,
+    // so two archives of one version meet only in their identity.
+    let trashed = TrashedRow::Released(&crate::models::repository::RepositoryFormat::Composer);
+    let rules = PublishRules::new(trashed, taken)
+        .unique(PublishIdentity {
+            name: full_name,
+            version: &version,
+            ignore_case: false,
+        })
+        .storage_errors(|e| crate::api::handlers::storage_err_plain(&e));
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        rules,
+        proxy_helpers::NewArtifact {
+            repository_id: repo.id,
+            path: &artifact_path,
+            name: full_name,
+            version: &version,
+            size_bytes,
+            checksum_sha256: &sha256,
+            content_type: "application/zip",
+            storage_key: &storage_key,
+            uploaded_by: user_id,
+        },
+        proxy_helpers::PublishBody::Bytes(body),
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        full_name,
-        version,
-        size_bytes,
-        sha256,
-        "application/zip",
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(crate::api::handlers::db_err)?;
-    tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -3094,6 +3065,16 @@ mod tests {
             Some("h")
         )
         .is_none());
+    }
+
+    /// GHSA-pmhv-9r7x-w9rh: a placeholder inside the requested package name is
+    /// never filled with the upstream hash; such a name gets no path at all.
+    #[test]
+    fn test_v1_template_path_does_not_expand_placeholders_in_the_package() {
+        assert!(
+            v1_template_path("/p/%package%$%hash%.json", Some("a/%hash%"), Some("bb22")).is_none()
+        );
+        assert!(v1_template_path("/lazy/%package%.json", Some("a/%package%"), None).is_none());
     }
 
     #[test]
@@ -4155,6 +4136,18 @@ mod upload_db_tests {
             publish: &|key| vec![put_composer(format!("/{key}/api/packages"), zip.clone())],
             download: &|key| tdh::get(format!("/{key}/dist/acme/scoped5662/1.0.0/{reference}.zip")),
             expected: &zip,
+        })
+        .await;
+    }
+
+    /// #6972: path and key contain the archive's hash, so two racing uploads of
+    /// one version collide nowhere: only one of them may become the version.
+    #[tokio::test]
+    async fn racing_uploads_of_one_version_6972() {
+        tdh::assert_publish_race("composer", super::router, |key, publisher| {
+            let zip = build_composer_zip("acme/race", "1.0.0", publisher);
+            let request = put_composer(format!("/{key}/api/packages"), zip.clone());
+            (request, vec![zip.into()])
         })
         .await;
     }

@@ -16,8 +16,8 @@ use std::time::Instant;
 use axum::{
     extract::{OriginalUri, Request, State},
     http::{
-        header::{AUTHORIZATION, COOKIE},
-        HeaderMap, HeaderName, Method, StatusCode,
+        header::{AUTHORIZATION, COOKIE, HOST, ORIGIN},
+        HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri,
     },
     middleware::Next,
     response::{IntoResponse, Response},
@@ -34,7 +34,7 @@ use crate::models::access_scope::AccessScope;
 use crate::models::repository::{is_deleting_key, RepositoryVisibility};
 use crate::models::user::User;
 use crate::services::auth_service::{
-    is_api_token_shape, is_jwt_shape, AuthService, Claims, TimingPad,
+    is_api_token_shape, is_jwt_shape, AuthService, Claims, MintPresenter, TimingPad,
 };
 use crate::services::metrics_service::{
     record_auth_failure, AuthFailureReason, AuthFailureSurface,
@@ -60,6 +60,36 @@ static X_NUGET_API_KEY: HeaderName = HeaderName::from_static("x-nuget-apikey");
 /// one is forced into a CORS preflight that this server does not approve. So
 /// presence alone proves the request was issued by same-origin script.
 static X_REQUESTED_WITH: HeaderName = HeaderName::from_static("x-requested-with");
+
+/// The action scope that lets a credential read repository contents beyond
+/// the anonymous baseline (GHSA-cq62-w9h8-9q63). The OCI pull path has
+/// enforced it since #3408.
+pub const READ_ARTIFACTS_SCOPE: &str = "read:artifacts";
+
+/// The publish scope. Publishing includes reading (GHSA-cq62-w9h8-9q63):
+/// `mvn deploy` reads `maven-metadata.xml`, npm, Gradle, Helm and Cargo read
+/// existing versions before they write, and CI tokens are commonly minted
+/// with this scope alone, so it implies [`READ_ARTIFACTS_SCOPE`] for reads.
+pub const WRITE_ARTIFACTS_SCOPE: &str = "write:artifacts";
+
+/// The principal a READ is decided for (GHSA-cq62-w9h8-9q63): `auth` when its
+/// credential may read artifacts ([`AuthExtension::reads_artifacts`]),
+/// otherwise `None`, i.e. anonymous.
+///
+/// A token's action scopes are its ceiling. Without `read:artifacts` (or
+/// `write:artifacts`, which implies it) it reads
+/// exactly what a caller with no credential reads: public repositories (and an
+/// anonymous IP read rule), never an `internal` repository and never a private
+/// one through its owner's grants. Every read visibility helper
+/// (`require_visible`, `visibility_for_auth`, `member_read_visibility`,
+/// `member_grant_visibility`, search's `classify_repo_access`, the artifact
+/// and tree gates, the virtual-member walk, `repo_visibility_middleware`'s
+/// read arm) maps its caller through this first. Writes, deletes and
+/// capabilities such as `trigger:sync` and `promote:artifacts` keep their own
+/// scope checks and never come through here.
+pub(crate) fn read_principal(auth: Option<&AuthExtension>) -> Option<&AuthExtension> {
+    auth.filter(|a| a.reads_artifacts())
+}
 
 /// Name of the httpOnly cookie that carries a web-UI session's access token.
 const SESSION_COOKIE_NAME: &str = "ak_access_token=";
@@ -119,6 +149,59 @@ fn record_request_user(auth: Option<&AuthExtension>) {
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadTicketAuth;
 
+/// Marker request extension inserted by [`auth_middleware`] alongside
+/// [`AuthExtension`] when the caller presented a JWT minted by an interactive
+/// sign-in (its `session` claim, see `Claims::session`), as opposed to one
+/// minted by a credential exchange. A separate extension for the same reason
+/// as [`DownloadTicketAuth`]: the `AuthExtension` literals stay unchanged.
+/// Read by [`AuthExtension::require_interactive_session`].
+#[derive(Debug, Clone, Copy)]
+pub struct InteractiveSession;
+
+/// Request extension `repo_visibility_middleware` inserts alongside
+/// [`AuthExtension`]: what a credential exchange needs to know about the
+/// credential that authenticated the request.
+///
+/// Recorded where the credential is validated, so it is right for every
+/// carrier the middleware accepts (`Basic`, `Bearer`, `Token`, `ApiKey`, a
+/// scheme-less value, `X-API-Key`, the session cookie, a URL token). A
+/// credential exchange such as Conan `users/authenticate` reads it instead of
+/// re-reading the request headers, which missed some carriers and let the
+/// exchange extend lifetime (GHSA-r977-7gg9-r3gc).
+///
+/// Not inserted for a download-ticket principal. An exchange that finds none
+/// cannot bound what it mints and must refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentedCredential {
+    /// When the credential stops being valid; `None` when it does not expire
+    /// (a password, or an API token minted without an expiry). A minted JWT
+    /// is capped at it.
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The root family a JWT minted from this credential records as its
+    /// `root_family_id`: the API token's id, or a presented JWT's
+    /// [`Claims::exchange_root`]; `None` for a password. A JWT whose root is
+    /// a revoked API token or a signed-out session is refused, so the minted
+    /// JWT ends with the credential at the root of the exchange chain.
+    pub root_family_id: Option<Uuid>,
+}
+
+impl PresentedCredential {
+    /// A password: it does not expire and roots no family.
+    pub const PASSWORD: Self = Self {
+        expires_at: None,
+        root_family_id: None,
+    };
+
+    /// A validated JWT. `None` (unknown) when `exp` is out of range, so a
+    /// caller that needs it fails closed.
+    fn of_jwt(claims: &Claims) -> Option<Self> {
+        chrono::DateTime::from_timestamp(claims.exp, 0).map(|exp| Self {
+            expires_at: Some(exp),
+            root_family_id: claims.exchange_root(),
+        })
+    }
+}
+
 impl AuthExtension {
     /// Calling token's **millisecond** issued-at, or `None` for non-JWT
     /// principals. See [`AuthExtension::iat_ms`]. Handlers performing a
@@ -127,6 +210,60 @@ impl AuthExtension {
     /// (#1370).
     pub fn caller_iat_ms(&self) -> Option<i64> {
         self.iat_ms
+    }
+
+    /// Why this principal is not an interactive sign-in session, or `None`
+    /// if it is one.
+    ///
+    /// Only a session JWT qualifies: no API token, no service account, no
+    /// non-JWT credential (Basic password, ticket), no JWT carrying a scope
+    /// ceiling (exchanged from an API token, #2430, or device-issued) and no
+    /// repository-restricted JWT. Account-security changes (second factor,
+    /// device approval) accept nothing else, because each of those
+    /// credentials is either a machine credential or one whose reach is
+    /// deliberately narrower than the account's.
+    pub fn interactive_session_refusal(&self) -> Option<&'static str> {
+        if self.is_api_token {
+            Some("api_token")
+        } else if self.is_service_account {
+            Some("service_account")
+        } else if self.iat_ms.is_none() {
+            // Not a JWT: Basic username/password, download ticket and similar.
+            Some("not_a_session")
+        } else if self.scopes.is_some() {
+            // Session JWTs carry no scope ceiling; exchanged ones (#2430) and
+            // device-issued ones do.
+            Some("scoped_credential")
+        } else if !matches!(self.allowed_repo_ids, AccessScope::Admin) {
+            Some("repository_restricted_credential")
+        } else {
+            None
+        }
+    }
+
+    /// 403 unless this principal is an interactive sign-in session, for
+    /// handlers that change the account's own credentials.
+    ///
+    /// Two conditions: the [`Self::interactive_session_refusal`] shape test,
+    /// and `session` (the [`InteractiveSession`] marker the middleware sets
+    /// from the JWT's `session` claim). The marker is what tells a login apart
+    /// from a JWT a credential exchange minted (Conan, OCI `/v2/token`, CI),
+    /// which has the same shape when it carries no scope ceiling.
+    pub fn require_interactive_session(
+        &self,
+        session: bool,
+        action: &str,
+    ) -> std::result::Result<(), AppError> {
+        let refusal = self
+            .interactive_session_refusal()
+            .or((!session).then_some("not_an_interactive_sign_in"));
+        match refusal {
+            None => Ok(()),
+            Some(_) => Err(AppError::Authorization(format!(
+                "{action} requires an interactive sign-in session; \
+                 API tokens and other credentials are not accepted"
+            ))),
+        }
     }
 
     /// Check whether this auth context has a required scope.
@@ -138,7 +275,8 @@ impl AuthExtension {
     /// `is_api_token` is what stops a JWT exchanged from a read-only API token
     /// from being laundered up to write/delete — the exchanged JWT carries
     /// `is_api_token = false` but inherits the token's `Some(scopes)` ceiling.
-    /// The download-ticket path (`Some(vec![])`) therefore still denies.
+    /// A download ticket carries `Some(["read:artifacts"])`, so it denies
+    /// every other scope.
     pub fn has_scope(&self, scope: &str) -> bool {
         match &self.scopes {
             None => true,
@@ -148,6 +286,20 @@ impl AuthExtension {
             // policy in one place is what the #1316 grep gate enforces.
             Some(scopes) => crate::services::token_service::scopes_grant_access(scopes, scope),
         }
+    }
+
+    /// Whether this credential may read repository contents beyond what an
+    /// anonymous caller reads (GHSA-cq62-w9h8-9q63): a session (`scopes:
+    /// None`) or a credential whose scopes grant [`READ_ARTIFACTS_SCOPE`] or
+    /// [`WRITE_ARTIFACTS_SCOPE`] (publishing includes reading).
+    ///
+    /// A token minted with neither (a service account's `trigger:sync` token,
+    /// a `promote:artifacts` token, a repositories-only token) is an anonymous
+    /// caller for every artifact read decision: `internal` visibility, the
+    /// owner's grants and the virtual-member walk are all out of its reach.
+    /// See [`read_principal`].
+    pub fn reads_artifacts(&self) -> bool {
+        self.has_scope(READ_ARTIFACTS_SCOPE) || self.has_scope(WRITE_ARTIFACTS_SCOPE)
     }
 
     /// Repo-scope authorization decision for this principal, as an explicit
@@ -298,8 +450,19 @@ impl AuthExtension {
     /// and cannot be minted by a non-admin. This closes GHSA-vvc3: an
     /// admin-owned but narrow-scoped token (e.g. `read:artifacts`) no longer
     /// inherits unconditional admin.
+    ///
+    /// A credential restricted to some repositories (`allowed_repo_ids` is
+    /// `Restricted`, from a `repo_selector`, `repository_ids` or a JWT exchanged
+    /// from such a token) is never an effective admin either, whatever its
+    /// scopes: token scope binds ahead of admin (#3901). Admin is instance-wide
+    /// (users, SSO, system config, every repository), so an admin flag on a
+    /// repository-restricted token let it reach all of that, including making
+    /// itself an unrestricted admin (GHSA-8jr5-m466-gr96). Such a token acts
+    /// with its owner's repository grants, inside its restriction.
     fn with_scope_gated_admin(mut self) -> Self {
-        self.is_admin = self.is_admin && self.has_scope("admin");
+        self.is_admin = self.is_admin
+            && self.has_scope("admin")
+            && matches!(self.allowed_repo_ids, AccessScope::Admin);
         self
     }
 
@@ -312,8 +475,9 @@ impl AuthExtension {
         }
     }
 
-    /// Admin gate for instance-wide listings that span every repository
-    /// (hold queues, download attribution, system stats). On top of
+    /// Admin gate for instance-wide listings and settings that span every
+    /// repository (hold queues, download attribution, system stats, curation,
+    /// quarantine, signing, webhooks, quality gates). On top of
     /// [`require_admin`](Self::require_admin), refuses a repository-scoped
     /// token (API token or JWT) with 403: token scope binds ahead of admin
     /// (#3901, #3174), and such a token must not read rows of repositories
@@ -323,7 +487,7 @@ impl AuthExtension {
         self.require_admin()?;
         if matches!(self.allowed_repo_ids, AccessScope::Restricted(_)) {
             return Err(AppError::Authorization(format!(
-                "Repository-scoped tokens cannot read {what}"
+                "Repository-scoped tokens cannot access {what}"
             )));
         }
         Ok(())
@@ -365,7 +529,7 @@ impl From<Claims> for AuthExtension {
             email: claims.email,
             is_admin: claims.is_admin,
             is_api_token: false,
-            is_service_account: false,
+            is_service_account: claims.is_service_account,
             // Propagate the action-scope ceiling minted onto the JWT (#2430).
             // `None` for interactive/CI logins (full); `Some(list)` for JWTs
             // exchanged from an API token — enforced by `has_scope`.
@@ -530,9 +694,12 @@ pub async fn require_auth_with_bearer_fallback(
                 .body(axum::body::Body::from("Invalid credentials"))
                 .unwrap()
         })?;
-    // #5484: as on the other format-route password paths, an account with
-    // TOTP enrolled must present an API token, not its password.
-    if let Some(refusal) = format_route_password_refusal(&user) {
+    // #5484: as on the other format-route password paths, an account the
+    // password-only policy refuses must present an API token instead.
+    let refusal = format_route_password_refusal(&auth_service, &user)
+        .await
+        .map_err(|_| service_unavailable_response())?;
+    if let Some(refusal) = refusal {
         tracing::info!(
             target: "security",
             username = %user.username,
@@ -604,33 +771,50 @@ fn extract_token_from_auth_header(auth_header: &str) -> ExtractedToken<'_> {
 /// Extract token from request headers
 /// Checks: Authorization (Bearer/Token/ApiKey/Basic), X-API-Key
 pub(crate) fn extract_token(request: &Request) -> ExtractedToken<'_> {
-    // First, check Authorization header
-    if let Some(auth_header) = request
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-    {
+    resolve_credential(request.headers()).1
+}
+
+/// Where the credential [`extract_token`] uses came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialSource {
+    Authorization,
+    ApiKeyHeader,
+    SessionCookie,
+    None,
+}
+
+/// The credential a request is authenticated with, and where it came from.
+///
+/// The single implementation of the precedence: `Authorization` wins, then
+/// `X-API-Key`, and only then the session cookie. A header that is present but
+/// not visible ASCII (`to_str()` fails) is skipped, so the next carrier
+/// decides. [`extract_token`] returns the token; the CSRF contract reads the
+/// source, so the two cannot disagree about whether the cookie authenticated
+/// the request (GHSA-w5vm-m86f-xwmj).
+fn resolve_credential(headers: &HeaderMap) -> (CredentialSource, ExtractedToken<'_>) {
+    if let Some(auth_header) = headers.get(AUTHORIZATION).and_then(|h| h.to_str().ok()) {
         let result = extract_token_from_auth_header(auth_header);
         if !matches!(result, ExtractedToken::None) {
-            return result;
+            return (CredentialSource::Authorization, result);
         }
     }
 
-    // Check X-API-Key header
-    if let Some(api_key) = request
-        .headers()
-        .get(&X_API_KEY)
-        .and_then(|h| h.to_str().ok())
-    {
-        return ExtractedToken::ApiKey(api_key);
+    if let Some(api_key) = headers.get(&X_API_KEY).and_then(|h| h.to_str().ok()) {
+        return (
+            CredentialSource::ApiKeyHeader,
+            ExtractedToken::ApiKey(api_key),
+        );
     }
 
-    // Check cookie as fallback (for browser sessions with httpOnly cookies)
-    if let Some(token) = session_cookie_token(request.headers()) {
-        return ExtractedToken::Bearer(token);
+    // Fallback for browser sessions with httpOnly cookies.
+    if let Some(token) = session_cookie_token(headers) {
+        return (
+            CredentialSource::SessionCookie,
+            ExtractedToken::Bearer(token),
+        );
     }
 
-    ExtractedToken::None
+    (CredentialSource::None, ExtractedToken::None)
 }
 
 /// The web-UI session access token carried in the `ak_access_token` cookie,
@@ -650,22 +834,33 @@ fn session_cookie_token(headers: &HeaderMap) -> Option<&str> {
 /// Whether this request would be authenticated by the browser session cookie
 /// rather than by an explicitly-presented header credential.
 ///
-/// Mirrors [`extract_token`]'s precedence exactly, and that is the whole
-/// point: `Authorization` wins, then `X-API-Key`, and only then the cookie.
-/// Native package-manager clients (pip, npm, cargo, docker, maven, …)
-/// authenticate with HTTP Basic or a Bearer/API-key token, so they take one of
-/// the earlier branches and are never treated as cookie-authenticated — which
-/// is what keeps the CSRF header requirement off them.
+/// Decided by [`resolve_credential`], the same function [`extract_token`]
+/// uses, so it is exactly "the cookie is the credential": `Authorization`
+/// wins, then `X-API-Key`, and only then the cookie. Native package-manager
+/// clients (pip, npm, cargo, docker, maven, …) authenticate with HTTP Basic or
+/// a Bearer/API-key token, so they take one of the earlier branches and are
+/// never treated as cookie-authenticated, which is what keeps the CSRF header
+/// requirement off them.
+///
+/// A header that is merely present does not count: an `X-API-Key` whose value
+/// is not visible ASCII is skipped by `extract_token`, which then
+/// authenticates with the cookie, so the request is cookie-authenticated here
+/// too (GHSA-w5vm-m86f-xwmj).
 ///
 /// Deliberately does not care whether the cookie is *valid*: an attacker
 /// cannot make the browser omit it, so the contract has to be decided on the
 /// request's shape, before any credential is resolved.
 fn credential_is_session_cookie(headers: &HeaderMap) -> bool {
-    !has_header_credential(headers) && session_cookie_token(headers).is_some()
+    resolve_credential(headers).0 == CredentialSource::SessionCookie
 }
 
 /// Whether the request presents a credential in a HEADER (`Authorization` or
 /// `X-API-Key`), as opposed to the session cookie.
+///
+/// A presence test: an `X-API-Key` counts even when its value cannot be read.
+/// That is the safe direction for [`request_carries_credentials`] (the
+/// response falls to `private`), and the wrong one for the CSRF contract,
+/// which therefore uses [`credential_is_session_cookie`] instead.
 fn has_header_credential(headers: &HeaderMap) -> bool {
     headers
         .get(AUTHORIZATION)
@@ -690,8 +885,66 @@ pub fn request_carries_credentials(headers: &HeaderMap) -> bool {
     has_header_credential(headers) || session_cookie_token(headers).is_some()
 }
 
-/// Whether `method` can change server state, and therefore falls under the
-/// CSRF contract. `GET`/`HEAD`/`OPTIONS` (and anything else safe) do not.
+/// The CORS-safelisted `Content-Type` essences: the only ones a cross-origin
+/// page can send without a preflight (an HTML form's three `enctype`s).
+const SAFELISTED_CONTENT_TYPES: [&str; 3] = [
+    "application/x-www-form-urlencoded",
+    "multipart/form-data",
+    "text/plain",
+];
+
+/// Whether a cross-origin page can send this mutation without a CORS
+/// preflight: a `POST` whose `Content-Type` is absent or CORS-safelisted.
+///
+/// `PUT`, `PATCH` and `DELETE` are never "simple": a cross-origin `fetch()`
+/// must preflight them, and `mode: "no-cors"` refuses them outright. A `POST`
+/// with any other `Content-Type` (`application/json`, `application/octet-stream`,
+/// …) must preflight too, and in `no-cors` mode the browser drops a
+/// non-safelisted `Content-Type` rather than send it.
+///
+/// See [`content_type_is_safelisted`] for how the header is read; every case it
+/// cannot read counts as safelisted, so the proof is required.
+fn is_cors_simple_mutation(method: &Method, headers: &HeaderMap) -> bool {
+    *method == Method::POST && content_type_is_safelisted(headers)
+}
+
+/// Whether the request's `Content-Type` is one a simple (unpreflighted)
+/// cross-origin request can carry.
+///
+/// Absent: yes (a bodyless or `Blob`-bodied `fetch`). Otherwise the essence
+/// (the part before any `;` parameters, trimmed) is compared
+/// case-insensitively with [`SAFELISTED_CONTENT_TYPES`], so
+/// `Multipart/Form-Data; boundary=x` and `text/plain;charset=utf-8` are
+/// safelisted. Fails closed: a value that is not visible ASCII, a repeated
+/// header, or an essence that is not a single `type/subtype` pair of tokens
+/// all count as safelisted, i.e. the request still has to prove its origin.
+fn content_type_is_safelisted(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(axum::http::header::CONTENT_TYPE).iter();
+    let Some(value) = values.next() else {
+        return true;
+    };
+    if values.next().is_some() {
+        return true;
+    }
+    let Ok(value) = value.to_str() else {
+        return true;
+    };
+    let essence = value.split(';').next().unwrap_or_default().trim();
+    let is_token = |t: &str| {
+        !t.is_empty()
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    };
+    match essence.split_once('/') {
+        Some((ty, sub)) if is_token(ty) && is_token(sub) => SAFELISTED_CONTENT_TYPES
+            .iter()
+            .any(|safe| essence.eq_ignore_ascii_case(safe)),
+        _ => true,
+    }
+}
+
+/// Whether `method` can change server state. `GET`/`HEAD`/`OPTIONS` (and
+/// anything else safe) cannot.
 fn is_state_changing_method(method: &Method) -> bool {
     matches!(
         *method,
@@ -700,39 +953,69 @@ fn is_state_changing_method(method: &Method) -> bool {
 }
 
 /// Whether this request breaks the web-UI CSRF contract and must be refused
-/// (#3065).
+/// (#3065, GHSA-w5vm-m86f-xwmj).
 ///
-/// All four conditions must hold, and each one is load-bearing:
+/// Only a request [`credential_is_session_cookie`] says is authenticated by
+/// the session cookie is in scope. Native package-manager clients and every
+/// token-authenticated call present a Basic/Bearer/API-key header and are
+/// never refused; only the credential a browser attaches *automatically*,
+/// which an attacker therefore does not need to know, is.
 ///
-/// 1. **State-changing method.** Reads are not the CSRF threat.
-/// 2. **Cookie-authenticated** ([`credential_is_session_cookie`]). This is the
-///    exemption that keeps native package-manager clients and every
-///    token-authenticated API call working: they present a Basic/Bearer/API-key
-///    header, so the contract never applies to them. Only the credential a
-///    browser attaches *automatically* — and which the attacker therefore does
-///    not need to know — is in scope.
-/// 3. **Browser-originated** ([`is_browser_request`], the detector added in
-///    #3389; reused rather than duplicated). This costs nothing in security:
-///    a forged cookie-riding request is by construction issued by the victim's
-///    browser, which stamps `Sec-Fetch-*` on every request in a secure context
-///    and sends `Accept: text/html` on a form navigation. A non-browser client
-///    can set any header it likes, so requiring one of it would prove nothing.
-/// 4. **No same-origin proof** — neither the custom header
-///    ([`X_REQUESTED_WITH`], see that constant) nor a Fetch Metadata
-///    same-origin declaration ([`declares_same_origin`], #3592).
+/// A request in scope that carries a same-origin proof, the custom header
+/// ([`X_REQUESTED_WITH`]) or `Sec-Fetch-Site: same-origin|none`
+/// ([`declares_same_origin`], #3592), is never refused. Without a proof:
+///
+/// * **`Sec-Fetch-Site` present** (any other value, including one that cannot
+///   be read): the user agent itself says the request did not come from our
+///   origin, so every state-changing method is refused, whatever its
+///   `Content-Type`. This is the rule #3065 shipped, and it matters most
+///   where CORS does let a credentialed preflight through: see below.
+/// * **`Sec-Fetch-Site` absent**: a browser that sends no Fetch Metadata (a
+///   plain-HTTP origin, or an older browser), or a non-browser client. Only a
+///   CORS "simple" mutation ([`is_cors_simple_mutation`]: a `POST` with no or
+///   a safelisted `Content-Type`) is refused, because that is exactly what
+///   another origin can make the browser send without a preflight, whatever
+///   it looks like (a `no-cors` fetch sends `Accept: */*`). Every other
+///   mutation needs a preflight first. This keeps clients that send no Fetch
+///   Metadata and do not set the header working, such as the iOS app's JSON
+///   login with a session cookie left over from an earlier one.
+///
+/// "Preflighted means safe" assumes the CORS layer never lets an attacker's
+/// origin make a credentialed request. In production (`main.rs`) it honours
+/// only `CORS_ORIGINS` and never sets `Access-Control-Allow-Credentials`, so
+/// no cross-origin page gets a credentialed preflighted request through. With
+/// `ENVIRONMENT=development`, which is the default of the shipped
+/// `docker-compose.yml`, it DOES allow credentials, for `CORS_ORIGINS` and for
+/// any private-network or loopback origin, so dev mode trusts every such
+/// origin. A page there that also gets the `SameSite=Strict` cookie is
+/// same-site to the instance (another port on the same host), and where its
+/// browser stamps `Sec-Fetch-Site` (HTTPS, or `localhost`) the first rule
+/// refuses it. The remaining dev-mode gap: an instance served over plain HTTP
+/// on a private-network address, where the browser sends no Fetch Metadata,
+/// accepts a preflighted cookie mutation (JSON `POST`, `PUT`, `DELETE`) from a
+/// page on another port of the same host.
+///
+/// Whether the request *looks* like a browser ([`is_browser_request`]) is
+/// deliberately not read: a forged cookie-riding request can look like any
+/// other client.
 ///
 /// This is belt-and-suspenders behind the primary mitigation, `SameSite=Strict`
-/// on the session cookie (`handlers::auth::set_auth_cookies`), and exists so a
-/// future weakening of that attribute cannot silently re-open cross-site
-/// mutations.
+/// on the session cookie (`handlers::auth::set_auth_cookies`), which a
+/// same-site page (a sibling subdomain) still receives.
 ///
 /// Pure and header-only, so the decision is unit-testable without a request.
 fn violates_csrf_contract(method: &Method, headers: &HeaderMap) -> bool {
-    is_state_changing_method(method)
-        && credential_is_session_cookie(headers)
-        && is_browser_request(headers)
-        && !headers.contains_key(&X_REQUESTED_WITH)
-        && !declares_same_origin(headers)
+    if !credential_is_session_cookie(headers)
+        || headers.contains_key(&X_REQUESTED_WITH)
+        || declares_same_origin(headers)
+    {
+        return false;
+    }
+    if headers.contains_key("sec-fetch-site") {
+        is_state_changing_method(method)
+    } else {
+        is_cors_simple_mutation(method, headers)
+    }
 }
 
 /// Whether the browser itself declares this request same-origin, via the
@@ -785,13 +1068,220 @@ fn csrf_forbidden_response() -> Response {
         .into_response()
 }
 
+/// Whether the request is authenticated by an HTTP `Basic` `Authorization`
+/// header (GHSA-755g-4f83-vxj7).
+///
+/// `Basic` is the one header credential a browser attaches by itself: once
+/// the user has answered the native prompt that a `WWW-Authenticate: Basic`
+/// challenge raises, the browser keeps the credential in its HTTP
+/// authentication cache and sends it again, unasked, on later requests to the
+/// same origin, including a form submission from another site. Bearer, Token,
+/// ApiKey, scheme-less and `X-API-Key` credentials are only ever sent by code
+/// that already holds them. Decided by [`resolve_credential`], like
+/// [`credential_is_session_cookie`], so it is exactly "a `Basic` header is the
+/// credential `extract_token` uses".
+fn credential_is_basic_authorization(headers: &HeaderMap) -> bool {
+    matches!(
+        resolve_credential(headers),
+        (CredentialSource::Authorization, ExtractedToken::Basic(_))
+    )
+}
+
+/// Whether a state-changing request authenticated with HTTP `Basic` was sent
+/// by a browser on behalf of another origin, and must be refused
+/// (GHSA-755g-4f83-vxj7).
+///
+/// HTTP authentication has no `SameSite`: a browser re-sends a cached `Basic`
+/// credential on a cross-site form `POST`, either pre-emptively (the path is
+/// inside the protection space) or after the `401` challenge the format routes
+/// answer it with. The cookie contract ([`violates_csrf_contract`]) exempts
+/// every header credential, so this rule covers the one a browser can attach
+/// on its own. The request is refused when it is a `POST`, `PUT`, `PATCH` or
+/// `DELETE` and the browser's own headers say another origin sent it:
+///
+/// * **`Sec-Fetch-Site` present** and neither `same-origin` nor `none` (see
+///   [`declares_same_origin`]; a value that cannot be read counts as foreign);
+/// * **`Sec-Fetch-Site: none`** (a request the user started from the browser
+///   itself) with an **`Origin`** that is present and foreign: `none` says no
+///   page initiated the request, so a foreign `Origin` contradicts it and the
+///   request is treated as cross-origin;
+/// * **`Sec-Fetch-Site` absent** (a plain-HTTP origin, or a browser without
+///   Fetch Metadata) and an **`Origin`** that is not the origin the request was
+///   sent to ([`origin_is_request_origin`]). Browsers send `Origin` on every
+///   `POST`, and `Origin: null` (a sandboxed frame, or `Referrer-Policy:
+///   no-referrer`) counts as foreign.
+///
+/// Native clients (pip, twine, npm, maven, gradle, helm, docker, cargo, go,
+/// nuget, conda, curl) send neither header, so they are never refused. Node's
+/// `fetch` sends `Sec-Fetch-Mode: cors` but neither of these, which is why
+/// `Sec-Fetch-Mode` is not read. `X-Requested-With` is not accepted as a proof
+/// here: a same-origin page already carries one of the two signals above, and
+/// a request with neither is a native client, which passes.
+///
+/// Both headers are forbidden request headers that page script cannot set or
+/// remove, and a request that carries neither is let through, so this can
+/// only ever refuse what a browser marks as foreign.
+fn violates_basic_csrf_contract(method: &Method, headers: &HeaderMap, uri: &Uri) -> bool {
+    if !is_state_changing_method(method) || !credential_is_basic_authorization(headers) {
+        return false;
+    }
+    let foreign_origin = || {
+        headers
+            .get(ORIGIN)
+            .is_some_and(|origin| !origin_is_request_origin(origin, headers, uri))
+    };
+    let Some(site) = headers.get("sec-fetch-site") else {
+        return foreign_origin();
+    };
+    if !declares_same_origin(headers) {
+        return true;
+    }
+    // `same-origin` passes as it is: a same-origin form on a page with
+    // `Referrer-Policy: no-referrer` sends `Origin: null`. `none` passes only
+    // when no foreign `Origin` contradicts it.
+    let is_none = site
+        .to_str()
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("none"));
+    is_none && foreign_origin()
+}
+
+/// Whether the `Origin` header names the origin the request was sent to: its
+/// host and port equal those of the `Host` header (or, without one, the
+/// request URI's authority, as HTTP/2 carries it).
+///
+/// Only the authority is compared, because a TLS-terminating proxy hands the
+/// backend `http` for an `https` origin; the port is made explicit from the
+/// `Origin`'s scheme on both sides, so `Origin: https://ak.example` matches
+/// `Host: ak.example` and `Host: ak.example:443`. Everything else fails closed
+/// and counts as another origin: `null`, a value that is not visible ASCII,
+/// a scheme other than `http`/`https`, a value (or `Host`) carrying a path,
+/// query, fragment, userinfo or space, and a request with no `Host` to compare
+/// with. Nothing is canonicalised beyond case and the default port, so a
+/// trailing dot (`ak.test.`) or an `https` origin against `Host: ak.test:80`
+/// is foreign too. `X-Forwarded-Host` is not read: a proxy that rewrites
+/// `Host` without preserving it makes a same-origin browser `POST` on a
+/// plain-HTTP deployment (no Fetch Metadata) look foreign, and it is refused.
+/// Such a request is authenticated by the browser's cached `Basic`
+/// credential, which the web UI never uses.
+fn origin_is_request_origin(origin: &HeaderValue, headers: &HeaderMap, uri: &Uri) -> bool {
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let Some((scheme, origin_authority)) = origin.trim().split_once("://") else {
+        return false;
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        "443"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "80"
+    } else {
+        return false;
+    };
+    let host = match headers.get(HOST) {
+        Some(h) => h.to_str().ok(),
+        None => uri.authority().map(|a| a.as_str()),
+    };
+    let Some(host) = host else {
+        return false;
+    };
+    // `host[:port]` with the port made explicit, lowercased; `None` when the
+    // value is not a bare authority.
+    let normalize = |authority: &str| -> Option<String> {
+        let authority = authority.trim();
+        if authority.is_empty() || authority.contains(['/', '@', '?', '#', ' ']) {
+            return None;
+        }
+        let authority = authority.to_ascii_lowercase();
+        // An IPv6 literal (`[::1]:8080`) has colons inside the brackets.
+        let has_port = authority.rsplit(']').next().unwrap_or("").contains(':');
+        Some(if has_port {
+            authority
+        } else {
+            format!("{authority}:{default_port}")
+        })
+    };
+    match (normalize(origin_authority), normalize(host)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// 403 for a `Basic`-authenticated mutation a browser sent from another
+/// origin. Distinct from the cookie refusal, because the fix on the caller's
+/// side is different: a native client never sees this.
+fn basic_csrf_forbidden_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        "State-changing requests authenticated with HTTP Basic credentials must \
+         not come from another site (CSRF protection): the browser re-sends \
+         Basic credentials it cached from its login prompt on cross-site \
+         requests. Use a native client or an API token, or the web UI.",
+    )
+        .into_response()
+}
+
+/// Enforce the `Basic` half of the CSRF contract
+/// ([`violates_basic_csrf_contract`]) for one request.
+///
+/// Called by [`csrf_guard`], which also runs at the head of
+/// [`repo_visibility_middleware`]: the native format routes are the routes
+/// whose `401` carries the `Basic` challenge, so they are where a browser
+/// holds a cached `Basic` credential.
+fn basic_csrf_guard(request: &Request) -> Option<Response> {
+    violates_basic_csrf_contract(request.method(), request.headers(), request.uri())
+        .then(basic_csrf_forbidden_response)
+}
+
 /// Enforce the CSRF contract for one request, if it applies.
 ///
 /// Returns `Some(403)` for a request to refuse, `None` to continue. Called at
-/// the head of every authentication middleware so the check cannot be skipped
-/// by whichever one a route happens to mount.
+/// the head of every middleware that can authenticate a request with the
+/// session cookie ([`auth_middleware`], [`optional_auth_middleware`],
+/// [`repository_download_auth_middleware`], [`admin_middleware`] and
+/// [`repo_visibility_middleware`]), so the check cannot be skipped by
+/// whichever one a route happens to mount. Covers both ambient credentials:
+/// the session cookie ([`violates_csrf_contract`]) and a `Basic` credential
+/// the browser cached ([`basic_csrf_guard`]).
+///
+/// The one exemption is the SAML assertion consumer service
+/// ([`is_saml_acs_post`]), from both rules: its handler reads no credential.
 fn csrf_guard(request: &Request) -> Option<Response> {
-    violates_csrf_contract(request.method(), request.headers()).then(csrf_forbidden_response)
+    if is_saml_acs_post(request) {
+        return None;
+    }
+    if violates_csrf_contract(request.method(), request.headers()) {
+        return Some(csrf_forbidden_response());
+    }
+    basic_csrf_guard(request)
+}
+
+/// Whether this is the SAML ACS form POST (`POST /api/v1/auth/sso/saml/{id}/acs`).
+///
+/// The identity provider makes the browser POST the assertion as an HTML
+/// form, from the IdP's origin. An IdP on a sibling subdomain is same-site, so
+/// the `SameSite=Strict` session cookie of a user who is already signed in
+/// rides along with `Sec-Fetch-Site: same-site`, and the contract would refuse
+/// the sign-in. The handler (`handlers::sso::saml_acs`) reads only the form
+/// and its path segment: no header, no cookie and no auth extension, and it
+/// sets no session (it hands off to `/auth/sso/complete`). The cookie
+/// therefore authenticates nothing here and there is nothing to forge.
+///
+/// The full path, `/api/v1` prefix included, is required. Inside the `/api/v1`
+/// nest axum strips the prefix from `request.uri()`, so the path comes from
+/// [`axum::extract::OriginalUri`] when the router recorded one. An unprefixed
+/// `/auth/sso/saml/{id}/acs` is not exempt, so a route mounted at that path
+/// outside `/api/v1` cannot skip the guard.
+fn is_saml_acs_post(request: &Request) -> bool {
+    if request.method() != Method::POST {
+        return false;
+    }
+    let path = request
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(|| request.uri().path(), |uri| uri.path());
+    path.strip_prefix("/api/v1/auth/sso/saml/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(id, tail)| !id.is_empty() && tail == "acs")
 }
 
 /// Standalone CSRF layer for the whole `/api/v1` surface (#3065).
@@ -800,11 +1290,29 @@ fn csrf_guard(request: &Request) -> Option<Response> {
 /// authentication middleware, because neither alone covers everything:
 /// this layer reaches the `/api/v1` routes that carry no auth middleware at
 /// all (`/auth/login`, `/auth/refresh`, `/auth/logout` — all cookie-writing
-/// and all worth protecting), while the in-middleware calls reach the
-/// auth-gated routes mounted *outside* `/api/v1`. Running the predicate twice
-/// on the overlap costs one header lookup.
+/// and all worth protecting), while the in-middleware calls reach the routes
+/// mounted *outside* `/api/v1` that accept the cookie: the native format
+/// routes behind [`repo_visibility_middleware`] (including `/ext`) and any
+/// route behind the other authentication middlewares. `/v2` accepts no cookie
+/// but reads a `Basic` `Authorization` header itself, so it carries
+/// [`basic_csrf_middleware`] (GHSA-755g-4f83-vxj7). The MCP credential
+/// exchange reads only the assertion in its body and needs no check. Running
+/// the predicate twice on the overlap costs one header lookup.
 pub async fn csrf_middleware(request: Request, next: Next) -> Response {
     match csrf_guard(&request) {
+        Some(refusal) => refusal,
+        None => next.run(request).await,
+    }
+}
+
+/// The `Basic` half of the CSRF contract ([`basic_csrf_guard`]) as a layer,
+/// for routes that read a `Basic` `Authorization` header themselves and sit
+/// behind no authentication middleware: the OCI distribution API (`/v2`),
+/// whose handlers parse the header in `oci_v2::extract_oci_credential`
+/// (GHSA-755g-4f83-vxj7). It accepts no session cookie, so the cookie rule is
+/// not applied there.
+pub async fn basic_csrf_middleware(request: Request, next: Next) -> Response {
+    match basic_csrf_guard(&request) {
         Some(refusal) => refusal,
         None => next.run(request).await,
     }
@@ -821,6 +1329,49 @@ fn decode_basic_credentials(encoded: &str) -> Option<(String, String)> {
     let decoded = String::from_utf8(bytes).ok()?;
     let (user, pass) = decoded.split_once(':')?;
     Some((user.to_owned(), pass.to_owned()))
+}
+
+/// The [`MintPresenter`] of an API-token mint: the credential that bounds the
+/// token it mints (GHSA-756c-4f93-5cmr).
+///
+/// An interactive login (`scopes: None`, not an API token: a web or CLI
+/// session, or a username and password) is not bounded: the console issues
+/// long-lived tokens on purpose. Otherwise the credential is read from the
+/// request with [`resolve_credential`], the same precedence the auth
+/// middleware used, and handed to
+/// [`AuthService::mint_presenter_for_credential`], which validates it again
+/// (a cache hit for an API token) and derives the bound. A device-grant
+/// session's scoped JWT is unbounded there too. Anything that cannot be
+/// resolved is refused, so a mint never goes ahead unbounded for a bounded
+/// credential.
+///
+/// This is the only caller of [`MintPresenter::interactive_session`]
+/// (`every_request_api_token_mint_passes_its_presenter`).
+pub async fn mint_presenter(
+    auth_service: &AuthService,
+    headers: &HeaderMap,
+    auth: &AuthExtension,
+) -> crate::error::Result<MintPresenter> {
+    if !auth.is_api_token && auth.scopes.is_none() {
+        return Ok(MintPresenter::interactive_session());
+    }
+    let unresolved = || {
+        AppError::Authentication(
+            "The credential presented for this request cannot mint an API token".to_string(),
+        )
+    };
+    let basic_password;
+    let secret = match resolve_credential(headers).1 {
+        ExtractedToken::Bearer(token) | ExtractedToken::ApiKey(token) => token.trim(),
+        ExtractedToken::Basic(encoded) => {
+            basic_password = decode_basic_credentials(encoded).ok_or_else(unresolved)?.1;
+            basic_password.as_str()
+        }
+        ExtractedToken::None | ExtractedToken::Invalid => return Err(unresolved()),
+    };
+    auth_service
+        .mint_presenter_for_credential(secret, auth.user_id)
+        .await
 }
 
 /// Decode the `username:password` carried by a credential that can reach the
@@ -902,6 +1453,147 @@ async fn principal_must_change_password(db: &sqlx::PgPool, user_id: Uuid) -> boo
     .unwrap_or(false)
 }
 
+/// What the optional-auth forced-rotation gate does with a request.
+enum OptionalRotationGate {
+    /// Not gated: serve the request as the principal.
+    Pass,
+    /// Serve it, but as an anonymous caller.
+    Anonymous,
+    /// Answer with this response.
+    Refuse(Response),
+}
+
+/// The forced-rotation gate of `optional_auth_middleware`
+/// (GHSA-fgc8-hm6g-q68p).
+///
+/// - An API token, or a JWT exchanged from one (`scopes` set), passes, as on
+///   the format routes: the token is the way in for an account that must
+///   change its password. (`auth_middleware` still answers such a token with
+///   428 on the management routes it guards; that is unchanged.)
+/// - Exact paths, not [`path_exempt_from_password_change`]'s suffixes: an
+///   artifact path is the caller's to choose, so
+///   `PUT .../artifacts/<x>/password` must not pass as a recovery route.
+///   Open: `/api/v1/auth/logout` and `/api/v1/system/quota` (the web UI's
+///   quota banner). `/api/v1/system/config`, which the UI reads before it can
+///   render the password-change screen, is served, but to a flagged caller
+///   as to an anonymous one, so a flagged administrator does not get the
+///   unredacted view.
+/// - `live_must_change` is the flag the JWT validation already read; any
+///   other principal (a verified Basic password) reads it here. A failed
+///   read is a retryable 503, as on the format routes, never an open gate.
+async fn optional_rotation_gate(
+    db: &sqlx::PgPool,
+    ext: &AuthExtension,
+    live_must_change: Option<bool>,
+    path: &str,
+) -> OptionalRotationGate {
+    if ext.is_api_token || ext.scopes.is_some() {
+        return OptionalRotationGate::Pass;
+    }
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if path == "/api/v1/auth/logout" || path == "/api/v1/system/quota" {
+        return OptionalRotationGate::Pass;
+    }
+    let flagged = match live_must_change {
+        Some(flag) => flag,
+        None => match must_change_password_now(db, ext.user_id).await {
+            Ok(flag) => flag,
+            Err(e) => {
+                tracing::error!(error = %e, "must_change_password lookup failed; refusing");
+                return OptionalRotationGate::Refuse(service_unavailable_response());
+            }
+        },
+    };
+    if !flagged {
+        OptionalRotationGate::Pass
+    } else if path == "/api/v1/system/config" {
+        OptionalRotationGate::Anonymous
+    } else {
+        OptionalRotationGate::Refuse(must_change_password_response())
+    }
+}
+
+/// Whether `ext` came from a session JWT: a token this server signed for an
+/// interactive login, a refresh, a password exchange (`/v2/token` with a
+/// password, Conan `users/authenticate` with a password) or a CI login, as
+/// opposed to an API token or a JWT exchanged from one (which carries the
+/// token's `scopes`, #2430) or a verified password (no `iat_ms`).
+///
+/// Any user JWT that is not token-derived counts, whatever minted it. This is
+/// not GHSA-6fww's `Claims::session`, which marks only an interactive sign-in.
+/// A device-flow JWT carries the approved scopes, so it counts as
+/// non-session here, like an API token.
+fn is_session_jwt(ext: &AuthExtension) -> bool {
+    ext.iat_ms.is_some() && !ext.is_api_token && ext.scopes.is_none()
+}
+
+/// The live `must_change_password` flag of `user_id`, failing closed: unlike
+/// [`principal_must_change_password`], a query error is an error, so the
+/// format routes answer a retryable 503 instead of admitting a session the
+/// flag may refuse. A missing or inactive row is `false`; the token checks
+/// already refuse it.
+pub(crate) async fn must_change_password_now(
+    db: &sqlx::PgPool,
+    user_id: Uuid,
+) -> std::result::Result<bool, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT must_change_password FROM users WHERE id = $1 AND is_active = true",
+    )
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?
+    .unwrap_or(false))
+}
+
+/// GHSA-fgc8-hm6g-q68p: on the format and registry routes, refuse a session
+/// JWT whose account must change its password.
+///
+/// `POST /api/v1/auth/login` answers a password that must change (expired
+/// under `password_expiry_days`, or flagged by an administrator) with a
+/// session, so the web UI can run the change. The management API answers that
+/// session's requests with 428, but a package client cannot change a
+/// password, and the format routes used to accept the session as it was. API
+/// tokens, and JWTs exchanged from them, stay the way in for such an account,
+/// as for a password ([`format_route_password_refusal`]).
+///
+/// `live_must_change` is the flag the JWT validation already read
+/// ([`try_resolve_auth_outcome_live`]); the row is read again only when it
+/// is missing.
+async fn refuse_session_that_must_change(
+    auth_service: &AuthService,
+    outcome: AuthOutcome,
+    live_must_change: Option<bool>,
+) -> AuthOutcome {
+    let AuthOutcome::Resolved(ext) = &outcome else {
+        return outcome;
+    };
+    if !is_session_jwt(ext) {
+        return outcome;
+    }
+    let flagged = match live_must_change {
+        Some(flag) => Ok(flag),
+        None => must_change_password_now(auth_service.db(), ext.user_id).await,
+    };
+    match flagged {
+        Ok(false) => outcome,
+        Ok(true) => {
+            tracing::info!(
+                target: "security",
+                username = %ext.username,
+                reason = crate::services::auth_service::PasswordOnlyRefusal::PasswordChangeRequired
+                    .as_str(),
+                "session refused on a format route; the account must change its password"
+            );
+            record_auth_failure(AuthFailureSurface::Api, AuthFailureReason::Scope);
+            AuthOutcome::InvalidCredential
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "must_change_password lookup failed; refusing");
+            AuthOutcome::Overloaded
+        }
+    }
+}
+
 /// Authentication middleware function - requires valid token
 ///
 /// Supports multiple authentication schemes:
@@ -927,6 +1619,10 @@ pub async fn auth_middleware(
     // 401 message stays informative when only a ?ticket= was supplied.
     let had_header_credentials = !matches!(extracted, ExtractedToken::None);
 
+    // Set from the JWT's `session` claim on the Bearer path only; every other
+    // credential is not an interactive sign-in (GHSA-6fww-xrgr-9gpp).
+    let mut interactive_session = false;
+
     // The resolved principal. The JWT `iat` used by credential-change
     // invalidation (TOTP, password) to exempt the calling session's own token
     // now travels as `AuthExtension::iat_ms`, stamped at the single
@@ -943,7 +1639,10 @@ pub async fn auth_middleware(
         // PR #1190 was supposed to close.
         ExtractedToken::Bearer(token) => {
             match auth_service.validate_access_token_async(token).await {
-                Ok(claims) => Ok(AuthExtension::from(claims)),
+                Ok(claims) => {
+                    interactive_session = claims.session;
+                    Ok(AuthExtension::from(claims))
+                }
                 // The JWT's signature already verified (the DB is only reached
                 // after `decode_token`), so a DB failure in the live-user /
                 // credential-watermark lookup is infrastructure, not a bad
@@ -996,6 +1695,8 @@ pub async fn auth_middleware(
                     false,
                     &mut failure,
                     &mut refused,
+                    &mut None,
+                    &mut None,
                 )
                 .await;
                 // This surface answers the request and never runs the LDAP
@@ -1077,6 +1778,9 @@ pub async fn auth_middleware(
             record_request_user(Some(&ext));
             request.extensions_mut().insert(Some(ext.clone()));
             request.extensions_mut().insert(ext);
+            if interactive_session {
+                request.extensions_mut().insert(InteractiveSession);
+            }
             return next.run(request).await;
         }
         Err(msg) => msg,
@@ -1196,12 +1900,27 @@ async fn validate_api_token_with_scopes(
     auth_service: &AuthService,
     token: &str,
 ) -> Result<AuthExtension, TokenAuthError> {
+    validate_api_token_with_credential(auth_service, token)
+        .await
+        .map(|(ext, _)| ext)
+}
+
+/// [`validate_api_token_with_scopes`] that also returns the token's
+/// [`PresentedCredential`] (its expiry, and its id as the root family).
+async fn validate_api_token_with_credential(
+    auth_service: &AuthService,
+    token: &str,
+) -> Result<(AuthExtension, PresentedCredential), TokenAuthError> {
     let validation = auth_service
         .validate_api_token(token)
         .await
         .map_err(classify_token_validation_err)?;
+    let presented = PresentedCredential {
+        expires_at: validation.expires_at,
+        root_family_id: Some(validation.token_id),
+    };
 
-    Ok(AuthExtension {
+    let ext = AuthExtension {
         user_id: validation.user.id,
         username: validation.user.username,
         email: validation.user.email,
@@ -1216,7 +1935,8 @@ async fn validate_api_token_with_scopes(
     // An admin-owned token only wields admin when its scope ceiling grants
     // the `admin` scope (or `*`); a narrow-scoped token is demoted to a
     // non-admin principal here (GHSA-vvc3).
-    .with_scope_gated_admin())
+    .with_scope_gated_admin();
+    Ok((ext, presented))
 }
 
 /// Outcome of resolving an authentication credential.
@@ -1305,18 +2025,37 @@ pub(crate) async fn try_resolve_auth_outcome(
     extracted: ExtractedToken<'_>,
     allow_basic_api_token: bool,
 ) -> AuthOutcome {
+    try_resolve_auth_outcome_live(auth_service, extracted, allow_basic_api_token)
+        .await
+        .0
+}
+
+/// [`try_resolve_auth_outcome`], also returning the account's live
+/// `must_change_password` when the credential was a JWT: the flag comes from
+/// the row the JWT validation already read ([`LiveUserAuthz`]), so the
+/// forced-rotation gate needs no second read. `None` for every other
+/// credential.
+///
+/// [`LiveUserAuthz`]: crate::services::auth_service::LiveUserAuthz
+async fn try_resolve_auth_outcome_live(
+    auth_service: &AuthService,
+    extracted: ExtractedToken<'_>,
+    allow_basic_api_token: bool,
+) -> (AuthOutcome, Option<bool>) {
     let mut refused = None;
-    let outcome = try_resolve_auth_outcome_deferring_audit(
+    let mut live_must_change = None;
+    let outcome = resolve_counting_failures(
         auth_service,
         extracted,
         allow_basic_api_token,
         &mut refused,
+        &mut live_must_change,
     )
     .await;
     // The caller answers with this outcome and no LDAP passthrough follows:
     // a refused Basic password is audited here (#5653).
     record_basic_refusal(auth_service, refused, None).await;
-    outcome
+    (outcome, live_must_change)
 }
 
 /// [`try_resolve_auth_outcome`] that leaves the `LOGIN_FAILED` row of a
@@ -1333,6 +2072,25 @@ pub(crate) async fn try_resolve_auth_outcome_deferring_audit(
     allow_basic_api_token: bool,
     refused: &mut Option<BasicRefusal>,
 ) -> AuthOutcome {
+    resolve_counting_failures(
+        auth_service,
+        extracted,
+        allow_basic_api_token,
+        refused,
+        &mut None,
+    )
+    .await
+}
+
+/// [`resolve_auth_outcome`], counting an `InvalidCredential` in
+/// `ak_auth_failures_total`.
+async fn resolve_counting_failures(
+    auth_service: &AuthService,
+    extracted: ExtractedToken<'_>,
+    allow_basic_api_token: bool,
+    refused: &mut Option<BasicRefusal>,
+    live_must_change: &mut Option<bool>,
+) -> AuthOutcome {
     let mut failure = None;
     let outcome = resolve_auth_outcome(
         auth_service,
@@ -1340,6 +2098,8 @@ pub(crate) async fn try_resolve_auth_outcome_deferring_audit(
         allow_basic_api_token,
         &mut failure,
         refused,
+        &mut None,
+        live_must_change,
     )
     .await;
     if matches!(outcome, AuthOutcome::InvalidCredential) {
@@ -1365,6 +2125,12 @@ pub(crate) async fn try_resolve_auth_outcome_deferring_audit(
 /// `LDAP_BASIC_AUTH_PASSTHROUGH=true`, rate-limited through the shared
 /// `/v2/token` limiter, and cached per credential (see
 /// `services::ldap_basic_auth`).
+///
+/// On the format surfaces it also refuses a session JWT whose account must
+/// change its password ([`refuse_session_that_must_change`],
+/// GHSA-fgc8-hm6g-q68p). Every format-route middleware resolves through here;
+/// the guest-access guard does not, so a flagged user's web session still
+/// reaches the management API's 428 and its password-change route.
 #[tracing::instrument(name = "authenticate", level = "info", skip_all)]
 pub(crate) async fn try_resolve_auth_outcome_with_passthrough(
     auth_service: &AuthService,
@@ -1373,21 +2139,89 @@ pub(crate) async fn try_resolve_auth_outcome_with_passthrough(
     path: &str,
     method: &str,
 ) -> AuthOutcome {
+    try_resolve_auth_outcome_with_credential(
+        auth_service,
+        extracted,
+        allow_basic_api_token,
+        path,
+        method,
+    )
+    .await
+    .0
+}
+
+/// [`try_resolve_auth_outcome_with_passthrough`] that also returns the
+/// [`PresentedCredential`] of the credential it resolved: `Some` only
+/// with [`AuthOutcome::Resolved`], and then only when its expiry is known.
+/// `repo_visibility_middleware` records it for credential exchanges.
+///
+/// The session check of GHSA-fgc8-hm6g-q68p runs here, so it covers
+/// `repo_visibility_middleware` too, which resolves through this function.
+#[tracing::instrument(name = "authenticate", level = "info", skip_all)]
+pub(crate) async fn try_resolve_auth_outcome_with_credential(
+    auth_service: &AuthService,
+    extracted: ExtractedToken<'_>,
+    allow_basic_api_token: bool,
+    path: &str,
+    method: &str,
+) -> (AuthOutcome, Option<PresentedCredential>) {
+    let mut live_must_change = None;
+    let (outcome, presented) = resolve_with_passthrough(
+        auth_service,
+        extracted,
+        allow_basic_api_token,
+        path,
+        method,
+        &mut live_must_change,
+    )
+    .await;
+    if allow_basic_api_token {
+        let outcome =
+            refuse_session_that_must_change(auth_service, outcome, live_must_change).await;
+        let presented = presented.filter(|_| matches!(outcome, AuthOutcome::Resolved(_)));
+        (outcome, presented)
+    } else {
+        (outcome, presented)
+    }
+}
+
+/// [`try_resolve_auth_outcome_with_credential`] without the session check.
+async fn resolve_with_passthrough(
+    auth_service: &AuthService,
+    extracted: ExtractedToken<'_>,
+    allow_basic_api_token: bool,
+    path: &str,
+    method: &str,
+    live_must_change: &mut Option<bool>,
+) -> (AuthOutcome, Option<PresentedCredential>) {
     let mut failure = None;
     let mut refused = None;
+    let mut presented = None;
     let outcome = resolve_auth_outcome(
         auth_service,
         extracted,
         allow_basic_api_token,
         &mut failure,
         &mut refused,
+        &mut presented,
+        live_must_change,
     )
     .await;
 
     // Whether the passthrough refused the credential and wrote its own
     // `provider: ldap` LOGIN_FAILED row, which then stands for this request.
     let mut passthrough_audited = false;
-    if matches!(outcome, AuthOutcome::InvalidCredential) && allow_basic_api_token {
+    // A correct local password the policy refused is not a directory
+    // credential, so it is not handed on. The passthrough never binds a local
+    // account (`authenticate_uncached` refuses it first), but it would still
+    // take a token from the shared login budget, could answer 429 in place of
+    // this refusal, and would replace this refusal's audit row with an LDAP
+    // `not_directory_account` one (GHSA-jfxh-j4rh-4crg review).
+    let password_verified = refused.as_ref().is_some_and(|r| r.password_verified);
+    if matches!(outcome, AuthOutcome::InvalidCredential)
+        && allow_basic_api_token
+        && !password_verified
+    {
         // `resolve_auth_outcome` already tried the same decoded pair as
         // bcrypt (and the Bearer form as a JWT/API token), so this only
         // reaches the directory after every cheaper form has failed.
@@ -1419,7 +2253,10 @@ pub(crate) async fn try_resolve_auth_outcome_with_passthrough(
                         record_auth_failure(surface, reason);
                     }
                     record_basic_refusal(auth_service, ldap_refused, None).await;
-                    return outcome;
+                    // A directory password does not expire.
+                    let presented = matches!(outcome, AuthOutcome::Resolved(_))
+                        .then_some(PresentedCredential::PASSWORD);
+                    return (outcome, presented);
                 }
                 crate::services::ldap_basic_auth::Outcome::RateLimited(retry_after) => {
                     // The directory was never asked, so nothing else records
@@ -1430,10 +2267,10 @@ pub(crate) async fn try_resolve_auth_outcome_with_passthrough(
                         Some("ldap_passthrough_rate_limited"),
                     )
                     .await;
-                    return AuthOutcome::RateLimited(retry_after);
+                    return (AuthOutcome::RateLimited(retry_after), None);
                 }
                 crate::services::ldap_basic_auth::Outcome::Unavailable => {
-                    return AuthOutcome::Overloaded;
+                    return (AuthOutcome::Overloaded, None);
                 }
                 crate::services::ldap_basic_auth::Outcome::Invalid => {
                     // An enabled passthrough audits every refusal of a
@@ -1456,31 +2293,39 @@ pub(crate) async fn try_resolve_auth_outcome_with_passthrough(
     if !passthrough_audited {
         record_basic_refusal(auth_service, refused, None).await;
     }
-    outcome
+    let presented = presented.filter(|_| matches!(outcome, AuthOutcome::Resolved(_)));
+    (outcome, presented)
 }
 
 /// [`try_resolve_auth_outcome`]'s decision tree. Sets `failure` to the
-/// `ak_auth_failures_total` labels before answering `InvalidCredential`.
+/// `ak_auth_failures_total` labels before answering `InvalidCredential`, and
+/// `presented` to the resolved credential's [`PresentedCredential`] before
+/// answering `Resolved` (left `None` when its expiry is unknown).
 async fn resolve_auth_outcome(
     auth_service: &AuthService,
     extracted: ExtractedToken<'_>,
     allow_basic_api_token: bool,
     failure: &mut Option<AuthFailureLabels>,
     refused: &mut Option<BasicRefusal>,
+    presented: &mut Option<PresentedCredential>,
+    live_must_change: &mut Option<bool>,
 ) -> AuthOutcome {
     match extracted {
         ExtractedToken::Bearer(token) => {
             // See `auth_middleware` for why this is the async variant. Same
             // rationale: optional-auth routes still need to reject pre-change
             // tokens across replicas (#1173).
-            let jwt_err = match auth_service.validate_access_token_async(token).await {
-                Ok(claims) => return AuthOutcome::Resolved(AuthExtension::from(claims)),
+            let jwt_err = match auth_service.validate_access_token_live(token).await {
+                Ok((claims, live)) => {
+                    *live_must_change = Some(live.must_change_password);
+                    return resolved_jwt(claims, presented);
+                }
                 // Signature verified, DB lookup failed: retryable 503 (#4750).
                 Err(ref e) if e.is_db_unavailable() => return AuthOutcome::Overloaded,
                 Err(e) => e,
             };
-            match validate_api_token_with_scopes(auth_service, token).await {
-                Ok(ext) => return AuthOutcome::Resolved(ext),
+            match validate_api_token_with_credential(auth_service, token).await {
+                Ok(resolved) => return resolved_api_token(resolved, presented),
                 // A transient bcrypt-capacity shed must surface as 503, not
                 // 401. See `AuthOutcome::Overloaded`.
                 Err(TokenAuthError::Overloaded) => return AuthOutcome::Overloaded,
@@ -1504,6 +2349,8 @@ async fn resolve_auth_outcome(
                     allow_basic_api_token,
                     &mut pair_failure,
                     refused,
+                    presented,
+                    live_must_change,
                 )
                 .await
                 {
@@ -1514,8 +2361,8 @@ async fn resolve_auth_outcome(
             AuthOutcome::InvalidCredential
         }
         ExtractedToken::ApiKey(token) => {
-            match validate_api_token_with_scopes(auth_service, token).await {
-                Ok(ext) => AuthOutcome::Resolved(ext),
+            match validate_api_token_with_credential(auth_service, token).await {
+                Ok(resolved) => resolved_api_token(resolved, presented),
                 // See `AuthOutcome::Overloaded`: saturated bcrypt cap is a
                 // retryable 503, never a 401.
                 Err(TokenAuthError::Overloaded) => AuthOutcome::Overloaded,
@@ -1537,6 +2384,8 @@ async fn resolve_auth_outcome(
                 allow_basic_api_token,
                 failure,
                 refused,
+                presented,
+                live_must_change,
             )
             .await
         }
@@ -1546,6 +2395,23 @@ async fn resolve_auth_outcome(
             AuthOutcome::InvalidCredential
         }
     }
+}
+
+/// [`AuthOutcome::Resolved`] for a validated JWT, recording its `exp` and
+/// exchange root as the [`PresentedCredential`].
+fn resolved_jwt(claims: Claims, presented: &mut Option<PresentedCredential>) -> AuthOutcome {
+    *presented = PresentedCredential::of_jwt(&claims);
+    AuthOutcome::Resolved(AuthExtension::from(claims))
+}
+
+/// [`AuthOutcome::Resolved`] for a validated API token, recording its
+/// `expires_at` and id as the [`PresentedCredential`].
+fn resolved_api_token(
+    (ext, token_credential): (AuthExtension, PresentedCredential),
+    presented: &mut Option<PresentedCredential>,
+) -> AuthOutcome {
+    *presented = Some(token_credential);
+    AuthOutcome::Resolved(ext)
 }
 
 // ---------------------------------------------------------------------------
@@ -1589,6 +2455,7 @@ async fn resolve_auth_outcome(
 ///
 /// Sets `failure` to the `ak_auth_failures_total` labels before answering
 /// [`AuthOutcome::InvalidCredential`].
+#[allow(clippy::too_many_arguments)]
 async fn resolve_basic_pair(
     auth_service: &AuthService,
     username: &str,
@@ -1596,10 +2463,15 @@ async fn resolve_basic_pair(
     allow_basic_api_token: bool,
     failure: &mut Option<AuthFailureLabels>,
     refused: &mut Option<BasicRefusal>,
+    presented: &mut Option<PresentedCredential>,
+    live_must_change: &mut Option<bool>,
 ) -> AuthOutcome {
     if is_jwt_shape(password) {
-        return match auth_service.validate_access_token_async(password).await {
-            Ok(claims) => AuthOutcome::Resolved(AuthExtension::from(claims)),
+        return match auth_service.validate_access_token_live(password).await {
+            Ok((claims, live)) => {
+                *live_must_change = Some(live.must_change_password);
+                resolved_jwt(claims, presented)
+            }
             // Signature verified, DB lookup failed: retryable 503 (#4750).
             Err(ref e) if e.is_db_unavailable() => AuthOutcome::Overloaded,
             Err(e) => {
@@ -1625,8 +2497,8 @@ async fn resolve_basic_pair(
             *failure = Some((AuthFailureSurface::Basic, AuthFailureReason::InvalidToken));
             return AuthOutcome::InvalidCredential;
         }
-        return match validate_api_token_with_scopes(auth_service, password).await {
-            Ok(ext) => AuthOutcome::Resolved(ext),
+        return match validate_api_token_with_credential(auth_service, password).await {
+            Ok(resolved) => resolved_api_token(resolved, presented),
             // A live token's first (uncached) verify runs bcrypt under the
             // process-wide cap; a shed there is a retryable 503, not a 401.
             Err(TokenAuthError::Overloaded) => AuthOutcome::Overloaded,
@@ -1641,7 +2513,14 @@ async fn resolve_basic_pair(
         // #5484: a verified password is admitted only when it is all this
         // surface may ask of the account.
         BasicPasswordOutcome::Verified(user) => {
-            password_outcome(auth_service, *user, allow_basic_api_token, failure, refused).await
+            let outcome =
+                password_outcome(auth_service, *user, allow_basic_api_token, failure, refused)
+                    .await;
+            // A password does not expire.
+            if matches!(outcome, AuthOutcome::Resolved(_)) {
+                *presented = Some(PresentedCredential::PASSWORD);
+            }
+            outcome
         }
         BasicPasswordOutcome::RateLimited(retry_after) => AuthOutcome::RateLimited(retry_after),
         BasicPasswordOutcome::Overloaded => AuthOutcome::Overloaded,
@@ -1655,6 +2534,7 @@ async fn resolve_basic_pair(
             *refused = Some(BasicRefusal {
                 username: username.to_string(),
                 reason: audit_reason,
+                password_verified: false,
             });
             AuthOutcome::InvalidCredential
         }
@@ -1753,6 +2633,19 @@ pub(crate) async fn verify_basic_password(
 pub(crate) struct BasicRefusal {
     username: String,
     reason: &'static str,
+    /// The password was correct and a policy refused it (#5484), as opposed
+    /// to a wrong or unverifiable password.
+    password_verified: bool,
+}
+
+impl BasicRefusal {
+    /// A correct password refused only because the account must change it.
+    pub(crate) fn is_password_change_required(&self) -> bool {
+        self.password_verified
+            && self.reason
+                == crate::services::auth_service::PasswordOnlyRefusal::PasswordChangeRequired
+                    .as_str()
+    }
 }
 
 /// How long one `(username, source IP)` pair's failed Basic logins are folded
@@ -1864,10 +2757,11 @@ pub(crate) async fn record_basic_refusal(
 /// * Management API (`allow_basic_api_token = false`): every policy
 ///   `POST /api/v1/auth/login` applies after the password
 ///   ([`AuthService::password_only_refusal`]).
-/// * Format and registry routes (`true`): an account with TOTP enrolled is
-///   refused, as `/v2/token` already refuses it, since a package client
-///   cannot answer a TOTP challenge. The user-and-API-token form is the way
-///   in for such an account.
+/// * Format and registry routes (`true`): the same policies, plus an account
+///   that must change its password ([`format_route_password_refusal`]),
+///   since a package client can neither answer a TOTP challenge, nor go to
+///   SSO, nor change a password. The user-and-API-token form is the way in
+///   for such an account.
 ///
 /// A refused account gets the same 401 as a wrong password.
 pub(crate) async fn password_outcome(
@@ -1878,7 +2772,7 @@ pub(crate) async fn password_outcome(
     refused: &mut Option<BasicRefusal>,
 ) -> AuthOutcome {
     let refusal = if allow_basic_api_token {
-        Ok(format_route_password_refusal(&user))
+        format_route_password_refusal(auth_service, &user).await
     } else {
         auth_service.password_only_refusal(&user).await
     };
@@ -1897,6 +2791,7 @@ pub(crate) async fn password_outcome(
             *refused = Some(BasicRefusal {
                 username: user.username.clone(),
                 reason: refusal.as_str(),
+                password_verified: true,
             });
             AuthOutcome::InvalidCredential
         }
@@ -1909,13 +2804,24 @@ pub(crate) async fn password_outcome(
     }
 }
 
-/// The #5484 policy for a password on the format and registry routes: an
-/// account with TOTP enrolled must use an API token instead.
-pub(crate) fn format_route_password_refusal(
+/// The #5484 policy for a password on the format and registry routes.
+///
+/// Everything `POST /api/v1/auth/login` would refuse a password alone for
+/// ([`AuthService::password_only_refusal`]: TOTP enrolled, a TOTP policy that
+/// requires the account to enrol, local login disabled because SSO is
+/// configured), plus an account that must change its password, which the
+/// management API answers with 428 and a package client cannot act on. Such
+/// an account uses an API token as its password on these routes.
+pub(crate) async fn format_route_password_refusal(
+    auth_service: &AuthService,
     user: &User,
-) -> Option<crate::services::auth_service::PasswordOnlyRefusal> {
-    user.totp_enabled
-        .then_some(crate::services::auth_service::PasswordOnlyRefusal::SecondFactorRequired)
+) -> crate::error::Result<Option<crate::services::auth_service::PasswordOnlyRefusal>> {
+    if let Some(refusal) = auth_service.password_only_refusal(user).await? {
+        return Ok(Some(refusal));
+    }
+    Ok(user
+        .must_change_password
+        .then_some(crate::services::auth_service::PasswordOnlyRefusal::PasswordChangeRequired))
 }
 
 /// Extract the value of a `ticket` query parameter from a URI's query string.
@@ -2074,8 +2980,11 @@ async fn try_resolve_ticket_auth(
     // Scope hardening: `AuthExtension::has_scope` returns `true` only when
     // `scopes` is `None` (action-unrestricted). No handler today calls
     // `has_scope("admin")` for elevation, but a future one could, and a
-    // ticket-authenticated request must not silently pass that check. Stamp an
-    // empty scope allowlist so any explicit scope check defaults to deny.
+    // ticket-authenticated request must not silently pass that check. Stamp
+    // `read:artifacts` alone, so every other explicit scope check denies. A
+    // ticket is a read credential that only a `read:artifacts` caller can
+    // mint (`create_download_ticket`), and the read gates treat a credential
+    // without that scope as anonymous (GHSA-cq62-w9h8-9q63).
     //
     // This intentionally does not modify `is_service_account` or
     // `must_change_password`: a ticket inherits the minter's identity for
@@ -2084,7 +2993,7 @@ async fn try_resolve_ticket_auth(
     // design — the ticket is proof that a session with those flags
     // intentionally minted a download URL.
     ext.is_api_token = true;
-    ext.scopes = Some(vec![]);
+    ext.scopes = Some(vec![READ_ARTIFACTS_SCOPE.to_string()]);
     // The minting credential's repository restriction, not the owner's full
     // reach: `From<User>` grants every repository the user can access, which
     // would let a repository-restricted token mint its way out of its
@@ -2171,7 +3080,8 @@ pub async fn optional_auth_middleware(
     // /api/v1 optional-auth route: an API token is NOT accepted as the Basic
     // password (`allow_basic_api_token=false`) — the /api/v1 Basic-auth boundary
     // (#2806). Bearer/X-Api-Key token auth and bcrypt/JWT Basic auth still work.
-    let outcome = try_resolve_auth_outcome(&auth_service, extracted, false).await;
+    let (outcome, live_must_change) =
+        try_resolve_auth_outcome_live(&auth_service, extracted, false).await;
     // A transient bcrypt-capacity shed surfaces here as `Overloaded`. Return a
     // retryable 503 immediately rather than silently dropping to anonymous and
     // letting a downstream `require_auth_basic*` turn it into a misleading 401
@@ -2217,6 +3127,25 @@ pub async fn optional_auth_middleware(
     // package clients keep the full challenge set.
     if credential_invalid && auth_ext.is_none() {
         return unauthorized_response_for(request.headers());
+    }
+
+    // GHSA-fgc8-hm6g-q68p: a forced-rotation gate like `auth_middleware`'s.
+    // These routes include the REST artifact upload and repository create,
+    // update and delete, so a session or a Basic password of an account that
+    // must change its password gets 428 here too. See
+    // `optional_rotation_gate` for what passes. A ticket is not gated: it was
+    // minted for one read of one path.
+    if let Some(ext) = auth_ext.as_ref().filter(|_| !authed_via_ticket) {
+        let gate_path = request
+            .extensions()
+            .get::<OriginalUri>()
+            .map(|o| o.0.path().to_string())
+            .unwrap_or_else(|| request.uri().path().to_string());
+        match optional_rotation_gate(auth_service.db(), ext, live_must_change, &gate_path).await {
+            OptionalRotationGate::Pass => {}
+            OptionalRotationGate::Anonymous => auth_ext = None,
+            OptionalRotationGate::Refuse(response) => return response,
+        }
     }
 
     record_request_user(auth_ext.as_ref());
@@ -2864,12 +3793,7 @@ pub(crate) fn is_non_mutating_format_post(path: &str) -> bool {
     let mut segments = trimmed.split('/');
     match segments.next() {
         // /lfs/<repo_key>/objects/batch
-        Some("lfs") => {
-            matches!(segments.next(), Some(k) if !k.is_empty())
-                && segments.next() == Some("objects")
-                && segments.next() == Some("batch")
-                && segments.next().is_none()
-        }
+        Some("lfs") => is_lfs_batch_tail(segments),
         // /conan/<repo_key>/v2/users/authenticate
         Some("conan") => {
             matches!(segments.next(), Some(k) if !k.is_empty())
@@ -2897,6 +3821,16 @@ pub(crate) fn is_non_mutating_format_post(path: &str) -> bool {
     }
 }
 
+/// `<repo_key>/objects/batch`, the remaining segments of the git-lfs batch
+/// path after the leading `lfs`. Exact match only: no empty key, nothing deeper
+/// and no trailing slash, matching the one route in `handlers::gitlfs`.
+fn is_lfs_batch_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> bool {
+    matches!(segments.next(), Some(k) if !k.is_empty())
+        && segments.next() == Some("objects")
+        && segments.next() == Some("batch")
+        && segments.next().is_none()
+}
+
 /// `<repo_key>/<Service>/<Method>` naming a read-only BSR RPC — the remaining
 /// segments of a Connect path after the leading `proto`. Connect sends every
 /// RPC as a `POST`, reads included, so the method cannot tell `buf dep update`
@@ -2920,6 +3854,36 @@ fn is_mcp_validate_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> bool
     matches!(segments.next(), Some(k) if !k.is_empty())
         && matches!(segments.next(), Some("v0" | "v0.1"))
         && segments.next() == Some("validate")
+        && segments.next().is_none()
+}
+
+/// `<repo_key>/pypi` or `<repo_key>/pypi/` — the remaining segments of the
+/// PyPI XML-RPC path after the leading `pypi` (#3783). Exactly one optional
+/// trailing empty segment is accepted, because `xmlrpc.client.ServerProxy`
+/// posts to the configured `base_url` verbatim and operators write it both
+/// ways; anything deeper (`/pypi/<repo_key>/pypi/<project>/json` is a GET
+/// route) is not this endpoint.
+fn is_pypi_xmlrpc_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> bool {
+    matches!(segments.next(), Some(k) if !k.is_empty())
+        && segments.next() == Some("pypi")
+        && matches!(segments.next(), None | Some(""))
+        && segments.next().is_none()
+}
+
+/// `<repo_key>/-/npm/v1/security/advisories/bulk` or
+/// `<repo_key>/-/npm/v1/security/audits/quick` — the remaining segments of an
+/// npm audit path after the leading `npm` (#4317). Exact match only: nothing
+/// deeper and no trailing slash, matching the two routes in `handlers::npm`.
+fn is_npm_audit_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> bool {
+    matches!(segments.next(), Some(k) if !k.is_empty())
+        && segments.next() == Some("-")
+        && segments.next() == Some("npm")
+        && segments.next() == Some("v1")
+        && segments.next() == Some("security")
+        && matches!(
+            (segments.next(), segments.next()),
+            (Some("advisories"), Some("bulk")) | (Some("audits"), Some("quick"))
+        )
         && segments.next().is_none()
 }
 
@@ -2961,46 +3925,23 @@ fn is_mcp_validate_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> bool
 ///   The handlers only read; every BSR write keeps its 401 here and its
 ///   `write:artifacts` check in the handler.
 ///
-/// git-lfs `objects/batch` and conan `users/authenticate` are deliberately NOT
-/// here. `batch` is an upload *and* download negotiation whose upload arm mints
-/// object hrefs, and `authenticate` is a credential exchange that requires a
-/// credential to be useful; both keep the `#508` contract of answering 401 to an
-/// anonymous caller. Widening that is a separate decision from shipping a
-/// gallery, and would need its own tests.
-/// `<repo_key>/pypi` or `<repo_key>/pypi/` — the remaining segments of the
-/// PyPI XML-RPC path after the leading `pypi` (#3783). Exactly one optional
-/// trailing empty segment is accepted, because `xmlrpc.client.ServerProxy`
-/// posts to the configured `base_url` verbatim and operators write it both
-/// ways; anything deeper (`/pypi/<repo_key>/pypi/<project>/json` is a GET
-/// route) is not this endpoint.
-fn is_pypi_xmlrpc_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> bool {
-    matches!(segments.next(), Some(k) if !k.is_empty())
-        && segments.next() == Some("pypi")
-        && matches!(segments.next(), None | Some(""))
-        && segments.next().is_none()
-}
-
-/// `<repo_key>/-/npm/v1/security/advisories/bulk` or
-/// `<repo_key>/-/npm/v1/security/audits/quick` — the remaining segments of an
-/// npm audit path after the leading `npm` (#4317). Exact match only: nothing
-/// deeper and no trailing slash, matching the two routes in `handlers::npm`.
-fn is_npm_audit_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> bool {
-    matches!(segments.next(), Some(k) if !k.is_empty())
-        && segments.next() == Some("-")
-        && segments.next() == Some("npm")
-        && segments.next() == Some("v1")
-        && segments.next() == Some("security")
-        && matches!(
-            (segments.next(), segments.next()),
-            (Some("advisories"), Some("bulk")) | (Some("audits"), Some("quick"))
-        )
-        && segments.next().is_none()
-}
-
+/// * **git-lfs batch**: `POST /lfs/<repo_key>/objects/batch` (#6757). `git
+///   lfs pull` and `git clone` negotiate every object download here before the
+///   anonymous object `GET`, so a public LFS repository could not be pulled
+///   without a credential. Only the download operation is served anonymously:
+///   the handler answers an `upload` batch 401 without a credential and checks
+///   the repository `write` action (and the token's repository scope) with one,
+///   and the object `PUT` keeps its 401 here.
+///
+/// conan `users/authenticate` is deliberately NOT here: it is a credential
+/// exchange that requires a credential to be useful, so it keeps the `#508`
+/// contract of answering 401 to an anonymous caller.
 fn is_anonymous_readable_format_post(path: &str) -> bool {
     let trimmed = path.strip_prefix('/').unwrap_or(path);
     let mut segments = trimmed.split('/');
     match segments.next() {
+        // /lfs/<repo_key>/objects/batch (#6757)
+        Some("lfs") => is_lfs_batch_tail(segments),
         // /vscode/<repo_key>/gallery/extensionquery
         Some("vscode") => {
             matches!(segments.next(), Some(k) if !k.is_empty())
@@ -3104,7 +4045,7 @@ fn challenge_unauthorized_response(challenge_basic: bool) -> Response {
 ///
 /// `pub(super)` so the sibling `guest_access_guard` can return the same 503 for
 /// an `AuthOutcome::Overloaded` shed instead of collapsing it into a 401.
-pub(super) fn service_unavailable_response() -> Response {
+pub(crate) fn service_unavailable_response() -> Response {
     Response::builder()
         .status(StatusCode::SERVICE_UNAVAILABLE)
         .header(axum::http::header::RETRY_AFTER, "1")
@@ -3219,7 +4160,9 @@ async fn read_rules_exist(
 /// a `private` one needs a grant carrying `read` (`RepoAccess::READ`). A
 /// caller who CAN read keeps the 403 (#3524): it already knows the repository
 /// exists, and the refusal says why. A lookup error fails closed with a
-/// retryable 503, never a 403 that would re-open the oracle.
+/// retryable 503, never a 403 that would re-open the oracle. A credential
+/// whose scopes allow no artifact read is decided as anonymous
+/// (GHSA-cq62-w9h8-9q63): outside a public repository it gets the 404.
 async fn write_denial(
     db: &sqlx::PgPool,
     ext: &AuthExtension,
@@ -3227,6 +4170,19 @@ async fn write_denial(
     visibility: RepositoryVisibility,
     action: &str,
 ) -> Response {
+    // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts reads
+    // only what an anonymous caller reads, so outside a public repository it
+    // gets the unknown-key answer, whatever its owner may read.
+    if visibility != RepositoryVisibility::Public && !ext.reads_artifacts() {
+        tracing::warn!(
+            repository_id = %repo_id,
+            user_id = %ext.user_id,
+            action,
+            "repository write denied to a credential that may not read artifacts; \
+             answering the existence-hiding 404"
+        );
+        return not_found_response();
+    }
     if visibility.allows_authenticated_read() {
         return forbidden_permission_response();
     }
@@ -3258,6 +4214,48 @@ async fn write_denial(
             permission_unavailable_response()
         }
     }
+}
+
+/// Whether `auth` is to be treated as anonymous for this format request
+/// (GHSA-cq62-w9h8-9q63): the request is a read and the credential may not
+/// read artifacts ([`read_principal`]).
+///
+/// A read is a method that is not a write, plus every non-mutating format
+/// POST ([`is_non_mutating_format_post`]: LFS batch, Conan authenticate and
+/// the rest), so the credential is dropped on all of them, not only on the
+/// subset an anonymous caller may send. The dart pub
+/// upload negotiation is a write carried by `GET`
+/// ([`is_write_via_get_format_route`]), so a publish-only token keeps its
+/// credential there.
+pub(crate) fn reads_as_anonymous(
+    auth: Option<&AuthExtension>,
+    method: &Method,
+    path: &str,
+) -> bool {
+    // Every non-mutating format POST is a read here (LFS batch, Conan
+    // authenticate, the VS Code gallery query, ...), not only the subset an
+    // anonymous caller may send: a credential that may not read must not
+    // reach past the anonymous answer through any of them.
+    let is_read =
+        !is_write_method(method) || (*method == Method::POST && is_non_mutating_format_post(path));
+    is_read
+        && !is_write_via_get_format_route(path)
+        && auth.is_some()
+        && read_principal(auth).is_none()
+}
+
+/// The format routes that perform a write with `GET`: dart pub's upload URL
+/// negotiation and its upload finish (`route_inventory.txt` classes both
+/// `write`).
+fn is_write_via_get_format_route(path: &str) -> bool {
+    let mut segments = path.trim_start_matches('/').split('/');
+    segments.next() == Some("pub")
+        && matches!(segments.next(), Some(k) if !k.is_empty())
+        && segments.next() == Some("api")
+        && segments.next() == Some("packages")
+        && segments.next() == Some("versions")
+        && matches!(segments.next(), Some("new" | "newUploadFinish"))
+        && segments.next().is_none()
 }
 
 /// Map an HTTP method to a permission action string.
@@ -3346,6 +4344,16 @@ pub async fn repo_visibility_middleware(
     mut request: Request,
     next: Next,
 ) -> Response {
+    // The format routes resolve the session cookie like any other credential
+    // (`extract_visibility_token` falls back to it), so the CSRF contract
+    // applies here too (GHSA-w5vm-m86f-xwmj): before this, a cookie-only
+    // multipart POST from a same-site page could publish a package. The guard
+    // also refuses a cross-site mutation authenticated by the `Basic`
+    // credential a browser cached from these routes' challenge
+    // (GHSA-755g-4f83-vxj7).
+    if let Some(refusal) = csrf_guard(&request) {
+        return refusal;
+    }
     // Extract the repository key segment. The path here is the RAW request
     // URI; `extract_repo_key` percent-decodes the segment so `repo_key` is
     // the same decoded value the handler's `Path<String>` extraction will
@@ -3595,7 +4603,11 @@ pub async fn repo_visibility_middleware(
         if credential_invalid && auth_ext.is_none() {
             return unauthorized_response();
         }
-        if no_credential {
+        // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts
+        // reads as anonymous, so its read of an unknown key gets the
+        // anonymous answer, the same one it gets for an existing `internal`
+        // or `private` repository below.
+        if no_credential || reads_as_anonymous(auth_ext.as_ref(), request.method(), &path) {
             return unauthorized_response();
         }
         // GHSA-fv45-mwhh-q23r: a VALID credential whose (decoded) repo key
@@ -3616,12 +4628,12 @@ pub async fn repo_visibility_middleware(
     crate::api::middleware::request_span::record_repository_key(&repo_key);
 
     let visibility = repo.visibility;
-    // The VS Code gallery query is a protocol-mandated POST that is purely a
-    // metadata search, so it must be reachable anonymously on a public repo.
-    // Only that strict subset skips the #508 anonymous-write gate: git-lfs
-    // batch and conan authenticate stay write-gated for anonymous callers
-    // exactly as before, and are exempted only from the *permission* check
-    // further down (`non_mutating_post`).
+    // A few protocol-mandated POSTs only read (the VS Code gallery query, the
+    // git-lfs download batch, ...), so they must be reachable anonymously on a
+    // public repo. Only that strict subset skips the #508 anonymous-write gate:
+    // conan authenticate stays write-gated for anonymous callers and is
+    // exempted only from the *permission* check further down
+    // (`non_mutating_post`).
     let non_mutating_post = is_non_mutating_format_post(&path);
     let anonymous_readable_post =
         request.method() == Method::POST && is_anonymous_readable_format_post(&path);
@@ -3633,7 +4645,9 @@ pub async fn repo_visibility_middleware(
     let extracted = extract_visibility_token(&request);
     // Format/registry endpoint: preserve pip-netrc / Artifactory-style
     // `username:<api_token>` Basic auth (`allow_basic_api_token=true`, #2786).
-    let outcome = try_resolve_auth_outcome_with_passthrough(
+    // The credential's expiry and family ride along for credential exchanges
+    // (`PresentedCredential`, GHSA-r977-7gg9-r3gc).
+    let (outcome, presented) = try_resolve_auth_outcome_with_credential(
         &vis_state.auth_service,
         extracted,
         true,
@@ -3658,6 +4672,18 @@ pub async fn repo_visibility_middleware(
         AuthOutcome::RateLimited(_) => None,
     };
     // `credential_invalid` was captured before the match consumed `outcome`.
+
+    // GHSA-cq62-w9h8-9q63: a token's action scopes are its ceiling. A READ
+    // presented with a credential that may not read artifacts (a service
+    // account's `trigger:sync` token, a publish-only token) continues as an
+    // anonymous request: the visibility check below then refuses it every
+    // `internal` and `private` repository exactly as it refuses a caller with
+    // no credential, and the handler sees no principal, so no grant and no
+    // virtual-member walk widens it either. Writes keep the credential.
+    if reads_as_anonymous(auth_ext.as_ref(), request.method(), &path) {
+        record_request_user(auth_ext.as_ref());
+        auth_ext = None;
+    }
 
     // Fall back to a `?ticket=` query param when no header credentials were
     // supplied or accepted. Tickets are read-only and bound to a path; the
@@ -3684,6 +4710,10 @@ pub async fn repo_visibility_middleware(
     request.extensions_mut().insert(auth_ext.clone());
     if authed_via_ticket {
         request.extensions_mut().insert(DownloadTicketAuth);
+    } else if let (Some(_), Some(presented)) = (auth_ext.as_ref(), presented) {
+        // Only for the header credential that produced `auth_ext`: a ticket
+        // principal gets none, so an exchange refuses it.
+        request.extensions_mut().insert(presented);
     }
 
     // #508: Write operations (PUT, POST, PATCH, DELETE) always require
@@ -3746,15 +4776,16 @@ pub async fn repo_visibility_middleware(
     // (`non_mutating_post`), except that the qualifying subset here is
     // `anonymous_readable_post`, not `non_mutating_post`. That subset
     // (`is_anonymous_readable_format_post`) is defined as the POSTs a PUBLIC
-    // repository must serve to an ANONYMOUS caller — today only the VS Code
-    // gallery query — which is exactly the baseline this bypass restores: those
-    // requests skip the #508 write gate, carry no `auth_ext` when anonymous, and
-    // so were served with no credential while a scoped credential got 403.
-    // git-lfs `objects/batch` and conan `users/authenticate` are NOT in that
-    // subset and stay scope-gated: `batch` is an upload negotiation whose upload
-    // arm mints object hrefs, `authenticate` is a credential exchange, and both
-    // answer 401 to an anonymous caller under #508 — so neither has an anonymous
-    // baseline to have fallen below, and widening them is a separate decision.
+    // repository must serve to an ANONYMOUS caller (the VS Code gallery query,
+    // the git-lfs batch, ...), which is exactly the baseline this bypass
+    // restores: those requests skip the #508 write gate, carry no `auth_ext`
+    // when anonymous, and so were served with no credential while a scoped
+    // credential got 403. An LFS `upload` batch passing here as a read is
+    // refused by the handler, whose `require_repo_action` checks the token's
+    // repository scope too (#6757). conan `users/authenticate` is NOT in that
+    // subset and stays scope-gated: it is a credential exchange that answers
+    // 401 to an anonymous caller under #508, so it has no anonymous baseline to
+    // have fallen below.
     let scope_gate_action = if anonymous_readable_post {
         "read"
     } else {
@@ -3784,10 +4815,11 @@ pub async fn repo_visibility_middleware(
             // denies with this same 404. They stay scope-GATED (the #3648
             // exemption above is not widened); only the shape of a denial
             // that happens either way changes -- and only on a PRIVATE
-            // repository. A method-derived read never reaches this point for a
-            // public repository (the short-circuit above), but the two POSTs
-            // do, and a public repository has no existence to hide: they keep
-            // the 403 there, as `test_3648` pins.
+            // repository. A method-derived read and the git-lfs batch never
+            // reach this point for a public repository (the short-circuit
+            // above), but conan `users/authenticate` does, and a public
+            // repository has no existence to hide: it keeps the 403 there, as
+            // `test_3648` pins.
             //
             // #5458: a WRITE (or delete) outside the token's scope is refused
             // the same way on such a repository. The token cannot read it, so
@@ -4544,6 +5576,7 @@ mod tests {
             username: "testuser".to_string(),
             email: "test@example.com".to_string(),
             is_admin: true,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -4551,8 +5584,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
 
         let effective = claims.effective_iat_ms();
@@ -4654,10 +5689,12 @@ mod tests {
         assert!(failure.is_none());
     }
 
-    /// #5484: on the format routes the gate needs no lookup. A TOTP account's
-    /// password is refused and labelled; any other password is admitted.
+    /// #5484: on the format routes a TOTP account's password is refused and
+    /// labelled without a lookup. Any other password is held to the same
+    /// policy lookups as the management API, so when the database cannot
+    /// answer it is a retryable 503 (`Overloaded`), not admitted.
     #[tokio::test]
-    async fn password_outcome_on_format_routes_needs_no_lookup_5484() {
+    async fn password_outcome_on_format_routes_applies_the_full_policy_5484() {
         let svc = make_test_auth_service();
         let mut failure = None;
         let mut refused = None;
@@ -4682,7 +5719,7 @@ mod tests {
         assert_eq!(refused.username, "pw-5484");
         assert_eq!(refused.reason, "second_factor_required");
         let mut failure = None;
-        let admitted = password_outcome(
+        let unchecked = password_outcome(
             &svc,
             password_only_test_user(false),
             true,
@@ -4690,7 +5727,10 @@ mod tests {
             &mut None,
         )
         .await;
-        assert!(matches!(admitted, AuthOutcome::Resolved(_)), "{admitted:?}");
+        assert!(
+            matches!(unchecked, AuthOutcome::Overloaded),
+            "{unchecked:?}"
+        );
         assert!(failure.is_none());
     }
 
@@ -4705,6 +5745,10 @@ mod tests {
             PasswordOnlyRefusal::SsoRequired.as_str(),
             "local_login_disabled_sso"
         );
+        assert_eq!(
+            PasswordOnlyRefusal::PasswordChangeRequired.as_str(),
+            "password_change_required"
+        );
     }
 
     #[test]
@@ -4714,6 +5758,7 @@ mod tests {
             username: "regular".to_string(),
             email: "regular@example.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -4721,8 +5766,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
 
         let ext = AuthExtension::from(claims);
@@ -4765,6 +5812,7 @@ mod tests {
             username: "principal".to_string(),
             email: "principal@example.com".to_string(),
             is_admin,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -4772,8 +5820,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes,
+            session: false,
         }
     }
 
@@ -4796,6 +5846,31 @@ mod tests {
         let ext = admin_owned_token_ext(vec!["*".to_string()]);
         assert!(ext.is_admin);
         assert!(ext.require_admin().is_ok());
+    }
+
+    /// GHSA-8jr5-m466-gr96: an admin-owned token restricted to repositories is
+    /// not an effective admin, even with the `admin` or `*` scope, and neither
+    /// is a JWT exchanged from one or a repository-scoped admin JWT.
+    #[test]
+    fn test_repo_restricted_admin_token_is_not_effective_admin() {
+        for scope in ["admin", "*"] {
+            let ext = AuthExtension {
+                allowed_repo_ids: AccessScope::Restricted(vec![Uuid::new_v4()]),
+                ..admin_owned_token_ext(vec![scope.to_string()])
+            }
+            .with_scope_gated_admin();
+            assert!(!ext.is_admin, "restricted {scope} token");
+            assert!(ext.require_admin().is_err());
+        }
+        let mut claims = claims_with(true, Some(vec!["admin".to_string()]));
+        claims.allowed_repo_ids = Some(vec![Uuid::new_v4()]);
+        assert!(!AuthExtension::from(claims).is_admin, "exchanged JWT");
+        let mut claims = claims_with(true, None);
+        claims.allowed_repo_ids = Some(vec![Uuid::new_v4()]);
+        assert!(
+            !AuthExtension::from(claims).is_admin,
+            "repo-scoped admin JWT"
+        );
     }
 
     #[test]
@@ -5093,8 +6168,8 @@ mod tests {
 
     #[test]
     fn test_has_scope_empty_ceiling_denies_everything() {
-        // Download-ticket path stamps Some(vec![]) — deny-all, must stay denied
-        // now that the is_api_token shortcut is gone.
+        // An empty ceiling (a job with no recorded scope) is deny-all, and
+        // must stay so now that the is_api_token shortcut is gone.
         let ext = make_exchanged_jwt_ext(Some(vec![]));
         assert!(!ext.has_scope("read:artifacts"));
         assert!(!ext.has_scope("write:artifacts"));
@@ -5107,6 +6182,7 @@ mod tests {
             username: "exchanged".to_string(),
             email: "exchanged@example.com".to_string(),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: 1000,
             iat_ms: None,
@@ -5114,8 +6190,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: Some(vec!["read:artifacts".to_string()]),
+            session: false,
         };
         let ext = AuthExtension::from(claims);
         // is_api_token stays false (this is a JWT session), but the ceiling
@@ -6076,10 +7154,11 @@ mod tests {
     // -----------------------------------------------------------------------
     // Web-UI CSRF contract (#3065)
     //
-    // The contract: a state-changing request that is authenticated by the
-    // session cookie and comes from a browser must carry `X-Requested-With`.
-    // Everything else — reads, token/Basic-authenticated calls, non-browser
-    // clients — is untouched.
+    // The contract: a CORS "simple" mutation (a POST with no or a safelisted
+    // Content-Type) that is authenticated by the session cookie must prove
+    // same origin (`X-Requested-With`, or `Sec-Fetch-Site: same-origin|none`),
+    // whatever client sent it (GHSA-w5vm-m86f-xwmj). Preflighted mutations,
+    // reads and token/Basic-authenticated calls are untouched.
     // -----------------------------------------------------------------------
 
     /// Headers of a same-origin browser `fetch()` carrying the session cookie.
@@ -6106,16 +7185,476 @@ mod tests {
 
     #[test]
     fn csrf_cookie_mutation_without_the_custom_header_is_refused() {
-        assert!(violates_csrf_contract(
-            &Method::POST,
-            &foreign_browser_cookie_headers()
-        ));
-        for method in [Method::PUT, Method::PATCH, Method::DELETE] {
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
             assert!(
                 violates_csrf_contract(&method, &foreign_browser_cookie_headers()),
                 "{method} must be covered by the CSRF contract"
             );
         }
+    }
+
+    /// Without Fetch Metadata, `PUT`, `PATCH` and `DELETE` need no proof: a
+    /// cross-origin page must preflight them (and `no-cors` refuses them), so
+    /// a cookie-only `DELETE` from a client that sends no `Sec-Fetch-Site`
+    /// passes.
+    #[test]
+    fn csrf_preflighted_methods_without_fetch_metadata_do_not_need_the_proof() {
+        let mut cookie_only = HeaderMap::new();
+        cookie_only.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+        for method in [Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(
+                !violates_csrf_contract(&method, &cookie_only),
+                "{method} without Fetch Metadata is preflighted cross-origin"
+            );
+        }
+    }
+
+    /// When the browser stamps `Sec-Fetch-Site` with anything but
+    /// `same-origin`/`none`, every cookie-authenticated mutation is refused,
+    /// whatever its method or `Content-Type`. Dev mode's CORS lets a
+    /// private-network or localhost page preflight with credentials, so
+    /// "preflighted" is not enough there. Red on the content-type-only rule.
+    #[test]
+    fn csrf_foreign_fetch_metadata_refuses_every_cookie_mutation() {
+        for site in ["same-site", "cross-site", "bogus"] {
+            // A JSON token mint from a same-site page (`POST /api/v1/auth/tokens`).
+            let mut mint = HeaderMap::new();
+            mint.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+            mint.insert("sec-fetch-site", site.parse().unwrap());
+            mint.insert("sec-fetch-mode", "cors".parse().unwrap());
+            mint.insert(
+                axum::http::header::CONTENT_TYPE,
+                "application/json".parse().unwrap(),
+            );
+            assert!(
+                violates_csrf_contract(&Method::POST, &mint),
+                "JSON POST with Sec-Fetch-Site: {site}"
+            );
+            for method in [Method::PUT, Method::PATCH, Method::DELETE] {
+                assert!(
+                    violates_csrf_contract(&method, &mint),
+                    "{method} with Sec-Fetch-Site: {site}"
+                );
+            }
+            // Reads stay untouched, and the proofs still work.
+            assert!(!violates_csrf_contract(&Method::GET, &mint));
+            mint.insert(&X_REQUESTED_WITH, "XMLHttpRequest".parse().unwrap());
+            assert!(!violates_csrf_contract(&Method::POST, &mint));
+            assert!(!violates_csrf_contract(&Method::DELETE, &mint));
+        }
+        // A value that cannot be read is still present: refused.
+        let mut opaque = HeaderMap::new();
+        opaque.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+        opaque.insert(
+            "sec-fetch-site",
+            axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert!(violates_csrf_contract(&Method::DELETE, &opaque));
+        // A header credential is still exempt, Fetch Metadata or not.
+        let mut bearer = HeaderMap::new();
+        bearer.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+        bearer.insert("sec-fetch-site", "same-site".parse().unwrap());
+        bearer.insert(AUTHORIZATION, "Bearer ak_token".parse().unwrap());
+        assert!(!violates_csrf_contract(&Method::DELETE, &bearer));
+    }
+
+    /// Every answer of the Lean model (`formal/ArtifactKeeper/Auth/CsrfContract.lean`),
+    /// generated by running it (`lake exe ak-oracle emit csrf_contract` in
+    /// `formal/`), replayed through the real functions: the `Content-Type`
+    /// classifier, the Fetch Metadata proof, the credential source and the
+    /// whole contract. The vectors are never edited by hand: CI regenerates
+    /// them from the model. A mismatch means the Rust drifted from the model;
+    /// fix the Rust, or change the model, re-prove it and regenerate
+    /// (formal/README.md, "Oracle vectors").
+    #[test]
+    fn csrf_matches_the_vectors_generated_from_the_lean_model() {
+        const VECTORS: &str = include_str!("../../../../formal/vectors/csrf_contract.txt");
+        type Values = &'static [&'static [u8]];
+        // How one vector line is answered by the Rust, given its headers.
+        type Answer = Box<dyn Fn(&HeaderMap) -> &'static str>;
+        fn v(values: Values) -> Option<Values> {
+            Some(values)
+        }
+        // Each abstract token, as the concrete header values it stands for:
+        // `None` is "header absent", `Some(values)` adds every value in order.
+        fn auth(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "-" => vec![None],
+                "opaque" => vec![v(&[b"Bearer \xff"]), v(&[b"\xff"])],
+                "bearer" => vec![v(&[b"Bearer t"])],
+                "token" => vec![v(&[b"Token t"])],
+                "apikey" => vec![v(&[b"ApiKey k"])],
+                "basic" => vec![v(&[b"Basic dTpw"]), v(&[b"basic dTpw"])],
+                "bare" => vec![v(&[b"rawtoken"])],
+                "spaced" => vec![v(&[b"two words"]), v(&[b"Negotiate abc"])],
+                "empty" => vec![v(&[b""])],
+                other => panic!("unknown auth token {other:?} in the vectors"),
+            }
+        }
+        fn key(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "-" => vec![None],
+                "opaque" => vec![v(&[b"\xff"]), v(&[b"k\xe9y"])],
+                "text" => vec![v(&[b"k"])],
+                "empty" => vec![v(&[b""])],
+                other => panic!("unknown key token {other:?} in the vectors"),
+            }
+        }
+        fn cookie(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "0" => vec![None, v(&[b"theme=dark; ak_refresh_token=r"])],
+                "1" => vec![
+                    v(&[b"ak_access_token=jwt"]),
+                    v(&[b"theme=dark; ak_access_token=jwt"]),
+                ],
+                other => panic!("unknown cookie token {other:?} in the vectors"),
+            }
+        }
+        fn site(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "-" => vec![None],
+                "opaque" => vec![v(&[b"same-origin\xff"])],
+                "same-origin" => vec![v(&[b"same-origin"]), v(&[b"Same-Origin"])],
+                "none" => vec![v(&[b"none"]), v(&[b"NONE"])],
+                "same-site" => vec![v(&[b"same-site"])],
+                "cross-site" => vec![v(&[b"cross-site"])],
+                "other" => vec![v(&[b""]), v(&[b"bogus"]), v(&[b"same-origin, cross-site"])],
+                other => panic!("unknown site token {other:?} in the vectors"),
+            }
+        }
+        fn xrw(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "0" => vec![None],
+                "1" => vec![v(&[b"XMLHttpRequest"]), v(&[b""])],
+                other => panic!("unknown xrw token {other:?} in the vectors"),
+            }
+        }
+        fn content_type(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "-" => vec![None],
+                "repeated" => vec![
+                    v(&[b"application/json", b"application/json"]),
+                    v(&[b"application/json", b"text/plain"]),
+                ],
+                "opaque" => vec![v(&[b"text/plain\xff"])],
+                "unparseable" => vec![
+                    v(&[b""]),
+                    v(&[b"text"]),
+                    v(&[b"text/plain/x"]),
+                    v(&[b"application/json, text/plain"]),
+                    v(&[b"/json"]),
+                ],
+                "form" => vec![
+                    v(&[b"application/x-www-form-urlencoded"]),
+                    v(&[b"Application/X-WWW-Form-Urlencoded; charset=utf-8"]),
+                ],
+                "multipart" => vec![
+                    v(&[b"multipart/form-data; boundary=x"]),
+                    v(&[b"MULTIPART/FORM-DATA"]),
+                ],
+                "text" => vec![v(&[b"text/plain"]), v(&[b"TEXT/PLAIN ; charset=UTF-8"])],
+                "other" => vec![
+                    v(&[b"application/json"]),
+                    v(&[b"Application/JSON; charset=utf-8"]),
+                    v(&[b"text/html"]),
+                    v(&[b"application/octet-stream"]),
+                ],
+                other => panic!("unknown content-type token {other:?} in the vectors"),
+            }
+        }
+        // Against `Host: ak.test` (`host` below).
+        fn origin(t: &str) -> Vec<Option<Values>> {
+            match t {
+                "-" => vec![None],
+                "same" => vec![
+                    v(&[b"https://ak.test"]),
+                    v(&[b"http://ak.test"]),
+                    v(&[b"HTTP://AK.TEST:80"]),
+                ],
+                "foreign" => vec![
+                    v(&[b"https://attacker.example"]),
+                    v(&[b"null"]),
+                    v(&[b"http://ak.test:8080"]),
+                    v(&[b"http://ak.test.attacker.example"]),
+                    v(&[b"http://\xff"]),
+                    v(&[b"ak.test"]),
+                ],
+                other => panic!("unknown origin token {other:?} in the vectors"),
+            }
+        }
+        fn host() -> Vec<Option<Values>> {
+            vec![v(&[b"ak.test"])]
+        }
+        fn method(t: &str) -> Method {
+            match t {
+                "get" => Method::GET,
+                "head" => Method::HEAD,
+                "post" => Method::POST,
+                "put" => Method::PUT,
+                "patch" => Method::PATCH,
+                "delete" => Method::DELETE,
+                "options" => Method::OPTIONS,
+                other => panic!("unknown method token {other:?} in the vectors"),
+            }
+        }
+        fn put(headers: &mut HeaderMap, name: &'static str, values: Option<Values>) {
+            for v in values.into_iter().flatten() {
+                headers.append(name, axum::http::HeaderValue::from_bytes(v).unwrap());
+            }
+        }
+        // The cartesian product of the concrete spellings, one HeaderMap each.
+        fn expand(axes: &[(&'static str, Vec<Option<Values>>)]) -> Vec<HeaderMap> {
+            let mut out = vec![HeaderMap::new()];
+            for &(name, ref choices) in axes {
+                out = out
+                    .into_iter()
+                    .flat_map(|h| {
+                        choices.iter().map(move |c| {
+                            let mut h = h.clone();
+                            put(&mut h, name, *c);
+                            h
+                        })
+                    })
+                    .collect();
+            }
+            out
+        }
+        let source = |s: CredentialSource| match s {
+            CredentialSource::Authorization => "authorization",
+            CredentialSource::ApiKeyHeader => "apiKey",
+            CredentialSource::SessionCookie => "cookie",
+            CredentialSource::None => "none",
+        };
+        let yes_no = |b: bool| if b { "yes" } else { "no" };
+
+        let mut header_cases = None;
+        let mut cases = 0usize;
+        let mut mismatches = Vec::new();
+        for line in VECTORS.lines() {
+            if let Some(n) = line.strip_prefix("# cases: ") {
+                header_cases = Some(n.parse::<usize>().expect("case count"));
+                continue;
+            }
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let (input, expected) = line.split_once(" => ").expect("`input => answer`");
+            let tokens: Vec<&str> = input.split(' ').collect();
+            cases += 1;
+            let (axes, answer): (Vec<_>, Answer) = match tokens.as_slice() {
+                ["safelisted", ct] => (
+                    vec![("content-type", content_type(ct))],
+                    Box::new(move |h| yes_no(content_type_is_safelisted(h))),
+                ),
+                ["proof", s] => (
+                    vec![("sec-fetch-site", site(s))],
+                    Box::new(move |h| yes_no(declares_same_origin(h))),
+                ),
+                ["source", a, k, c] => (
+                    vec![
+                        ("authorization", auth(a)),
+                        ("x-api-key", key(k)),
+                        ("cookie", cookie(c)),
+                    ],
+                    Box::new(move |h| source(resolve_credential(h).0)),
+                ),
+                ["violates", m, a, k, c, s, x, ct] => {
+                    let m = method(m);
+                    (
+                        vec![
+                            ("authorization", auth(a)),
+                            ("x-api-key", key(k)),
+                            ("cookie", cookie(c)),
+                            ("sec-fetch-site", site(s)),
+                            ("x-requested-with", xrw(x)),
+                            ("content-type", content_type(ct)),
+                        ],
+                        Box::new(move |h| {
+                            if violates_csrf_contract(&m, h) {
+                                "refuse"
+                            } else {
+                                "pass"
+                            }
+                        }),
+                    )
+                }
+                ["basic", m, a, s, o] => {
+                    let m = method(m);
+                    (
+                        vec![
+                            ("authorization", auth(a)),
+                            ("sec-fetch-site", site(s)),
+                            ("origin", origin(o)),
+                            ("host", host()),
+                        ],
+                        Box::new(move |h| {
+                            let uri = Uri::from_static("/pypi/r/");
+                            if violates_basic_csrf_contract(&m, h, &uri) {
+                                "refuse"
+                            } else {
+                                "pass"
+                            }
+                        }),
+                    )
+                }
+                _ => panic!("unknown vector {line:?}"),
+            };
+            for headers in expand(&axes) {
+                let got = answer(&headers);
+                if got != expected {
+                    mismatches.push(format!(
+                        "{input} ({headers:?}): lean {expected}, rust {got}"
+                    ));
+                }
+            }
+        }
+        assert_eq!(Some(cases), header_cases, "the vector file is truncated");
+        assert!(
+            mismatches.is_empty(),
+            "{} of the replayed vectors disagree with the Lean model, first 20:\n{}",
+            mismatches.len(),
+            mismatches[..mismatches.len().min(20)].join("\n")
+        );
+    }
+
+    /// The SAML ACS form POST is the one exemption: an IdP on a sibling
+    /// subdomain is same-site, so a signed-in user's cookie rides along with
+    /// `Sec-Fetch-Site: same-site`, and the handler reads neither.
+    #[test]
+    fn csrf_guard_exempts_only_the_saml_acs_post() {
+        let build = |method: Method, uri: &str| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(COOKIE, "ak_access_token=session-jwt")
+                .header("sec-fetch-site", "same-site")
+                .header("sec-fetch-mode", "navigate")
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        for uri in [
+            "/api/v1/auth/sso/saml/0b6f2c1e/acs",
+            "/api/v1/auth/sso/saml/my-idp/acs",
+        ] {
+            assert!(csrf_guard(&build(Method::POST, uri)).is_none(), "{uri}");
+        }
+        for uri in [
+            "/auth/sso/saml/my-idp/acs",
+            "/v1/auth/sso/saml/my-idp/acs",
+            "/api/v1/auth/sso/saml//acs",
+            "/api/v1/auth/sso/saml/x/acs/extra",
+            "/api/v1/auth/sso/saml/x/login",
+            "/api/v1/auth/sso/exchange",
+            "/api/v1/auth/tokens",
+            "/pypi/acs",
+        ] {
+            assert!(csrf_guard(&build(Method::POST, uri)).is_some(), "{uri}");
+        }
+        // Only the POST.
+        assert!(csrf_guard(&build(Method::PUT, "/api/v1/auth/sso/saml/x/acs")).is_some());
+
+        // Inside the `/api/v1` nest the URI has lost its prefix; the
+        // `OriginalUri` the router records decides.
+        let nested = |original: &str| {
+            let mut request = build(Method::POST, "/auth/sso/saml/my-idp/acs");
+            request
+                .extensions_mut()
+                .insert(axum::extract::OriginalUri(original.parse().unwrap()));
+            request
+        };
+        assert!(csrf_guard(&nested("/api/v1/auth/sso/saml/my-idp/acs")).is_none());
+        assert!(csrf_guard(&nested("/auth/sso/saml/my-idp/acs")).is_some());
+    }
+
+    /// A cookie-only form POST to the unprefixed ACS path, from a client that
+    /// sends no Fetch Metadata, is an ordinary simple cookie mutation: refused.
+    #[test]
+    fn csrf_unprefixed_saml_acs_path_is_not_exempt() {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/auth/sso/saml/my-idp/acs")
+            .header(COOKIE, "ak_access_token=session-jwt")
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let refusal = csrf_guard(&request).expect("the unprefixed path must be refused");
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A cookie-authenticated `POST` needs the proof exactly when its
+    /// `Content-Type` is one a cross-origin page can send without a preflight:
+    /// absent or CORS-safelisted, compared on the essence, case-insensitively,
+    /// ignoring parameters. Anything unreadable fails closed (proof needed).
+    #[test]
+    fn csrf_post_needs_the_proof_only_for_a_safelisted_content_type() {
+        let post_with = |content_types: &[&[u8]]| {
+            let mut headers = HeaderMap::new();
+            headers.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+            for ct in content_types {
+                headers.append(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_bytes(ct).unwrap(),
+                );
+            }
+            headers
+        };
+        // (Content-Type values, proof required?)
+        let cases: [(&[&[u8]], bool); 17] = [
+            (&[], true),
+            (&[b"text/plain"], true),
+            (&[b"text/plain;charset=utf-8"], true),
+            (&[b"TEXT/PLAIN ; charset=UTF-8"], true),
+            (&[b"application/x-www-form-urlencoded"], true),
+            (&[b"multipart/form-data"], true),
+            (&[b"Multipart/Form-Data; boundary=x"], true),
+            // Unparseable, unreadable or repeated: fail closed.
+            (&[b""], true),
+            (&[b"text"], true),
+            (&[b"application/json, text/plain"], true),
+            (&[b"text/plain\xff"], true),
+            (&[b"application/json", b"application/json"], true),
+            // Preflighted types: the CORS preflight protects these.
+            (&[b"application/json"], false),
+            (&[b"Application/JSON; charset=utf-8"], false),
+            (&[b"application/octet-stream"], false),
+            (&[b"application/vnd.ak+json"], false),
+            (&[b"text/html"], false),
+        ];
+        for (content_types, proof_required) in cases {
+            let mut headers = post_with(content_types);
+            assert_eq!(
+                violates_csrf_contract(&Method::POST, &headers),
+                proof_required,
+                "Content-Type {content_types:?}"
+            );
+            headers.insert(&X_REQUESTED_WITH, "XMLHttpRequest".parse().unwrap());
+            assert!(
+                !violates_csrf_contract(&Method::POST, &headers),
+                "Content-Type {content_types:?} with X-Requested-With"
+            );
+        }
+    }
+
+    /// The iOS app's login and TOTP verify: a JSON `POST` that carries a
+    /// session cookie left over from an earlier login and no
+    /// `X-Requested-With`. Preflighted cross-origin, so it passes.
+    #[test]
+    fn csrf_json_post_with_a_stale_cookie_passes() {
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, "ak_access_token=stale-jwt".parse().unwrap());
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        headers.insert("accept", "application/json".parse().unwrap());
+        assert!(!violates_csrf_contract(&Method::POST, &headers));
     }
 
     /// #3592: the web UI's artifact upload posts `multipart/form-data` through
@@ -6190,6 +7729,273 @@ mod tests {
         headers.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
         assert!(violates_csrf_contract(&Method::POST, &headers));
         assert_eq!(csrf_forbidden_response().status(), StatusCode::FORBIDDEN);
+    }
+
+    // GHSA-755g-4f83-vxj7: the `Basic` credential a browser cached from the
+    // native prompt is ambient too. A state-changing request it authenticates
+    // is refused when the browser marks it as sent by another origin
+    // (`Sec-Fetch-Site`, or `Origin` without Fetch Metadata); a request with
+    // neither header is a native client and passes.
+
+    /// `Authorization: Basic` plus the given headers, `Host: ak.test`.
+    fn basic_headers(extra: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
+        headers.insert(HOST, "ak.test".parse().unwrap());
+        for (k, v) in extra {
+            headers.insert(*k, v.parse().unwrap());
+        }
+        headers
+    }
+
+    fn basic_violates(method: &Method, headers: &HeaderMap) -> bool {
+        violates_basic_csrf_contract(method, headers, &Uri::from_static("/pypi/r/"))
+    }
+
+    /// Red before the fix: nothing refused a Basic-authenticated cross-site
+    /// form POST, because only the cookie was in scope.
+    #[test]
+    fn basic_csrf_cross_site_form_post_is_refused() {
+        let headers = basic_headers(&[
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "navigate"),
+            ("origin", "https://attacker.example"),
+            ("content-type", "multipart/form-data; boundary=x"),
+        ]);
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(basic_violates(&method, &headers), "{method}");
+        }
+        assert_eq!(
+            basic_csrf_forbidden_response().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn basic_csrf_fetch_metadata_decides_when_present() {
+        for (site, refused) in [
+            ("cross-site", true),
+            ("same-site", true),
+            ("bogus", true),
+            ("same-origin", false),
+            ("none", false),
+            ("Same-Origin", false),
+        ] {
+            // A matching `Origin` does not rescue a foreign stamp.
+            let headers = basic_headers(&[("sec-fetch-site", site), ("origin", "https://ak.test")]);
+            assert_eq!(
+                basic_violates(&Method::POST, &headers),
+                refused,
+                "Sec-Fetch-Site: {site}"
+            );
+        }
+        let mut opaque = basic_headers(&[]);
+        opaque.insert("sec-fetch-site", HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(basic_violates(&Method::POST, &opaque));
+    }
+
+    /// `Sec-Fetch-Site: none` says the user started the request from the
+    /// browser itself, so a foreign `Origin` beside it is refused. A
+    /// same-origin stamp is believed as it is: a same-origin form on a page
+    /// with `Referrer-Policy: no-referrer` sends `Origin: null`.
+    #[test]
+    fn basic_csrf_none_stamp_with_a_foreign_origin_is_refused() {
+        for (site, origin, refused) in [
+            ("none", None, false),
+            ("none", Some("https://ak.test"), false),
+            ("NONE", Some("https://attacker.example"), true),
+            ("none", Some("https://attacker.example"), true),
+            ("none", Some("null"), true),
+            ("same-origin", Some("null"), false),
+            ("same-origin", Some("https://attacker.example"), false),
+        ] {
+            let mut headers = basic_headers(&[("sec-fetch-site", site)]);
+            if let Some(origin) = origin {
+                headers.insert(ORIGIN, origin.parse().unwrap());
+            }
+            assert_eq!(
+                basic_violates(&Method::POST, &headers),
+                refused,
+                "Sec-Fetch-Site: {site}, Origin: {origin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn basic_csrf_origin_decides_without_fetch_metadata() {
+        for (origin, refused) in [
+            ("http://attacker.example", true),
+            ("https://ak.test.attacker.example", true),
+            ("http://ak.test:8080", true),
+            ("null", true),
+            ("ak.test", true),
+            ("ftp://ak.test", true),
+            ("http://user@ak.test", true),
+            // Not a bare authority: path, query, fragment, space.
+            ("http://ak.test/", true),
+            ("http://ak.test/x", true),
+            ("http://ak.test?x", true),
+            ("http://ak.test#x", true),
+            ("http://ak .test", true),
+            ("http://", true),
+            // Not canonicalised: a trailing dot is another host.
+            ("http://ak.test.", true),
+            ("http://ak.test", false),
+            ("https://ak.test", false),
+            ("HTTPS://AK.TEST", false),
+            ("http://ak.test:80", false),
+        ] {
+            let headers = basic_headers(&[("origin", origin)]);
+            assert_eq!(
+                basic_violates(&Method::POST, &headers),
+                refused,
+                "Origin: {origin}"
+            );
+        }
+        // The default port is made explicit on both sides.
+        let mut h = basic_headers(&[("origin", "https://ak.test")]);
+        h.insert(HOST, "ak.test:443".parse().unwrap());
+        assert!(!basic_violates(&Method::POST, &h));
+        h.insert(ORIGIN, "http://ak.test".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h), "http://ak.test is :80");
+        // IPv6 literals.
+        let mut h = basic_headers(&[("origin", "http://[::1]:8080")]);
+        h.insert(HOST, "[::1]:8080".parse().unwrap());
+        assert!(!basic_violates(&Method::POST, &h));
+        h.insert(HOST, "[::1]".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        // The default port of an IPv6 literal.
+        let mut h = basic_headers(&[("origin", "http://[::1]")]);
+        h.insert(HOST, "[::1]:80".parse().unwrap());
+        assert!(!basic_violates(&Method::POST, &h));
+        // An unreadable `Origin` is foreign.
+        let mut h = basic_headers(&[]);
+        h.insert(ORIGIN, HeaderValue::from_bytes(b"http://\xff").unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        // A `Host` that is not a bare authority never matches.
+        for host in [
+            "ak.test/x",
+            "ak.test?x",
+            "ak.test#x",
+            "u@ak.test",
+            "ak .test",
+        ] {
+            let mut h = basic_headers(&[("origin", "http://ak.test")]);
+            h.insert(HOST, host.parse().unwrap());
+            assert!(basic_violates(&Method::POST, &h), "Host: {host}");
+        }
+    }
+
+    /// The fail-closed cases a deployment can meet, pinned as refusals.
+    #[test]
+    fn basic_csrf_fail_closed_shapes_are_refused() {
+        // A proxy that rewrites `Host` and forwards the original in
+        // `X-Forwarded-Host`, over plain HTTP: `X-Forwarded-Host` is not read.
+        let mut h = basic_headers(&[
+            ("origin", "http://ak.test"),
+            ("x-forwarded-host", "ak.test"),
+        ]);
+        h.insert(HOST, "backend:8080".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        // An `https` origin against `Host: ak.test:80` (443 is not 80).
+        let mut h = basic_headers(&[("origin", "https://ak.test")]);
+        h.insert(HOST, "ak.test:80".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        // A trailing dot on either side.
+        let mut h = basic_headers(&[("origin", "http://ak.test")]);
+        h.insert(HOST, "ak.test.".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+        let h = basic_headers(&[("origin", "http://ak.test.")]);
+        assert!(basic_violates(&Method::POST, &h));
+    }
+
+    /// HTTP/2 carries the authority in the URI, not in `Host`.
+    #[test]
+    fn basic_csrf_origin_falls_back_to_the_uri_authority() {
+        let mut headers = basic_headers(&[("origin", "https://ak.test")]);
+        headers.remove(HOST);
+        let h2 = Uri::from_static("https://ak.test/pypi/r/");
+        assert!(!violates_basic_csrf_contract(&Method::POST, &headers, &h2));
+        let other = Uri::from_static("https://other.test/pypi/r/");
+        assert!(violates_basic_csrf_contract(
+            &Method::POST,
+            &headers,
+            &other
+        ));
+        // Nothing to compare with: foreign.
+        assert!(basic_violates(&Method::POST, &headers));
+    }
+
+    /// Native clients send neither `Sec-Fetch-Site` nor `Origin`. Node's
+    /// `fetch` adds `Sec-Fetch-Mode: cors`, which is not read.
+    #[test]
+    fn basic_csrf_native_clients_pass() {
+        for extra in [
+            &[][..],
+            &[("content-type", "multipart/form-data; boundary=x")][..],
+            &[("sec-fetch-mode", "cors"), ("accept", "*/*")][..],
+            &[(
+                "accept",
+                "text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2",
+            )][..],
+        ] {
+            let headers = basic_headers(extra);
+            for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+                assert!(!basic_violates(&method, &headers), "{method} {extra:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn basic_csrf_reads_and_other_credentials_are_out_of_scope() {
+        let foreign = [
+            ("sec-fetch-site", "cross-site"),
+            ("origin", "https://attacker.example"),
+        ];
+        let headers = basic_headers(&foreign);
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert!(!basic_violates(&method, &headers), "{method}");
+        }
+        // Credentials a browser never attaches by itself.
+        for authz in [
+            "Bearer t",
+            "Token t",
+            "ApiKey k",
+            "rawcargotoken",
+            "two words",
+        ] {
+            let mut h = basic_headers(&foreign);
+            h.insert(AUTHORIZATION, authz.parse().unwrap());
+            assert!(!basic_violates(&Method::POST, &h), "{authz}");
+        }
+        let mut h = basic_headers(&foreign);
+        h.remove(AUTHORIZATION);
+        h.insert(&X_API_KEY, "k".parse().unwrap());
+        assert!(!basic_violates(&Method::POST, &h));
+        // Lowercase `basic` is parsed as Basic, so it is in scope.
+        let mut h = basic_headers(&foreign);
+        h.insert(AUTHORIZATION, "basic dXNlcjpwYXNz".parse().unwrap());
+        assert!(basic_violates(&Method::POST, &h));
+    }
+
+    /// `csrf_guard` applies both halves: the cookie contract and the Basic one.
+    #[test]
+    fn csrf_guard_refuses_a_cross_site_basic_mutation() {
+        let mut builder = Request::builder().method(Method::POST).uri("/pypi/r/");
+        for (k, v) in basic_headers(&[("sec-fetch-site", "cross-site")]).iter() {
+            builder = builder.header(k, v);
+        }
+        let request = builder.body(axum::body::Body::empty()).unwrap();
+        let refusal = csrf_guard(&request).expect("refused");
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+        assert!(basic_csrf_guard(&request).is_some());
+        let native = Request::builder()
+            .method(Method::POST)
+            .uri("/pypi/r/")
+            .header(AUTHORIZATION, "Basic dXNlcjpwYXNz")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(csrf_guard(&native).is_none());
     }
 
     #[test]
@@ -6308,14 +8114,83 @@ mod tests {
         assert!(violates_csrf_contract(&Method::POST, &non_utf8));
     }
 
+    /// GHSA-w5vm-m86f-xwmj: a cookie-authenticated mutation needs a
+    /// same-origin proof whether or not it looks like a browser. A request
+    /// with no Fetch Metadata and no `text/html` Accept may still be the
+    /// victim's browser (plain HTTP, or an older browser).
     #[test]
-    fn csrf_contract_does_not_apply_to_non_browser_cookie_clients() {
-        // No Fetch Metadata and no text/html Accept: not a browser, so it can
-        // set any header it wants and requiring one would prove nothing.
+    fn csrf_cookie_mutation_needs_a_same_origin_proof_from_any_client() {
         let mut headers = HeaderMap::new();
         headers.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
         headers.insert("accept", "application/json".parse().unwrap());
+        assert!(!is_browser_request(&headers));
+        assert!(violates_csrf_contract(&Method::POST, &headers));
+
+        headers.insert(&X_REQUESTED_WITH, "XMLHttpRequest".parse().unwrap());
         assert!(!violates_csrf_contract(&Method::POST, &headers));
+    }
+
+    /// GHSA-w5vm-m86f-xwmj, the two inputs found by
+    /// `formal/ArtifactKeeper/Auth/CsrfContract.lean`: cookie-authenticated
+    /// POSTs without a same-origin proof that the contract used to let
+    /// through. Both must be refused.
+    #[test]
+    fn csrf_formal_counterexamples_are_refused() {
+        let request_of = |headers: &HeaderMap| {
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/repositories/r/artifacts");
+            for (k, v) in headers.iter() {
+                builder = builder.header(k, v);
+            }
+            builder.body(axum::body::Body::empty()).unwrap()
+        };
+
+        // 1. `fetch(url, {method: "POST", mode: "no-cors", credentials:
+        //    "include", body: formData})` to a plain-HTTP origin: the cookie,
+        //    `Accept: */*`, a multipart body, no Fetch Metadata (not sent to
+        //    non-trustworthy origins).
+        let mut no_cors = HeaderMap::new();
+        no_cors.insert(COOKIE, "ak_access_token=session-jwt".parse().unwrap());
+        no_cors.insert(axum::http::header::ACCEPT, "*/*".parse().unwrap());
+        no_cors.insert(
+            axum::http::header::CONTENT_TYPE,
+            "multipart/form-data; boundary=----WebKitFormBoundaryx"
+                .parse()
+                .unwrap(),
+        );
+        let request = request_of(&no_cors);
+        assert!(matches!(
+            extract_token(&request),
+            ExtractedToken::Bearer("session-jwt")
+        ));
+        assert!(violates_csrf_contract(&Method::POST, &no_cors));
+        let refusal = csrf_guard(&request).expect("the no-cors POST must be refused");
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+
+        // 2. A cross-site browser POST carrying the cookie plus an `X-API-Key`
+        //    whose value is not visible ASCII: `extract_token` skips the
+        //    header (`to_str()` fails) and authenticates with the cookie, so
+        //    the header must not exempt the request.
+        let mut opaque = foreign_browser_cookie_headers();
+        opaque.insert(
+            &X_API_KEY,
+            axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        let request = request_of(&opaque);
+        assert!(matches!(
+            extract_token(&request),
+            ExtractedToken::Bearer("session-jwt")
+        ));
+        assert!(credential_is_session_cookie(&opaque));
+        assert!(violates_csrf_contract(&Method::POST, &opaque));
+        let refusal = csrf_guard(&request).expect("the opaque X-API-Key POST must be refused");
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+
+        // A readable `X-API-Key` is the credential and still exempts.
+        let mut readable = foreign_browser_cookie_headers();
+        readable.insert(&X_API_KEY, "ak_key_abc".parse().unwrap());
+        assert!(!violates_csrf_contract(&Method::POST, &readable));
     }
 
     #[test]
@@ -7486,6 +9361,7 @@ mod tests {
             username: username.to_string(),
             email: format!("{}@example.test", username),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: None,
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -7493,8 +9369,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         encode(
             &Header::default(),
@@ -9047,6 +10925,7 @@ mod tests {
                 username: username.clone(),
                 email: format!("{username}@test.local"),
                 is_admin: false,
+                is_service_account: false,
                 allowed_repo_ids: None,
                 iat: Utc::now().timestamp() - 7200,
                 iat_ms: None,
@@ -9054,8 +10933,10 @@ mod tests {
                 token_type: "access".to_string(),
                 jti: None,
                 family_id: None,
+                root_family_id: None,
                 scan_pull_repo: None,
                 scopes: None,
+                session: false,
             };
             expired_claims.iat_ms = Some(expired_claims.iat * 1000);
             let expired_jwt = encode(
@@ -9358,6 +11239,77 @@ mod tests {
                 repo_visibility_middleware,
             ));
         app.oneshot(request).await.unwrap()
+    }
+
+    /// GHSA-w5vm-m86f-xwmj: the format routes resolve the session cookie, so
+    /// the visibility middleware enforces the CSRF contract. A cookie-only
+    /// multipart publish (`POST /pypi/{repo}/`) and a `text/plain` MCP publish
+    /// are refused before anything else runs; the same requests with a Basic
+    /// or Bearer credential get past the check (here to the outage answer of
+    /// the closed pool).
+    #[tokio::test]
+    async fn format_route_cookie_mutation_without_proof_is_refused() {
+        let post = |uri: &str, content_type: &str, credential: Option<(&str, &str)>| {
+            let mut builder = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(axum::http::header::CONTENT_TYPE, content_type)
+                .header(COOKIE, "ak_access_token=session-jwt");
+            if let Some((name, value)) = credential {
+                builder = builder.header(name, value);
+            }
+            builder.body(axum::body::Body::from("x")).unwrap()
+        };
+        async fn csrf_refusal(resp: axum::http::Response<axum::body::Body>) -> bool {
+            if resp.status() != StatusCode::FORBIDDEN {
+                return false;
+            }
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            String::from_utf8_lossy(&body).contains("CSRF")
+        }
+        let cases = [
+            ("/pypi/pyp/", "multipart/form-data; boundary=x"),
+            ("/mcp/agents/v0/publish", "text/plain"),
+        ];
+        for (uri, content_type) in cases {
+            for site in [None, Some("same-site")] {
+                let state = make_vis_state(None).await;
+                state.db.close().await;
+                let mut req = post(uri, content_type, None);
+                if let Some(site) = site {
+                    req.headers_mut()
+                        .insert("sec-fetch-site", site.parse().unwrap());
+                }
+                let resp = run_through_visibility(state, req).await;
+                assert!(
+                    csrf_refusal(resp).await,
+                    "{uri} {site:?}: refused by the CSRF contract"
+                );
+            }
+            for credential in [
+                ("authorization", "Basic dXNlcjpwYXNz"),
+                ("authorization", "Bearer ak_token_abc"),
+            ] {
+                let state = make_vis_state(None).await;
+                state.db.close().await;
+                let resp =
+                    run_through_visibility(state, post(uri, content_type, Some(credential))).await;
+                assert!(!csrf_refusal(resp).await, "{uri} with {}", credential.1);
+            }
+            // The web UI's shape: the cookie plus X-Requested-With.
+            let state = make_vis_state(None).await;
+            state.db.close().await;
+            let resp = run_through_visibility(
+                state,
+                post(
+                    uri,
+                    content_type,
+                    Some(("x-requested-with", "XMLHttpRequest")),
+                ),
+            )
+            .await;
+            assert!(!csrf_refusal(resp).await, "{uri} with X-Requested-With");
+        }
     }
 
     /// A pool timeout or a closed pool while resolving the repository row
@@ -9922,19 +11874,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_repo_visibility_public_lfs_batch_no_auth_still_returns_401() {
-        // Regression guard for the #508 anonymous-write contract. The gallery
-        // exemption must be a strict subset of `is_non_mutating_format_post`:
-        // widening `is_write` by that whole predicate would ALSO let an
-        // anonymous caller reach the git-lfs batch negotiation (whose upload
-        // arm mints object hrefs) on any public repository. `batch` is exempt
-        // from the *permission* check only, never from the anonymous 401.
+    async fn test_repo_visibility_public_lfs_batch_no_auth_passes_6757() {
+        // `git lfs pull` negotiates every download through the batch POST
+        // before the anonymous object GET, so a public repository must let an
+        // anonymous caller reach it. The handler refuses an anonymous upload
+        // batch itself (`gitlfs::tests`, through this middleware), and the
+        // object PUT keeps the #508 401.
         let key = "publfs";
         let cached = make_cached_repo(/* is_public */ true);
         let state = make_vis_state(Some((key.to_string(), cached))).await;
-        let req = axum::http::Request::builder()
+        let batch = axum::http::Request::builder()
             .method(Method::POST)
             .uri("/lfs/publfs/objects/batch")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = run_through_visibility(state.clone(), batch).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let put = axum::http::Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/lfs/publfs/objects/{}", "a".repeat(64)))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = run_through_visibility(state, put).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_repo_visibility_private_lfs_batch_no_auth_returns_401_6757() {
+        let key = "privlfs";
+        let cached = make_cached_repo(/* is_public */ false);
+        let state = make_vis_state(Some((key.to_string(), cached))).await;
+        let req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/lfs/privlfs/objects/batch")
             .body(axum::body::Body::empty())
             .unwrap();
         let resp = run_through_visibility(state, req).await;
@@ -9984,15 +11956,37 @@ mod tests {
             assert!(!is_anonymous_readable_format_post(path), "{path}");
             assert!(!is_non_mutating_format_post(path), "{path}");
         }
-        // Strict subset: these are non-mutating for the permission check but
-        // NOT anonymously readable.
+        // Positive: the git-lfs batch (#6757), whose upload arm the handler
+        // gates itself.
+        assert!(is_anonymous_readable_format_post(
+            "/lfs/myrepo/objects/batch"
+        ));
+        assert!(is_non_mutating_format_post("/lfs/myrepo/objects/batch"));
+        // The other LFS POSTs and near-miss shapes stay writes.
         for path in [
-            "/lfs/myrepo/objects/batch",
-            "/conan/myrepo/v2/users/authenticate",
+            "/lfs//objects/batch",
+            "/lfs/myrepo/objects/batch/",
+            "/lfs/myrepo/objects/batch/extra",
+            "/lfs/myrepo/objects",
+            "/lfs/myrepo/verify",
+            "/lfs/myrepo/locks",
+            "/lfs/myrepo/locks/verify",
+            "/npm/myrepo/objects/batch",
         ] {
-            assert!(is_non_mutating_format_post(path), "{path}");
             assert!(!is_anonymous_readable_format_post(path), "{path}");
+            assert!(!is_non_mutating_format_post(path), "{path}");
         }
+        assert!(!is_anonymous_readable_format_post(
+            "//lfs/myrepo/objects/batch"
+        ));
+        // Strict subset: non-mutating for the permission check but NOT
+        // anonymously readable.
+        assert!(is_non_mutating_format_post(
+            "/conan/myrepo/v2/users/authenticate"
+        ));
+        assert!(!is_anonymous_readable_format_post(
+            "/conan/myrepo/v2/users/authenticate"
+        ));
         // Neither, for the publish route and near-miss shapes.
         for path in [
             "/vscode/openvsx/api/extensions",
@@ -10584,6 +12578,7 @@ mod tests {
             username: username.to_string(),
             email: format!("{}@example.test", username),
             is_admin: false,
+            is_service_account: false,
             allowed_repo_ids: Some(allowed_repo_ids),
             iat: now.timestamp(),
             iat_ms: Some(now.timestamp_millis()),
@@ -10591,8 +12586,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         encode(
             &Header::default(),
@@ -12887,16 +14884,15 @@ mod tests {
         let vscode = |key: &str| format!("/vscode/{key}/gallery/extensionquery");
         let vscode_anon = probe_uri(&state, Method::POST, vscode(&key_b), None).await;
         let vscode_scoped = probe_uri(&state, Method::POST, vscode(&key_b), Some(&bearer)).await;
-        // The two `is_non_mutating_format_post` routes that are NOT in that
-        // subset stay scope-gated, and are pinned so a later widening of the
+        // #6757: the git-lfs batch joined that subset, so it takes the same
+        // public read baseline. Its upload arm is refused by the handler,
+        // which checks the token's repository scope (`gitlfs::tests`).
+        let lfs = |key: &str| format!("/lfs/{key}/objects/batch");
+        let lfs_anon = probe_uri(&state, Method::POST, lfs(&key_b), None).await;
+        let lfs_scoped = probe_uri(&state, Method::POST, lfs(&key_b), Some(&bearer)).await;
+        // The `is_non_mutating_format_post` route that is NOT in that subset
+        // stays scope-gated, and is pinned so a later widening of the
         // exemption to all of `non_mutating_post` cannot pass silently.
-        let lfs_scoped = probe_uri(
-            &state,
-            Method::POST,
-            format!("/lfs/{key_b}/objects/batch"),
-            Some(&bearer),
-        )
-        .await;
         let conan_scoped = probe_uri(
             &state,
             Method::POST,
@@ -13016,12 +15012,14 @@ mod tests {
              scope stays refused BY THE SCOPE GATE"
         );
         assert_eq!(
-            lfs_scoped,
-            scope_denied(),
-            "#3648: git-lfs `objects/batch` is a `non_mutating_post` but NOT an \
-             `anonymous_readable_post` (it 401s anonymously under #508), so it has no anonymous \
-             baseline to fall below and stays scope-gated. Widening the exemption to all of \
-             `non_mutating_post` would open an upload negotiation across the token's scope"
+            lfs_anon.0,
+            StatusCode::OK,
+            "#6757: an anonymous caller reaches the git-lfs batch on a public repository"
+        );
+        assert_eq!(
+            lfs_scoped, lfs_anon,
+            "#6757: and an out-of-scope token gets the same middleware answer, as for the \
+             gallery search"
         );
         assert_eq!(
             conan_scoped,
@@ -13181,8 +15179,9 @@ mod tests {
 
         // The two `non_mutating_post` routes: POSTs the ACL arm reclassifies as
         // reads (git-lfs `objects/batch` is how an LFS client READS; conan
-        // `users/authenticate` is a credential exchange). They are not in the
-        // #3648 public exemption and stay scope-gated, but the SHAPE of the
+        // `users/authenticate` is a credential exchange). On a PRIVATE
+        // repository neither takes the #3648 public exemption and both stay
+        // scope-gated, but the SHAPE of the
         // denial must be the read one -- `action_for_method(POST)` is "write",
         // so a gate keyed on the method alone kept the 403 here.
         let lfs = |key: &str| format!("/lfs/{key}/objects/batch");
@@ -14434,13 +16433,13 @@ mod tests {
         /// break-glass (#443) is kept, exactly as at `/auth/login`.
         #[tokio::test]
         async fn basic_password_honours_the_sso_only_local_login_policy() {
-            let Some(pool) = tdh::try_pool().await else {
+            // The enabled provider lives in a database of its own: on the
+            // shared one it would turn every other test's local password away
+            // while this test runs.
+            let Some(db) = crate::testing::try_isolated_pool().await else {
                 return;
             };
-            let _guard = tdh::sso_provider_serial_lock().await;
-            // Nor on a TOTP or token-expiry policy another test set.
-            let _totp = tdh::totp_policy_serial_lock().await;
-            let _token = tdh::token_policy_serial_lock().await;
+            let pool = db.pool.clone();
             let state = state(&pool, |_| {});
             let provider = format!("ph-5484-ldap-{}", Uuid::new_v4().simple());
             sqlx::query(
@@ -14584,6 +16583,1179 @@ mod tests {
             );
             assert_eq!(allowed.ok(), Some(plain));
         }
+
+        // -------------------------------------------------------------------
+        // GHSA-jfxh-j4rh-4crg, GHSA-fgc8-hm6g-q68p: on the format and
+        // registry routes a password is held to everything
+        // `POST /api/v1/auth/login` holds it to, and refused when the account
+        // must change it. Each case runs on a database of its own
+        // (`try_isolated_pool`), so an enabled SSO provider or a flagged
+        // account is seen by no other test, and the TOTP enrolment policy is
+        // set on the test's own `Config` (`totp_policy` overrides the stored
+        // setting), so no shared row is touched at all.
+        // -------------------------------------------------------------------
+
+        /// The account condition a case sets up.
+        #[derive(Clone, Copy, Debug)]
+        enum Policy {
+            /// TOTP policy `required_for_admins`, an admin not yet enrolled.
+            EnrolmentRequired,
+            /// An SSO provider enabled, a local non-admin account.
+            SsoOnly,
+            /// An administrator forced a password change.
+            PasswordChangeForced,
+            /// `password_expiry_days = 90`, password last changed 400 days ago.
+            PasswordExpired,
+        }
+
+        /// One account under one policy, on its own database, with a public
+        /// Conan repository and a private Maven repository it may write to.
+        struct PolicyRig {
+            _db: crate::testing::IsolatedDb,
+            pool: PgPool,
+            state: crate::api::SharedState,
+            user: Uuid,
+            name: String,
+            conan_key: String,
+            maven_key: String,
+            dirs: Vec<std::path::PathBuf>,
+        }
+
+        impl PolicyRig {
+            async fn new(policy: Policy) -> Option<Self> {
+                let db = crate::testing::try_isolated_pool().await?;
+                let pool = db.pool.clone();
+                let state = state(&pool, |c| match policy {
+                    Policy::EnrolmentRequired => {
+                        c.totp_policy =
+                            Some(crate::services::totp_policy::TotpPolicy::RequiredForAdmins);
+                    }
+                    Policy::PasswordExpired => c.password_expiry_days = 90,
+                    Policy::SsoOnly | Policy::PasswordChangeForced => {}
+                });
+                let is_admin = matches!(policy, Policy::EnrolmentRequired);
+                let (user, name) = seed_local_user(&pool, is_admin, false).await;
+                let setup = match policy {
+                    Policy::SsoOnly => Some(
+                        "INSERT INTO ldap_configs (name, server_url, user_base_dn, is_enabled) \
+                         VALUES ('format-policy-ldap', 'ldap://test.invalid', 'dc=test', true)",
+                    ),
+                    Policy::PasswordChangeForced => {
+                        Some("UPDATE users SET must_change_password = true")
+                    }
+                    Policy::PasswordExpired => {
+                        Some("UPDATE users SET password_changed_at = NOW() - INTERVAL '400 days'")
+                    }
+                    Policy::EnrolmentRequired => None,
+                };
+                if let Some(sql) = setup {
+                    sqlx::query(sql).execute(&pool).await.expect("policy setup");
+                }
+                let (conan_id, conan_key, conan_dir) =
+                    tdh::create_repo(&pool, "local", "conan").await;
+                tdh::publish_repo(&pool, conan_id).await;
+                let (maven_id, maven_key, maven_dir) =
+                    tdh::create_repo(&pool, "local", "maven").await;
+                tdh::grant_repo_access(&pool, maven_id, user).await;
+                Some(Self {
+                    _db: db,
+                    pool,
+                    state,
+                    user,
+                    name,
+                    conan_key,
+                    maven_key,
+                    dirs: vec![conan_dir, maven_dir],
+                })
+            }
+
+            /// An API token of the account: the way in these routes offer.
+            async fn api_token(&self) -> String {
+                crate::services::auth_service::AuthService::new(
+                    self.pool.clone(),
+                    std::sync::Arc::new(self.state.config.clone()),
+                )
+                .generate_api_token(
+                    self.user,
+                    "format-policy",
+                    vec!["read:artifacts".into(), "write:artifacts".into()],
+                    Some(1),
+                )
+                .await
+                .expect("mint API token")
+                .0
+            }
+
+            async fn send(
+                &self,
+                method: Method,
+                uri: &str,
+                authorization: String,
+                body: &'static str,
+            ) -> (StatusCode, String) {
+                send_with(&self.state, method, uri, authorization, body).await
+            }
+
+            /// The exchange with `user:secret`; returns the status and the JWT
+            /// it handed out, if any.
+            async fn exchange(
+                &self,
+                which: Exchange,
+                secret: &str,
+            ) -> (StatusCode, Option<String>) {
+                let (method, uri) = match which {
+                    Exchange::V2Token => (Method::GET, "/v2/token".to_string()),
+                    Exchange::ConanAuthenticate => (
+                        Method::POST,
+                        format!("/conan/{}/v2/users/authenticate", self.conan_key),
+                    ),
+                };
+                let (status, body) = self
+                    .send(method, &uri, basic_pair(&self.name, secret), "")
+                    .await;
+                let token = (status == StatusCode::OK)
+                    .then(|| match which {
+                        Exchange::V2Token => serde_json::from_str::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| v["token"].as_str().map(String::from)),
+                        Exchange::ConanAuthenticate => Some(body.trim().to_string()),
+                    })
+                    .flatten()
+                    .filter(|t| !t.is_empty());
+                (status, token)
+            }
+
+            async fn cleanup(self) {
+                for dir in &self.dirs {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+
+        /// One request through a router built from `state`.
+        async fn send_with(
+            state: &crate::api::SharedState,
+            method: Method,
+            uri: &str,
+            authorization: String,
+            body: &'static str,
+        ) -> (StatusCode, String) {
+            let mut req = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Authorization", authorization);
+            if body.starts_with('{') {
+                req = req.header("Content-Type", "application/json");
+            }
+            let req = req.body(axum::body::Body::from(body)).unwrap();
+            let (status, body) =
+                tdh::send(crate::api::routes::create_router(state.clone()), req).await;
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+
+        fn basic_pair(username: &str, secret: &str) -> String {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{username}:{secret}"))
+            )
+        }
+
+        /// Which password-to-JWT exchange a test drives.
+        #[derive(Clone, Copy, Debug)]
+        enum Exchange {
+            V2Token,
+            ConanAuthenticate,
+        }
+
+        /// The interactive login and management Basic refuse the password
+        /// (the controls); the exchange must refuse it too and hand out no
+        /// JWT, so no API token can be minted from one. The account's API
+        /// token still works on the same exchange.
+        async fn exchange_case(which: Exchange, policy: Policy) {
+            let Some(rig) = PolicyRig::new(policy).await else {
+                return;
+            };
+            let login = {
+                let req = axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/login")
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({"username": rig.name, "password": PASSWORD}).to_string(),
+                    ))
+                    .unwrap();
+                let (status, body) =
+                    tdh::send(crate::api::routes::create_router(rig.state.clone()), req).await;
+                let session = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["access_token"].as_str().map(|t| !t.is_empty()))
+                    .unwrap_or(false);
+                (status, session)
+            };
+            let basic_mint = mint_with_password(&rig.state, &rig.name).await;
+            let (password_status, jwt) = rig.exchange(which, PASSWORD).await;
+            let minted_via_jwt = match jwt.as_deref() {
+                Some(j) => {
+                    rig.send(
+                        Method::POST,
+                        "/api/v1/auth/tokens",
+                        format!("Bearer {j}"),
+                        r#"{"name":"from-format-route","scopes":["read:artifacts"]}"#,
+                    )
+                    .await
+                    .0
+                }
+                None => StatusCode::UNAUTHORIZED,
+            };
+            let tokens_after = tokens_of(&rig.pool, rig.user).await;
+            let api_token = rig.api_token().await;
+            let (token_status, token_jwt) = rig.exchange(which, &api_token).await;
+            rig.cleanup().await;
+
+            eprintln!(
+                "[{which:?} / {policy:?}] login -> {} session: {}; management Basic mint -> \
+                 {basic_mint}; password exchange -> {password_status}, JWT: {}; mint with it \
+                 -> {minted_via_jwt}; api_tokens rows: {tokens_after}; API-token exchange -> \
+                 {token_status}",
+                login.0,
+                login.1,
+                jwt.is_some()
+            );
+            // Controls: what #5484 already enforces.
+            match policy {
+                Policy::PasswordChangeForced | Policy::PasswordExpired => {
+                    assert_eq!(
+                        basic_mint,
+                        StatusCode::PRECONDITION_REQUIRED,
+                        "control: management Basic answers 428"
+                    );
+                }
+                Policy::EnrolmentRequired | Policy::SsoOnly => {
+                    assert!(!login.1, "control: /auth/login issues no session");
+                    assert_eq!(
+                        basic_mint,
+                        StatusCode::UNAUTHORIZED,
+                        "control: management Basic is refused"
+                    );
+                }
+            }
+            assert_eq!(
+                password_status,
+                StatusCode::UNAUTHORIZED,
+                "{which:?} / {policy:?}: the password must be refused"
+            );
+            assert!(jwt.is_none(), "{which:?} / {policy:?}: no JWT");
+            assert_eq!(
+                tokens_after, 0,
+                "{which:?} / {policy:?}: no API token minted"
+            );
+            assert_eq!(
+                token_status,
+                StatusCode::OK,
+                "{which:?} / {policy:?}: the account's API token still works"
+            );
+            assert!(token_jwt.is_some());
+        }
+
+        #[tokio::test]
+        async fn v2_token_password_grant_honours_totp_enrolment_policy() {
+            exchange_case(Exchange::V2Token, Policy::EnrolmentRequired).await;
+        }
+
+        #[tokio::test]
+        async fn v2_token_password_grant_honours_sso_only_local_login() {
+            exchange_case(Exchange::V2Token, Policy::SsoOnly).await;
+        }
+
+        #[tokio::test]
+        async fn v2_token_password_grant_refuses_a_password_that_must_change() {
+            exchange_case(Exchange::V2Token, Policy::PasswordChangeForced).await;
+        }
+
+        #[tokio::test]
+        async fn conan_authenticate_honours_totp_enrolment_policy() {
+            exchange_case(Exchange::ConanAuthenticate, Policy::EnrolmentRequired).await;
+        }
+
+        #[tokio::test]
+        async fn conan_authenticate_honours_sso_only_local_login() {
+            exchange_case(Exchange::ConanAuthenticate, Policy::SsoOnly).await;
+        }
+
+        #[tokio::test]
+        async fn conan_authenticate_refuses_a_password_that_must_change() {
+            exchange_case(Exchange::ConanAuthenticate, Policy::PasswordChangeForced).await;
+        }
+
+        /// Every other format-route password path under one policy: the
+        /// middleware's Basic and base64-in-Bearer forms (a Maven upload and
+        /// download through the router), the npm/cargo/goproxy Bearer
+        /// fallback, and the OCI registry's direct Basic (`docker login`
+        /// probe and a pull). The account's API token as the password still
+        /// works on each.
+        async fn format_routes_case(policy: Policy) {
+            use super::super::{
+                try_resolve_auth_outcome_with_passthrough, AuthOutcome, ExtractedToken,
+            };
+            let Some(rig) = PolicyRig::new(policy).await else {
+                return;
+            };
+            let api_token = rig.api_token().await;
+            let svc = crate::services::auth_service::AuthService::new(
+                rig.pool.clone(),
+                std::sync::Arc::new(rig.state.config.clone()),
+            );
+            let mut problems = Vec::new();
+
+            let pom = format!("/maven/{}/com/example/p/1.0/p-1.0.pom", rig.maven_key);
+            let (put_pw, _) = rig
+                .send(
+                    Method::PUT,
+                    &pom,
+                    basic_pair(&rig.name, PASSWORD),
+                    "<project/>",
+                )
+                .await;
+            let token_pom = format!("/maven/{}/com/example/t/1.0/t-1.0.pom", rig.maven_key);
+            let (put_token, _) = rig
+                .send(
+                    Method::PUT,
+                    &token_pom,
+                    basic_pair(&rig.name, &api_token),
+                    "<project/>",
+                )
+                .await;
+            // Read the artifact the API token stored, so a refusal is a 401
+            // and not a 404 for a file the refused PUT never wrote.
+            let (get_pw, _) = rig
+                .send(Method::GET, &token_pom, basic_pair(&rig.name, PASSWORD), "")
+                .await;
+            eprintln!(
+                "[{policy:?}] Maven PUT/GET with the password -> {put_pw}/{get_pw}; PUT with the \
+                 API token -> {put_token}"
+            );
+            if put_pw.is_success() || get_pw != StatusCode::UNAUTHORIZED {
+                problems.push(format!(
+                    "Maven with the password: PUT {put_pw}, GET {get_pw}"
+                ));
+            }
+            if !put_token.is_success() {
+                problems.push(format!("Maven PUT with the API token: {put_token}"));
+            }
+
+            let pair = base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{PASSWORD}", rig.name));
+            for (form, extracted) in [
+                ("Basic", ExtractedToken::Basic(&pair)),
+                ("base64 Bearer", ExtractedToken::Bearer(&pair)),
+            ] {
+                let outcome = try_resolve_auth_outcome_with_passthrough(
+                    &svc,
+                    extracted,
+                    true,
+                    "/pypi/format-policy/simple/",
+                    "GET",
+                )
+                .await;
+                if !matches!(outcome, AuthOutcome::InvalidCredential) {
+                    problems.push(format!("middleware {form} password: {outcome:?}"));
+                }
+            }
+
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {pair}").parse().unwrap(),
+            );
+            let fallback = super::super::require_auth_with_bearer_fallback(
+                None,
+                &headers,
+                &rig.pool,
+                &rig.state.config,
+                "npm",
+            )
+            .await
+            .map_err(|r| r.status());
+            if fallback != Err(StatusCode::UNAUTHORIZED) {
+                problems.push(format!("Bearer fallback password: {fallback:?}"));
+            }
+
+            // The npm client's form through the router: the base64
+            // `user:password` pair in the Bearer slot.
+            let (npm_id, npm_key, npm_dir) = tdh::create_repo(&rig.pool, "local", "npm").await;
+            tdh::grant_repo_access(&rig.pool, npm_id, rig.user).await;
+            let npm_pkg = format!("/npm/{npm_key}/format-policy-pkg");
+            let (npm_pw, _) = rig
+                .send(Method::GET, &npm_pkg, format!("Bearer {pair}"), "")
+                .await;
+            let (npm_token, _) = rig
+                .send(Method::GET, &npm_pkg, format!("Bearer {api_token}"), "")
+                .await;
+            let _ = std::fs::remove_dir_all(&npm_dir);
+            eprintln!(
+                "[{policy:?}] npm GET with the base64 Bearer password -> {npm_pw}, with the API \
+                 token -> {npm_token}"
+            );
+            if npm_pw != StatusCode::UNAUTHORIZED {
+                problems.push(format!("npm base64 Bearer password: {npm_pw}"));
+            }
+            if npm_token == StatusCode::UNAUTHORIZED {
+                problems.push(format!("npm with the API token: {npm_token}"));
+            }
+
+            let (probe_pw, _) = rig
+                .send(Method::GET, "/v2/", basic_pair(&rig.name, PASSWORD), "")
+                .await;
+            let (probe_token, _) = rig
+                .send(Method::GET, "/v2/", basic_pair(&rig.name, &api_token), "")
+                .await;
+            let (pull_pw, _) = rig
+                .send(
+                    Method::GET,
+                    "/v2/format-policy/app/manifests/latest",
+                    basic_pair(&rig.name, PASSWORD),
+                    "",
+                )
+                .await;
+            eprintln!(
+                "[{policy:?}] OCI GET /v2/ with the password -> {probe_pw}, with the API token -> \
+                 {probe_token}; manifest pull with the password -> {pull_pw}"
+            );
+            if probe_pw != StatusCode::UNAUTHORIZED || pull_pw != StatusCode::UNAUTHORIZED {
+                problems.push(format!("OCI password: probe {probe_pw}, pull {pull_pw}"));
+            }
+            if probe_token != StatusCode::OK {
+                problems.push(format!("OCI probe with the API token: {probe_token}"));
+            }
+            rig.cleanup().await;
+            assert!(problems.is_empty(), "{policy:?}:\n{}", problems.join("\n"));
+        }
+
+        /// `POST /api/v1/auth/login` with the password; the session JWT and
+        /// the response's `must_change_password`.
+        async fn login(rig: &PolicyRig) -> (StatusCode, String, serde_json::Value) {
+            let req = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"username": rig.name, "password": PASSWORD}).to_string(),
+                ))
+                .unwrap();
+            let (status, body) =
+                tdh::send(crate::api::routes::create_router(rig.state.clone()), req).await;
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let jwt = json["access_token"].as_str().unwrap_or("").to_string();
+            (status, jwt, json["must_change_password"].clone())
+        }
+
+        /// GHSA-fgc8-hm6g-q68p (proof-review round 2): `/auth/login` answers a
+        /// password that must change with a session, so the web UI can run
+        /// the change. That session must not read or write packages, nor be
+        /// swapped for a registry or Conan token, and the management API's
+        /// optional-auth routes answer it (and the Basic password) with 428.
+        /// API tokens, and JWTs exchanged from them, stay the way in, and the
+        /// same session works once the flag is cleared: the check is live.
+        async fn login_jwt_case(policy: Policy) {
+            let rig = PolicyRig::new(policy)
+                .await
+                .expect("isolated database required");
+            let api_token = rig.api_token().await;
+            let (login_status, jwt, must_change) = login(&rig).await;
+            assert_eq!(
+                login_status,
+                StatusCode::OK,
+                "control: login answers a session"
+            );
+            assert_eq!(must_change, serde_json::json!(true), "control: flagged");
+            assert!(!jwt.is_empty(), "control: a session JWT");
+            let bearer = format!("Bearer {jwt}");
+            let mut problems = Vec::new();
+            let mut lines = Vec::new();
+
+            // An artifact the API token stores, so a refused read is a 401
+            // and never a 404 for a file a refused write did not store.
+            let stored = format!("/maven/{}/com/example/t/1.0/t-1.0.pom", rig.maven_key);
+            let (put_token, _) = rig
+                .send(
+                    Method::PUT,
+                    &stored,
+                    basic_pair(&rig.name, &api_token),
+                    "<project/>",
+                )
+                .await;
+            assert!(put_token.is_success(), "control: API token PUT {put_token}");
+
+            let pom = format!("/maven/{}/com/example/j/1.0/j-1.0.pom", rig.maven_key);
+            let (put_jwt, _) = rig
+                .send(Method::PUT, &pom, bearer.clone(), "<project/>")
+                .await;
+            let (get_jwt, _) = rig.send(Method::GET, &stored, bearer.clone(), "").await;
+            let (v2_basic, v2_basic_body) = rig
+                .send(Method::GET, "/v2/token", basic_pair(&rig.name, &jwt), "")
+                .await;
+            let (v2_bearer, v2_bearer_body) =
+                rig.send(Method::GET, "/v2/token", bearer.clone(), "").await;
+            let (probe, _) = rig.send(Method::GET, "/v2/", bearer.clone(), "").await;
+            let (probe_basic, _) = rig
+                .send(Method::GET, "/v2/", basic_pair(&rig.name, &jwt), "")
+                .await;
+            let manifest = "/v2/format-policy/app/manifests/latest";
+            let (pull, _) = rig.send(Method::GET, manifest, bearer.clone(), "").await;
+            let (pull_basic, _) = rig
+                .send(Method::GET, manifest, basic_pair(&rig.name, &jwt), "")
+                .await;
+            let (conan, _) = rig
+                .send(
+                    Method::POST,
+                    &format!("/conan/{}/v2/users/authenticate", rig.conan_key),
+                    bearer.clone(),
+                    "",
+                )
+                .await;
+            lines.push(format!(
+                "Maven PUT/GET session -> {put_jwt}/{get_jwt}; /v2/token Basic name:jwt -> \
+                 {v2_basic}, Bearer -> {v2_bearer}; /v2/ probe Bearer/Basic -> \
+                 {probe}/{probe_basic}; manifest pull Bearer/Basic -> {pull}/{pull_basic}; \
+                 Conan authenticate -> {conan}"
+            ));
+            for (what, status) in [
+                ("Maven PUT with the session", put_jwt),
+                ("Maven GET with the session", get_jwt),
+                ("/v2/token Basic name:session", v2_basic),
+                ("/v2/token Bearer session", v2_bearer),
+                ("/v2/ probe Bearer session", probe),
+                ("/v2/ probe Basic name:session", probe_basic),
+                ("OCI pull Bearer session", pull),
+                ("OCI pull Basic name:session", pull_basic),
+                ("Conan authenticate with the session", conan),
+            ] {
+                if status != StatusCode::UNAUTHORIZED {
+                    problems.push(format!("{what}: {status}, want 401"));
+                }
+            }
+            for body in [&v2_basic_body, &v2_bearer_body] {
+                if body.contains("\"token\"") {
+                    problems.push(format!("/v2/token issued a token: {body}"));
+                }
+            }
+
+            // The management API's optional-auth routes: 428, as on the
+            // routes behind `auth_middleware`.
+            let rest = format!(
+                "/api/v1/repositories/{}/artifacts/com/x/1.0/x-1.0.pom",
+                rig.maven_key
+            );
+            let password = basic_pair(&rig.name, PASSWORD);
+            let (rest_pw, _) = rig
+                .send(Method::PUT, &rest, password.clone(), "<project/>")
+                .await;
+            let (rest_jwt, _) = rig
+                .send(Method::PUT, &rest, bearer.clone(), "<project/>")
+                .await;
+            // Its own path: the API token's write is stored, and the check
+            // below counts only what the refused writes would have stored.
+            let (rest_token, _) = rig
+                .send(
+                    Method::PUT,
+                    &format!(
+                        "/api/v1/repositories/{}/artifacts/com/x/1.0/x-token.pom",
+                        rig.maven_key
+                    ),
+                    format!("Bearer {api_token}"),
+                    "<project/>",
+                )
+                .await;
+            lines.push(format!(
+                "REST PUT password/session/API token -> {rest_pw}/{rest_jwt}/{rest_token}"
+            ));
+            for (what, status) in [
+                ("REST PUT with the password", rest_pw),
+                ("REST PUT with the session", rest_jwt),
+            ] {
+                if status != StatusCode::PRECONDITION_REQUIRED {
+                    problems.push(format!("{what}: {status}, want 428"));
+                }
+            }
+            // The API token is the way in, here as on the format routes.
+            if !rest_token.is_success() {
+                problems.push(format!(
+                    "REST PUT with the API token: {rest_token}, want 2xx"
+                ));
+            }
+            for uri in [
+                "/api/v1/repositories".to_string(),
+                format!("/api/v1/repositories/{}", rig.maven_key),
+                "/api/v1/packages".to_string(),
+                "/api/v1/search/quick?q=x".to_string(),
+                format!("/api/v1/tree?repository_key={}", rig.maven_key),
+                format!("/api/v1/artifacts/{}", Uuid::new_v4()),
+            ] {
+                for (form, auth) in [("password", &password), ("session", &bearer)] {
+                    let (status, _) = rig.send(Method::GET, &uri, auth.clone(), "").await;
+                    if status != StatusCode::PRECONDITION_REQUIRED {
+                        problems.push(format!("GET {uri} with the {form}: {status}, want 428"));
+                    }
+                }
+            }
+            // Left open: the UI's configuration read and the way out.
+            let (config, _) = rig
+                .send(Method::GET, "/api/v1/system/config", bearer.clone(), "")
+                .await;
+            if config == StatusCode::PRECONDITION_REQUIRED {
+                problems.push("GET /api/v1/system/config with the session: 428".into());
+            }
+
+            // The way in for package clients: the API token, and a JWT
+            // exchanged from it.
+            let (get_token, _) = rig
+                .send(Method::GET, &stored, basic_pair(&rig.name, &api_token), "")
+                .await;
+            let (exchanged_status, exchanged) = rig.exchange(Exchange::V2Token, &api_token).await;
+            let get_exchanged = match exchanged.as_deref() {
+                Some(t) => {
+                    rig.send(Method::GET, &stored, format!("Bearer {t}"), "")
+                        .await
+                        .0
+                }
+                None => StatusCode::UNAUTHORIZED,
+            };
+            lines.push(format!(
+                "API token GET -> {get_token}; API-token /v2/token -> {exchanged_status}, \
+                 GET with that JWT -> {get_exchanged}"
+            ));
+            if get_token != StatusCode::OK {
+                problems.push(format!("Maven GET with the API token: {get_token}"));
+            }
+            if get_exchanged != StatusCode::OK {
+                problems.push(format!(
+                    "Maven GET with the API-token-exchanged JWT: {get_exchanged}"
+                ));
+            }
+
+            // Live: once the flag is cleared the same session works.
+            sqlx::query("UPDATE users SET must_change_password = false WHERE id = $1")
+                .bind(rig.user)
+                .execute(&rig.pool)
+                .await
+                .expect("clear the flag");
+            let (get_after, _) = rig.send(Method::GET, &stored, bearer.clone(), "").await;
+            let (v2_after, _) = rig
+                .send(Method::GET, "/v2/token", basic_pair(&rig.name, &jwt), "")
+                .await;
+            let (repos_after, _) = rig
+                .send(Method::GET, "/api/v1/repositories", bearer.clone(), "")
+                .await;
+            let (probe_after, _) = rig.send(Method::GET, "/v2/", bearer.clone(), "").await;
+            let (pull_after, _) = rig.send(Method::GET, manifest, bearer.clone(), "").await;
+            let (conan_after, _) = rig
+                .send(
+                    Method::POST,
+                    &format!("/conan/{}/v2/users/authenticate", rig.conan_key),
+                    bearer.clone(),
+                    "",
+                )
+                .await;
+            lines.push(format!(
+                "flag cleared: Maven GET session -> {get_after}; /v2/token -> {v2_after}; \
+                 GET /api/v1/repositories -> {repos_after}; /v2/ probe -> {probe_after}; \
+                 manifest pull -> {pull_after}; Conan authenticate -> {conan_after}"
+            ));
+            // The OCI pull of an image that does not exist: authenticated, so
+            // anything but 401.
+            if pull_after == StatusCode::UNAUTHORIZED {
+                problems.push("OCI pull after the flag cleared: 401".into());
+            }
+            for (what, status) in [
+                (
+                    "Maven GET with the session after the flag cleared",
+                    get_after,
+                ),
+                (
+                    "/v2/token with the session after the flag cleared",
+                    v2_after,
+                ),
+                (
+                    "GET /api/v1/repositories after the flag cleared",
+                    repos_after,
+                ),
+                ("/v2/ probe after the flag cleared", probe_after),
+                ("Conan authenticate after the flag cleared", conan_after),
+            ] {
+                if status != StatusCode::OK {
+                    problems.push(format!("{what}: {status}, want 200"));
+                }
+            }
+            let stored_rows: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM artifacts \
+                 WHERE path IN ('com/example/j/1.0/j-1.0.pom', 'com/x/1.0/x-1.0.pom') \
+                 AND NOT is_deleted",
+            )
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap();
+            if stored_rows != 0 {
+                problems.push(format!("refused writes stored {stored_rows} rows"));
+            }
+            rig.cleanup().await;
+            eprintln!("[{policy:?}] {}", lines.join(" | "));
+            assert!(problems.is_empty(), "{policy:?}:\n{}", problems.join("\n"));
+        }
+
+        #[tokio::test]
+        async fn login_jwt_forced_change_is_refused_on_package_routes() {
+            login_jwt_case(Policy::PasswordChangeForced).await;
+        }
+
+        #[tokio::test]
+        async fn login_jwt_expired_password_is_refused_on_package_routes() {
+            login_jwt_case(Policy::PasswordExpired).await;
+        }
+
+        /// With guest access off, the guard in front of everything used to
+        /// answer a correct password that must change with 401
+        /// GUEST_ACCESS_DISABLED, even on `POST /api/v1/users/me/password`,
+        /// the one route that fixes it. On the management API it now reaches
+        /// the inner layer: 428, and the password change itself goes through.
+        /// The package routes still refuse the password.
+        #[tokio::test]
+        async fn guest_guard_lets_a_password_that_must_change_reach_the_428() {
+            let rig = PolicyRig::new(Policy::PasswordChangeForced)
+                .await
+                .expect("isolated database required");
+            let guest_off = state(&rig.pool, |c| {
+                c.guest_access_enabled = false;
+                c.guest_access_env_pinned = true;
+            });
+            let password = basic_pair(&rig.name, PASSWORD);
+            let (repos, repos_body) = send_with(
+                &guest_off,
+                Method::GET,
+                "/api/v1/repositories",
+                password.clone(),
+                "",
+            )
+            .await;
+            let pom = format!("/maven/{}/com/example/g/1.0/g-1.0.pom", rig.maven_key);
+            let (maven, _) = send_with(&guest_off, Method::GET, &pom, password.clone(), "").await;
+            let (anonymous, _) = send_with(
+                &guest_off,
+                Method::GET,
+                "/api/v1/repositories",
+                basic_pair(&rig.name, "not-the-password"),
+                "",
+            )
+            .await;
+            let (change, change_body) = send_with(
+                &guest_off,
+                Method::POST,
+                "/api/v1/users/me/password",
+                password.clone(),
+                r#"{"current_password":"Victim-Pa55word!","new_password":"Rotated-Pa55word!7"}"#,
+            )
+            .await;
+            let flag: bool =
+                sqlx::query_scalar("SELECT must_change_password FROM users WHERE id = $1")
+                    .bind(rig.user)
+                    .fetch_one(&rig.pool)
+                    .await
+                    .unwrap();
+            rig.cleanup().await;
+            eprintln!(
+                "guest off: GET /api/v1/repositories password -> {repos} ({repos_body}); Maven \
+                 GET password -> {maven}; wrong password -> {anonymous}; POST \
+                 /users/me/password -> {change} ({change_body}); flag after: {flag}"
+            );
+            assert_eq!(repos, StatusCode::PRECONDITION_REQUIRED, "{repos_body}");
+            assert_eq!(change, StatusCode::OK, "{change_body}");
+            assert!(!flag, "the change cleared the flag");
+            assert_eq!(maven, StatusCode::UNAUTHORIZED, "package route");
+            assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "a wrong password");
+        }
+
+        #[tokio::test]
+        async fn v2_token_password_grant_refuses_an_expired_password() {
+            exchange_case(Exchange::V2Token, Policy::PasswordExpired).await;
+        }
+
+        #[tokio::test]
+        async fn conan_authenticate_refuses_an_expired_password() {
+            exchange_case(Exchange::ConanAuthenticate, Policy::PasswordExpired).await;
+        }
+
+        #[tokio::test]
+        async fn format_routes_honour_totp_enrolment_policy() {
+            format_routes_case(Policy::EnrolmentRequired).await;
+        }
+
+        #[tokio::test]
+        async fn format_routes_honour_sso_only_local_login() {
+            format_routes_case(Policy::SsoOnly).await;
+        }
+
+        #[tokio::test]
+        async fn format_routes_refuse_a_password_that_must_change() {
+            format_routes_case(Policy::PasswordChangeForced).await;
+        }
+
+        /// An expired password (`password_expiry_days`): the management API
+        /// answers 428 and sets the flag; Maven, OCI and the other password
+        /// paths refuse the same password.
+        #[tokio::test]
+        async fn format_routes_refuse_an_expired_password() {
+            format_routes_case(Policy::PasswordExpired).await;
+        }
+
+        /// The verified-admin break-glass (#443) holds on the format routes as
+        /// at `/auth/login`: under SSO a local admin's password still works.
+        #[tokio::test]
+        async fn format_routes_keep_the_admin_break_glass_under_sso() {
+            let Some(rig) = PolicyRig::new(Policy::SsoOnly).await else {
+                return;
+            };
+            let (admin, admin_name) = seed_local_user(&rig.pool, true, false).await;
+            let (probe, _) = rig
+                .send(Method::GET, "/v2/", basic_pair(&admin_name, PASSWORD), "")
+                .await;
+            let (exchange, _) = rig
+                .send(
+                    Method::POST,
+                    &format!("/conan/{}/v2/users/authenticate", rig.conan_key),
+                    basic_pair(&admin_name, PASSWORD),
+                    "",
+                )
+                .await;
+            let _ = admin; // dropped with the isolated database
+            rig.cleanup().await;
+            assert_eq!(probe, StatusCode::OK, "OCI probe");
+            assert_eq!(exchange, StatusCode::OK, "Conan authenticate");
+        }
+
+        // -------------------------------------------------------------------
+        // GHSA-jfxh-j4rh-4crg / GHSA-fgc8-hm6g-q68p review round 2: the
+        // optional-auth 428 gate.
+        // -------------------------------------------------------------------
+
+        /// A request with no `Authorization` header (a download ticket or an
+        /// anonymous read).
+        async fn send_bare(state: &crate::api::SharedState, uri: &str) -> (StatusCode, String) {
+            let req = axum::http::Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) =
+                tdh::send(crate::api::routes::create_router(state.clone()), req).await;
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+
+        /// The suffix-based exemptions of `auth_middleware` (`.../password`,
+        /// `.../auth/me`, `.../auth/logout`) must not open optional-auth
+        /// routes whose path merely ends that way: an artifact path is the
+        /// caller's to choose. Only the exact recovery and configuration
+        /// paths stay open.
+        #[tokio::test]
+        async fn optional_gate_exempts_only_exact_paths() {
+            let rig = PolicyRig::new(Policy::PasswordChangeForced)
+                .await
+                .expect("isolated database required");
+            let (_, jwt, _) = login(&rig).await;
+            assert!(!jwt.is_empty(), "control: a session JWT");
+            let bearer = format!("Bearer {jwt}");
+            let password = basic_pair(&rig.name, PASSWORD);
+            let base = format!("/api/v1/repositories/{}/artifacts", rig.maven_key);
+            let mut problems = Vec::new();
+            let mut lines = Vec::new();
+            for (method, uri) in [
+                (Method::PUT, format!("{base}/com/x/1.0/password")),
+                (Method::GET, format!("{base}/com/x/1.0/password")),
+                (Method::DELETE, format!("{base}/com/x/1.0/password")),
+                (Method::GET, format!("{base}/auth/me")),
+                (Method::GET, format!("{base}/auth/logout")),
+            ] {
+                for (form, auth) in [("password", &password), ("session", &bearer)] {
+                    let body = if method == Method::PUT {
+                        "<project/>"
+                    } else {
+                        ""
+                    };
+                    let (status, _) = rig.send(method.clone(), &uri, auth.clone(), body).await;
+                    lines.push(format!("{method} {uri} {form} -> {status}"));
+                    if status != StatusCode::PRECONDITION_REQUIRED {
+                        problems.push(format!(
+                            "{method} {uri} with the {form}: {status}, want 428"
+                        ));
+                    }
+                }
+            }
+            for uri in ["/api/v1/system/config", "/api/v1/system/quota"] {
+                let (status, _) = rig.send(Method::GET, uri, bearer.clone(), "").await;
+                lines.push(format!("GET {uri} session -> {status}"));
+                if status == StatusCode::PRECONDITION_REQUIRED {
+                    problems.push(format!("GET {uri} with the session: 428, want it open"));
+                }
+            }
+            let stored: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM artifacts WHERE path LIKE '%password' AND NOT is_deleted",
+            )
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap();
+            if stored != 0 {
+                problems.push(format!("a refused write stored {stored} rows"));
+            }
+            rig.cleanup().await;
+            eprintln!("{}", lines.join(" | "));
+            assert!(problems.is_empty(), "{}", problems.join("\n"));
+        }
+
+        /// A flagged administrator's session on `/api/v1/system/config` gets
+        /// the anonymous view: the route stays open so the web UI can render
+        /// the password-change screen, but not the security-posture fields
+        /// only an administrator sees. Live: once the flag is cleared the
+        /// same session gets the administrator's view.
+        #[tokio::test]
+        async fn flagged_admin_reads_system_config_as_anonymous() {
+            let rig = PolicyRig::new(Policy::PasswordChangeForced)
+                .await
+                .expect("isolated database required");
+            let (admin, admin_name) = seed_local_user(&rig.pool, true, false).await;
+            sqlx::query("UPDATE users SET must_change_password = true WHERE id = $1")
+                .bind(admin)
+                .execute(&rig.pool)
+                .await
+                .unwrap();
+            let req = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"username": admin_name, "password": PASSWORD}).to_string(),
+                ))
+                .unwrap();
+            let (_, body) =
+                tdh::send(crate::api::routes::create_router(rig.state.clone()), req).await;
+            let jwt = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default()
+                ["access_token"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            assert!(!jwt.is_empty(), "control: a session JWT");
+            let read = || async {
+                let (status, body) = rig
+                    .send(
+                        Method::GET,
+                        "/api/v1/system/config",
+                        format!("Bearer {jwt}"),
+                        "",
+                    )
+                    .await;
+                let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                (status, json["auth"]["admin_break_glass_enabled"].clone())
+            };
+            let (anon_status, anon_body) = send_bare(&rig.state, "/api/v1/system/config").await;
+            let anon: serde_json::Value = serde_json::from_str(&anon_body).unwrap_or_default();
+            let (flagged_status, flagged) = read().await;
+            sqlx::query("UPDATE users SET must_change_password = false WHERE id = $1")
+                .bind(admin)
+                .execute(&rig.pool)
+                .await
+                .unwrap();
+            let (cleared_status, cleared) = read().await;
+            rig.cleanup().await;
+            eprintln!(
+                "system/config auth.admin_break_glass_enabled: anonymous {anon_status} -> {}; \
+                 flagged admin session {flagged_status} -> {flagged}; after the flag cleared \
+                 {cleared_status} -> {cleared}",
+                anon["auth"]["admin_break_glass_enabled"]
+            );
+            assert_eq!(flagged_status, StatusCode::OK);
+            assert!(
+                flagged.is_null(),
+                "a flagged admin gets the anonymous view: {flagged}"
+            );
+            assert!(
+                !cleared.is_null(),
+                "control: the same session after the flag cleared is an admin: {cleared}"
+            );
+        }
+
+        /// API tokens, and JWTs exchanged from them, pass the optional-auth
+        /// gate as they pass the format routes: the token is the way in for
+        /// an account that must change its password. The session still gets
+        /// 428 (control).
+        #[tokio::test]
+        async fn optional_gate_lets_api_tokens_and_scoped_jwts_through() {
+            let rig = PolicyRig::new(Policy::PasswordChangeForced)
+                .await
+                .expect("isolated database required");
+            let api_token = rig.api_token().await;
+            let (_, jwt, _) = login(&rig).await;
+            let token = format!("Bearer {api_token}");
+            let (_, exchanged) = rig.exchange(Exchange::V2Token, &api_token).await;
+            let exchanged = format!("Bearer {}", exchanged.expect("API-token /v2/token JWT"));
+            let rest = format!(
+                "/api/v1/repositories/{}/artifacts/com/t/1.0/t-1.0.pom",
+                rig.maven_key
+            );
+            let (put, put_body) = rig
+                .send(Method::PUT, &rest, token.clone(), "<project/>")
+                .await;
+            let (list, _) = rig
+                .send(Method::GET, "/api/v1/repositories", token.clone(), "")
+                .await;
+            let (search, _) = rig
+                .send(Method::GET, "/api/v1/search/quick?q=t", token.clone(), "")
+                .await;
+            let (list_exchanged, _) = rig
+                .send(Method::GET, "/api/v1/repositories", exchanged.clone(), "")
+                .await;
+            let (list_session, _) = rig
+                .send(
+                    Method::GET,
+                    "/api/v1/repositories",
+                    format!("Bearer {jwt}"),
+                    "",
+                )
+                .await;
+            rig.cleanup().await;
+            eprintln!(
+                "flagged account: API token REST PUT -> {put}, list -> {list}, search -> \
+                 {search}; API-token-exchanged JWT list -> {list_exchanged}; session list -> \
+                 {list_session}"
+            );
+            assert!(put.is_success(), "API token REST PUT: {put} {put_body}");
+            assert_eq!(list, StatusCode::OK, "API token list");
+            assert_eq!(search, StatusCode::OK, "API token search");
+            assert_eq!(list_exchanged, StatusCode::OK, "exchanged JWT list");
+            assert_eq!(
+                list_session,
+                StatusCode::PRECONDITION_REQUIRED,
+                "control: the session is gated"
+            );
+        }
+
+        /// The optional-auth gate's decisions, and its failure mode: a failed
+        /// read of the flag is a retryable 503, never an open gate (it used to
+        /// read the flag fail-open, through `principal_must_change_password`).
+        #[tokio::test]
+        async fn optional_rotation_gate_decides_and_fails_closed() {
+            use super::super::{optional_rotation_gate, OptionalRotationGate};
+            // Nothing listens on port 1: every query fails at once.
+            let dead = sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(std::time::Duration::from_millis(300))
+                .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+                .expect("lazy pool");
+            let password = tdh::make_auth(Uuid::new_v4(), "gate-user");
+            let mut token = password.clone();
+            token.is_api_token = true;
+            let mut scoped = password.clone();
+            scoped.iat_ms = Some(1);
+            scoped.scopes = Some(vec!["read:artifacts".into()]);
+            let mut session = password.clone();
+            session.iat_ms = Some(1);
+            let status = |g: OptionalRotationGate| match g {
+                OptionalRotationGate::Pass => "pass".to_string(),
+                OptionalRotationGate::Anonymous => "anonymous".to_string(),
+                OptionalRotationGate::Refuse(r) => r.status().as_u16().to_string(),
+            };
+            let repos = "/api/v1/repositories";
+            let cases = [
+                ("password, read fails", &password, None, repos, "503"),
+                ("session, flagged", &session, Some(true), repos, "428"),
+                ("session, not flagged", &session, Some(false), repos, "pass"),
+                ("API token, read fails", &token, None, repos, "pass"),
+                ("scoped JWT, flagged", &scoped, Some(true), repos, "pass"),
+                (
+                    "session, flagged, artifact .../password",
+                    &session,
+                    Some(true),
+                    "/api/v1/repositories/k/artifacts/a/password",
+                    "428",
+                ),
+                (
+                    "session, flagged, system/config",
+                    &session,
+                    Some(true),
+                    "/api/v1/system/config/",
+                    "anonymous",
+                ),
+                (
+                    "password, read fails, system/quota",
+                    &password,
+                    None,
+                    "/api/v1/system/quota",
+                    "pass",
+                ),
+                (
+                    "session, flagged, auth/logout",
+                    &session,
+                    Some(true),
+                    "/api/v1/auth/logout",
+                    "pass",
+                ),
+            ];
+            let mut wrong = Vec::new();
+            for (what, ext, live, path, want) in cases {
+                let got = status(optional_rotation_gate(&dead, ext, live, path).await);
+                eprintln!("{what} -> {got}");
+                if got != want {
+                    wrong.push(format!("{what}: {got}, want {want}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        /// A download ticket is not gated: it was minted for one read of one
+        /// path, by a session that could mint it.
+        #[tokio::test]
+        async fn optional_gate_does_not_gate_a_download_ticket() {
+            let rig = PolicyRig::new(Policy::PasswordChangeForced)
+                .await
+                .expect("isolated database required");
+            let api_token = rig.api_token().await;
+            let (put, _) = rig
+                .send(
+                    Method::PUT,
+                    &format!("/maven/{}/com/example/k/1.0/k-1.0.pom", rig.maven_key),
+                    basic_pair(&rig.name, &api_token),
+                    "<project/>",
+                )
+                .await;
+            assert!(put.is_success(), "control: stored {put}");
+            let path = format!(
+                "/api/v1/repositories/{}/artifacts/com/example/k/1.0/k-1.0.pom",
+                rig.maven_key
+            );
+            let ticket =
+                crate::services::auth_config_service::AuthConfigService::create_download_ticket(
+                    &rig.pool,
+                    rig.user,
+                    &crate::models::access_scope::AccessScope::Admin,
+                    "download",
+                    Some(path.as_str()),
+                )
+                .await
+                .expect("ticket");
+            let (with_ticket, body) =
+                send_bare(&rig.state, &format!("{path}?ticket={ticket}")).await;
+            let (session_status, _) = {
+                let (_, jwt, _) = login(&rig).await;
+                rig.send(Method::GET, &path, format!("Bearer {jwt}"), "")
+                    .await
+            };
+            rig.cleanup().await;
+            eprintln!(
+                "flagged account: ticket GET {path} -> {with_ticket}; session GET -> \
+                 {session_status}"
+            );
+            assert_eq!(with_ticket, StatusCode::OK, "{body}");
+            assert_eq!(
+                session_status,
+                StatusCode::PRECONDITION_REQUIRED,
+                "control: the session is gated"
+            );
+        }
     }
 }
 
@@ -14711,5 +17883,243 @@ mod mint_repo_ceiling_laws {
         for requested in [None, Some(&universe()[..1])] {
             assert!(mint(&AccessScope::Restricted(Vec::new()), requested).is_none());
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GHSA-462q-22qv-6crj: a download ticket is not exchanged for an access token
+// on any credential-exchange route. Every request goes through
+// `create_router`, so the real middleware stack and handlers run.
+// ---------------------------------------------------------------------------
+#[allow(clippy::disallowed_methods)]
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod exchange_refuses_download_tickets {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::models::user::User;
+    use crate::services::auth_service::AuthService;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use sqlx::PgPool;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    /// A non-admin user with a session, and a public local Conan repository.
+    struct Fx {
+        pool: PgPool,
+        state: crate::api::SharedState,
+        auth: AuthService,
+        user: User,
+        session: String,
+        repo_id: Uuid,
+        repo_key: String,
+    }
+
+    impl Fx {
+        async fn new(pool: &PgPool) -> Self {
+            let (user_id, _name) = tdh::create_user(pool).await;
+            let (repo_id, repo_key, dir) = tdh::create_repo(pool, "local", "conan").await;
+            tdh::publish_repo(pool, repo_id).await;
+            let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+            let auth = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
+            let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(pool)
+                .await
+                .expect("load user");
+            let session = auth.generate_tokens(&user).expect("session").access_token;
+            Self {
+                pool: pool.clone(),
+                state,
+                auth,
+                user,
+                session,
+                repo_id,
+                repo_key,
+            }
+        }
+
+        async fn send(&self, req: Request<Body>) -> (StatusCode, String) {
+            let (status, body) =
+                tdh::send(crate::api::routes::create_router(self.state.clone()), req).await;
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+
+        /// An unbound download ticket (`POST /api/v1/auth/ticket` with no
+        /// `resource_path`), minted by the user's session.
+        async fn ticket(&self) -> String {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/ticket")
+                .header("Authorization", format!("Bearer {}", self.session))
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"purpose":"exchange-test"}"#))
+                .unwrap();
+            let (status, body) = self.send(req).await;
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            v.get("ticket")
+                .and_then(|t| t.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| panic!("ticket mint: {status} {body}"))
+        }
+
+        /// Whether `token` is an access JWT for this user.
+        fn is_user_jwt(&self, token: &str) -> bool {
+            self.auth
+                .validate_access_token(token)
+                .is_ok_and(|c| c.sub == self.user.id)
+        }
+
+        /// API tokens of this user named `name`.
+        async fn api_tokens_named(&self, name: &str) -> i64 {
+            sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1 AND name = $2")
+                .bind(self.user.id)
+                .bind(name)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap()
+        }
+
+        async fn cleanup(&self) {
+            let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+                .bind(self.user.id)
+                .execute(&self.pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM download_tickets WHERE user_id = $1")
+                .bind(self.user.id)
+                .execute(&self.pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(self.repo_id)
+                .execute(&self.pool)
+                .await;
+            tdh::cleanup_user(&self.pool, self.user.id).await;
+        }
+    }
+
+    /// The access tokens in a `/v2/token` JSON answer.
+    fn v2_tokens(body: &str) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        ["token", "access_token", "refresh_token"]
+            .iter()
+            .filter_map(|k| v.get(k).and_then(|t| t.as_str()).map(String::from))
+            .collect()
+    }
+
+    /// Conan `users/authenticate` with only `?ticket=` answers 401 and
+    /// issues no token, so nothing is left to mint an API token with.
+    #[tokio::test]
+    async fn conan_authenticate_refuses_a_download_ticket() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+
+        // Control: the same ticket shape is refused on the API-token mint.
+        let t1 = fx.ticket().await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/auth/tokens?ticket={t1}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                r#"{"name":"ticket-direct","scopes":["read:artifacts"]}"#,
+            ))
+            .unwrap();
+        let (direct_status, _) = fx.send(req).await;
+
+        let t2 = fx.ticket().await;
+        let req = Request::builder()
+            .uri(format!(
+                "/conan/{}/v2/users/authenticate?ticket={t2}",
+                fx.repo_key
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = fx.send(req).await;
+        let jwt = body.trim().to_string();
+        let issued = status == StatusCode::OK && fx.is_user_jwt(&jwt);
+        let (mint_status, _) = if issued {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/tokens")
+                .header("Authorization", format!("Bearer {jwt}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"name":"from-ticket","scopes":["read:artifacts"]}"#,
+                ))
+                .unwrap();
+            fx.send(req).await
+        } else {
+            (StatusCode::UNAUTHORIZED, String::new())
+        };
+        let minted = fx.api_tokens_named("from-ticket").await;
+        fx.cleanup().await;
+
+        assert_eq!(
+            direct_status,
+            StatusCode::UNAUTHORIZED,
+            "control: a ticket cannot mint an API token directly"
+        );
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "users/authenticate must refuse a download ticket (issued a token: {issued}; \
+             POST /api/v1/auth/tokens with it -> {mint_status}, rows: {minted})"
+        );
+        assert_eq!(minted, 0);
+    }
+
+    /// Docker `/v2/token` does not read `?ticket=`: with no other credential
+    /// the answer carries no access token for the ticket's owner.
+    #[tokio::test]
+    async fn v2_token_does_not_exchange_a_download_ticket() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let t = fx.ticket().await;
+        let req = Request::builder()
+            .uri(format!("/v2/token?offline_token=true&ticket={t}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = fx.send(req).await;
+        fx.cleanup().await;
+
+        let user_tokens: Vec<_> = v2_tokens(&body)
+            .into_iter()
+            .filter(|t| fx.is_user_jwt(t))
+            .collect();
+        assert!(
+            user_tokens.is_empty(),
+            "/v2/token?ticket= must not issue a token for the ticket's owner ({status})"
+        );
+    }
+
+    /// The OCI refresh grant only accepts a registry refresh token: a ticket
+    /// presented as the `refresh_token` is refused.
+    #[tokio::test]
+    async fn oci_refresh_grant_refuses_a_download_ticket() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let t = fx.ticket().await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v2/token?ticket={t}"))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "grant_type=refresh_token&refresh_token={t}"
+            )))
+            .unwrap();
+        let (status, body) = fx.send(req).await;
+        fx.cleanup().await;
+
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "a ticket is not a refresh token: {body}"
+        );
+        assert!(v2_tokens(&body).iter().all(|t| !fx.is_user_jwt(t)));
     }
 }
