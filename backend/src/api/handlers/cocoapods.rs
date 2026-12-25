@@ -221,7 +221,7 @@ async fn cdn_all_pods_versions(
           AND left(md5(name), 3) = $2
           AND (
             quarantine_status IS NULL
-            OR quarantine_status NOT IN ('quarantined', 'rejected')
+            OR quarantine_status IN ('released', 'clean', 'unscanned', 'flagged')
             OR (
               quarantine_status = 'quarantined'
               AND quarantine_until IS NOT NULL
@@ -736,10 +736,11 @@ async fn push_pod(
     .fetch_one(&mut *tx)
     .await
     .map_err(crate::api::handlers::db_err)?;
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
+        .await
+        .map_err(axum::response::IntoResponse::into_response)?;
     tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),

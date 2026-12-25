@@ -507,7 +507,7 @@ fn parse_optional_repo_key(value: Option<&str>) -> Option<String> {
 /// `false`. Used for safety-critical opt-ins like blob GC where the
 /// default MUST be off and only an explicit, recognized affirmative
 /// enables it. Pure so the truth table is unit-testable without env.
-fn parse_opt_in_flag(value: Option<&str>) -> bool {
+pub(crate) fn parse_opt_in_flag(value: Option<&str>) -> bool {
     matches!(
         value.map(|v| v.trim().to_lowercase()).as_deref(),
         Some("true" | "1")
@@ -1746,7 +1746,31 @@ pub struct Config {
     /// Env var: `RATE_LIMIT_ENABLED` (opt-out). Default: `true` (enabled).
     pub rate_limit_enabled: bool,
     pub rate_limit_auth_per_window: u32,
+    /// Per-IP requests per `rate_limit_window_secs` on the public SSO routes
+    /// (`/api/v1/auth/sso/*`: provider list, OIDC and SAML login and
+    /// callback, `/exchange`, `/complete`). A bucket of its own, so SSO
+    /// sign-ins never spend the `/auth/refresh` budget. One browser sign-in
+    /// costs about 4 or 5 requests; behind a NAT, or a proxy without
+    /// `RATE_LIMIT_TRUSTED_PROXY_CIDRS`, every user shares one address.
+    /// Env var: `RATE_LIMIT_SSO_PER_MIN`. Default: `RATE_LIMIT_AUTH_PER_MIN`
+    /// (120).
+    pub rate_limit_sso_per_window: u32,
     pub rate_limit_api_per_window: u32,
+    /// Per-principal request cap for native package-format routes and the OCI
+    /// registry, keyed by the authenticated user or API token owner. Anonymous
+    /// callers are covered by [`Self::rate_limit_registry_per_ip_per_window`]
+    /// instead. Deliberately generous by default so build fleets and CI caches
+    /// keep working; tune it to bound one token's request rate. Env var:
+    /// `RATE_LIMIT_REGISTRY_PER_MIN`. Default: 100000.
+    pub rate_limit_registry_per_window: u32,
+    /// Per-client-IP request cap for native package-format routes and the OCI
+    /// registry. Anonymous callers are always charged against this bucket.
+    /// Authenticated callers are charged against it only when
+    /// `RATE_LIMIT_TRUSTED_PROXY_CIDRS` is configured, so a shared ingress or
+    /// NAT without trusted proxy attribution does not collapse every caller
+    /// into one IP bucket. Env var: `RATE_LIMIT_REGISTRY_PER_IP_PER_MIN`.
+    /// Default: 50000.
+    pub rate_limit_registry_per_ip_per_window: u32,
     pub rate_limit_search_per_window: u32,
     /// Per-IP requests-per-window cap on endpoints that mint presigned
     /// download URLs. Stricter than the API bucket because the presign
@@ -1872,10 +1896,14 @@ pub struct Config {
 
     /// Number of consecutive failed login attempts before a local account is
     /// locked. Set to 0 to disable account lockout. Default: 5.
+    ///
+    /// Also the number of consecutive wrong two-factor codes after which an
+    /// account's second factor is refused (GHSA-xr4h-42j7-f7g9). That budget
+    /// stays on at 0, with 5 codes, see `AuthService::totp_failure_threshold`.
     pub account_lockout_threshold: u32,
 
     /// Duration in minutes that a locked account remains locked before the
-    /// user can try again. Default: 30.
+    /// user can try again. Default: 30. The second-factor lock lasts as long.
     pub account_lockout_duration_minutes: i64,
 
     /// When true, newly uploaded artifacts are held in quarantine until
@@ -1953,6 +1981,12 @@ pub struct Config {
     /// Default: true. Set `DOWNLOAD_VERIFY_CHECKSUMS=false` to skip the
     /// per-download hash (integrity is then the client's responsibility).
     pub download_verify_checksums: bool,
+
+    /// Interval between presigned OCI blob background integrity checks
+    /// (#5217), in seconds. A presigned redirect cannot verify bytes inline,
+    /// so a Remote blob is hashed in the background at most once per interval
+    /// and repaired from upstream on mismatch. Default: 86400 (24h).
+    pub oci_presign_repair_check_interval_secs: u64,
 
     /// Interval between scheduled storage scrub passes (#3910), in seconds.
     /// `0` (default) disables the scheduled scrub; the admin endpoint
@@ -2262,7 +2296,10 @@ redacted_debug!(Config {
     show scan_worker_enabled,
     show rate_limit_enabled,
     show rate_limit_auth_per_window,
+    show rate_limit_sso_per_window,
     show rate_limit_api_per_window,
+    show rate_limit_registry_per_window,
+    show rate_limit_registry_per_ip_per_window,
     show rate_limit_search_per_window,
     show rate_limit_login_global_per_window,
     show rate_limit_login_per_window,
@@ -2292,6 +2329,7 @@ redacted_debug!(Config {
     show presigned_downloads_enabled,
     show presigned_download_expiry_secs,
     show download_verify_checksums,
+    show oci_presign_repair_check_interval_secs,
     show storage_scrub_interval_secs,
     show storage_scrub_max_objects,
     show storage_scrub_max_bytes,
@@ -2438,7 +2476,10 @@ impl Default for Config {
             upload_max_in_flight_per_principal: 64,
             rate_limit_enabled: true,
             rate_limit_auth_per_window: 120,
+            rate_limit_sso_per_window: 120,
             rate_limit_api_per_window: 10000,
+            rate_limit_registry_per_window: 100000,
+            rate_limit_registry_per_ip_per_window: 50000,
             rate_limit_search_per_window: 300,
             rate_limit_presign_per_window: 30,
             rate_limit_login_global_per_window: 8192,
@@ -2472,6 +2513,7 @@ impl Default for Config {
             presigned_downloads_enabled: false,
             presigned_download_expiry_secs: 300,
             download_verify_checksums: true,
+            oci_presign_repair_check_interval_secs: 24 * 60 * 60,
             storage_scrub_interval_secs: 0,
             storage_scrub_max_objects: 500,
             storage_scrub_max_bytes: 2 << 30,
@@ -2887,7 +2929,16 @@ impl Config {
             ),
             rate_limit_enabled: parse_opt_out_flag(env::var("RATE_LIMIT_ENABLED").ok().as_deref()),
             rate_limit_auth_per_window: env_parse("RATE_LIMIT_AUTH_PER_MIN", 120),
+            rate_limit_sso_per_window: env_parse(
+                "RATE_LIMIT_SSO_PER_MIN",
+                env_parse("RATE_LIMIT_AUTH_PER_MIN", 120),
+            ),
             rate_limit_api_per_window: env_parse("RATE_LIMIT_API_PER_MIN", 10000),
+            rate_limit_registry_per_window: env_parse("RATE_LIMIT_REGISTRY_PER_MIN", 100000),
+            rate_limit_registry_per_ip_per_window: env_parse(
+                "RATE_LIMIT_REGISTRY_PER_IP_PER_MIN",
+                50000,
+            ),
             rate_limit_search_per_window: env_parse("RATE_LIMIT_SEARCH_PER_MIN", 300),
             rate_limit_presign_per_window: env_parse("RATE_LIMIT_PRESIGN_PER_MIN", 30),
             rate_limit_login_global_per_window: env_parse(
@@ -2987,6 +3038,10 @@ impl Config {
             download_verify_checksums: !matches!(
                 env::var("DOWNLOAD_VERIFY_CHECKSUMS").as_deref(),
                 Ok("false" | "0")
+            ),
+            oci_presign_repair_check_interval_secs: env_parse(
+                "OCI_PRESIGN_REPAIR_CHECK_INTERVAL_SECS",
+                24 * 60 * 60,
             ),
             proxy_singleflight_advisory_locks_enabled: matches!(
                 env::var("PROXY_SINGLEFLIGHT_ADVISORY_LOCKS_ENABLED").as_deref(),
@@ -3758,6 +3813,26 @@ mod tests {
     }
 
     #[test]
+    fn test_config_registry_rate_limit_env_override() {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_jwt = env::var("JWT_SECRET").ok();
+        let saved_principal = env::var("RATE_LIMIT_REGISTRY_PER_MIN").ok();
+        let saved_ip = env::var("RATE_LIMIT_REGISTRY_PER_IP_PER_MIN").ok();
+        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("JWT_SECRET", STRONG_SECRET);
+        env::set_var("RATE_LIMIT_REGISTRY_PER_MIN", "17");
+        env::set_var("RATE_LIMIT_REGISTRY_PER_IP_PER_MIN", "5");
+        let config = Config::from_env().expect("config should load");
+        restore_env("DATABASE_URL", saved_db);
+        restore_env("JWT_SECRET", saved_jwt);
+        restore_env("RATE_LIMIT_REGISTRY_PER_MIN", saved_principal);
+        restore_env("RATE_LIMIT_REGISTRY_PER_IP_PER_MIN", saved_ip);
+        assert_eq!(config.rate_limit_registry_per_window, 17);
+        assert_eq!(config.rate_limit_registry_per_ip_per_window, 5);
+    }
+
+    #[test]
     fn test_config_blob_gc_disabled_by_default() {
         let _lock = ENV_MUTEX.lock().unwrap();
         let saved_db = env::var("DATABASE_URL").ok();
@@ -4414,108 +4489,198 @@ mod tests {
     /// #5130: the published container is not the only way the backend is
     /// deployed. The Linux binaries attached to a release are built from the
     /// same tree and used to keep glibc's malloc, so a tarball deployment
-    /// still had the retaining allocator. Pin the release workflows too:
-    /// `release.yml` builds the assets, and `release-cli-caches.yml` must
-    /// warm the same feature set or the tag build compiles jemalloc cold.
+    /// still had the retaining allocator. Pin `release-binaries.yml` too, it
+    /// builds the assets.
     #[test]
     fn release_binaries_build_with_jemalloc_5130() {
-        for (name, workflow) in [
-            (
-                "release.yml",
-                include_str!("../../.github/workflows/release.yml"),
-            ),
-            (
-                "release-cli-caches.yml",
-                include_str!("../../.github/workflows/release-cli-caches.yml"),
-            ),
-        ] {
-            let features: Vec<&str> = workflow
-                .lines()
-                .map(str::trim)
-                .filter(|line| line.starts_with("features:"))
-                .collect();
-            assert_eq!(
-                features
-                    .iter()
-                    .filter(|line| **line == "features: vendored-openssl,jemalloc")
-                    .count(),
-                2,
-                "{name} must build both Linux release targets with jemalloc \
-                 (#5130); found {features:?}"
-            );
-            assert_eq!(
-                features
-                    .iter()
-                    .filter(|line| **line == "features: vendored-openssl")
-                    .count(),
-                3,
-                "{name} must leave the macOS and Windows release targets on \
-                 their platform allocator (#5130); found {features:?}"
-            );
-            assert!(
-                workflow.contains("--features ${{ matrix.features }}"),
-                "{name} declares per-target features but no longer passes them \
-                 to cargo, so the Linux tarball would ship glibc malloc again \
-                 (#5130)"
-            );
-            assert!(
-                workflow.contains("JEMALLOC_SYS_WITH_LG_PAGE=16"),
-                "{name} must build the aarch64 Linux jemalloc for 64 KiB pages, \
-                 or the tarball aborts on a 64 KiB-page kernel (#5130)"
-            );
-            assert!(
-                workflow.contains("CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"),
-                "{name} must set the aarch64 C compiler for the cross-built \
-                 jemalloc (#5130)"
-            );
-        }
+        let workflow = include_str!("../../.github/workflows/release-binaries.yml");
+        let features: Vec<&str> = workflow
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("{\"name\": \"artifact-keeper-"))
+            .collect();
+        assert_eq!(
+            features
+                .iter()
+                .filter(|line| {
+                    line.contains("-unknown-linux-gnu\"")
+                        && line.contains("\"features\": \"vendored-openssl,jemalloc\"}")
+                })
+                .count(),
+            2,
+            "release-binaries.yml must build both Linux release targets with jemalloc \
+             (#5130); found {features:?}"
+        );
+        assert_eq!(
+            features
+                .iter()
+                .filter(|line| {
+                    !line.contains("linux") && line.contains("\"features\": \"vendored-openssl\"}")
+                })
+                .count(),
+            3,
+            "release-binaries.yml must leave the macOS and Windows release targets on \
+             their platform allocator (#5130); found {features:?}"
+        );
+        assert!(
+            workflow.contains("--features ${{ matrix.features }}"),
+            "release-binaries.yml declares per-target features but no longer passes them \
+             to cargo, so the Linux tarball would ship glibc malloc again \
+             (#5130)"
+        );
+        assert!(
+            workflow.contains("JEMALLOC_SYS_WITH_LG_PAGE=16"),
+            "release-binaries.yml must build the aarch64 Linux jemalloc for 64 KiB pages, \
+             or the tarball aborts on a 64 KiB-page kernel (#5130)"
+        );
+        assert!(
+            workflow.contains("CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"),
+            "release-binaries.yml must set the aarch64 C compiler for the cross-built \
+             jemalloc (#5130)"
+        );
     }
 
     /// #6218: with `codegen-units = 1` the 1.12 backend does not fit the
     /// 7 GiB macos-latest runner, which pages for most of the build and took
-    /// 145-167 min per macOS leg. Both release workflows must raise the unit
-    /// count on macOS only, with the same value, before `Cache Cargo`
-    /// (rust-cache keys on CARGO_* variables, so a mismatch makes the tag
-    /// build miss the warmed cache). Linux and Windows keep the profile's 1.
+    /// 145-167 min per macOS leg. release-binaries.yml must raise the unit count on
+    /// macOS only. Linux and Windows keep the profile's 1.
     #[test]
     fn release_macos_legs_raise_codegen_units_6218() {
         let step = "      - name: Use 16 codegen units on the 7 GiB macOS runners\n        \
                     if: runner.os == 'macOS'\n        \
                     run: echo \"CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16\" >> \"$GITHUB_ENV\"\n";
+        let workflow = include_str!("../../.github/workflows/release-binaries.yml");
+        assert!(
+            workflow.contains(step),
+            "release-binaries.yml must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 on \
+             macOS only, in the step named \"Use 16 codegen units on the 7 GiB \
+             macOS runners\" (#6218)"
+        );
+        assert_eq!(
+            workflow
+                .matches("CARGO_PROFILE_RELEASE_CODEGEN_UNITS")
+                .count(),
+            1,
+            "release-binaries.yml must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS exactly \
+             once, in the macOS-only step (#6218)"
+        );
+    }
+
+    /// Lines of a workflow that restore a build cache or route rustc
+    /// through a compiler cache (#6178), comments skipped. A setup action's
+    /// explicit `cache: false` turns its cache off, so it passes.
+    fn build_cache_lines(workflow: &str) -> Vec<&str> {
+        const MARKERS: [&str; 7] = [
+            "Swatinem/rust-cache",
+            "actions/cache",
+            "cache-from",
+            "cache-to",
+            "shared-key",
+            "sccache",
+            "RUSTC_WRAPPER",
+        ];
+        workflow
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start();
+                if t.starts_with('#') {
+                    return false;
+                }
+                let setup_cache = t.strip_prefix("cache:").is_some_and(|value| {
+                    let value = value.split('#').next().unwrap_or_default().trim();
+                    value.trim_matches(|c| c == '\'' || c == '"') != "false"
+                });
+                setup_cache
+                    || t.starts_with("cache-dependency-path:")
+                    || MARKERS.iter().any(|marker| line.contains(marker))
+            })
+            .collect()
+    }
+
+    /// #6178: release.yml restores no build cache. It used to restore a
+    /// `cli-<target>` rust-cache saved in main's scope and link it into the
+    /// binaries it signs, but any job on main, and any build script it
+    /// compiles, can write any key in that scope, and keys are
+    /// first-writer-wins. Every release build compiles from source. The ban
+    /// covers every job of release.yml and of release-binaries.yml, which
+    /// compiles for it, so a cache can't come back through another job.
+    #[test]
+    fn release_restores_no_build_cache_6178() {
         for (name, workflow) in [
             (
                 "release.yml",
                 include_str!("../../.github/workflows/release.yml"),
             ),
             (
-                "release-cli-caches.yml",
-                include_str!("../../.github/workflows/release-cli-caches.yml"),
+                "release-binaries.yml",
+                include_str!("../../.github/workflows/release-binaries.yml"),
             ),
         ] {
-            let at = workflow.find(step).unwrap_or_else(|| {
-                panic!(
-                    "{name} must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 on \
-                     macOS only, in the step named \"Use 16 codegen units on \
-                     the 7 GiB macOS runners\" (#6218)"
-                )
-            });
-            let cache = workflow
-                .find("      - name: Cache Cargo\n")
-                .unwrap_or_else(|| panic!("{name} has no `Cache Cargo` step"));
+            let found = build_cache_lines(workflow);
             assert!(
-                at < cache,
-                "{name} must set the codegen-units override before `Cache \
-                 Cargo`, or the cache key differs between the warm-up and \
-                 the tag build (#6218)"
+                found.is_empty(),
+                "{name} must not restore a build cache or use a compiler \
+                 cache: a cache in main's scope can be written by any job on \
+                 main and would be linked into the signed binaries (#6178). \
+                 Found: {found:?}"
             );
-            assert_eq!(
-                workflow
-                    .matches("CARGO_PROFILE_RELEASE_CODEGEN_UNITS")
-                    .count(),
-                1,
-                "{name} must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS exactly \
-                 once, in the macOS-only step (#6218)"
+        }
+    }
+
+    /// #6763: the #6178 check also catches a compiler cache (sccache through
+    /// `RUSTC_WRAPPER`), and lets a setup action's `cache: false` through.
+    #[test]
+    fn release_restores_no_build_cache_markers_6763() {
+        for line in [
+            "      - uses: mozilla-actions/sccache-action@abc",
+            "      RUSTC_WRAPPER: sccache",
+            "          CARGO_BUILD_RUSTC_WRAPPER: /usr/bin/ccache",
+            "          cache: true",
+            "          cache: npm",
+            "          cache-dependency-path: go.sum",
+            "      - uses: actions/cache/restore@abc",
+        ] {
+            assert_eq!(build_cache_lines(line), [line], "missed: {line}");
+        }
+        for line in [
+            "          cache: false",
+            "          cache: 'false'",
+            "          cache: \"false\" # off on purpose",
+            "      # RUSTC_WRAPPER: sccache",
+        ] {
+            assert!(build_cache_lines(line).is_empty(), "flagged: {line}");
+        }
+    }
+
+    /// #6765: a `docker login` run script takes the token and the actor from
+    /// step `env:`, never from `${{ }}`. Expanding them writes the secret into
+    /// the rendered script and puts `github.actor` into shell text (zizmor
+    /// `template-injection`).
+    #[test]
+    fn docker_login_steps_take_no_template_expressions_6765() {
+        for (name, workflow) in [
+            ("ci.yml", include_str!("../../.github/workflows/ci.yml")),
+            (
+                "scheduled-tests.yml",
+                include_str!("../../.github/workflows/scheduled-tests.yml"),
+            ),
+        ] {
+            let logins: Vec<&str> = workflow
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .filter(|line| line.contains("docker login"))
+                .collect();
+            assert!(
+                !logins.is_empty(),
+                "{name} has no `docker login` line, this test lost its subject"
             );
+            for line in logins {
+                assert!(
+                    !line.contains("${{"),
+                    "{name} expands an expression into a docker login script, \
+                     pass it through env (#6765): {line}"
+                );
+            }
         }
     }
 

@@ -2581,7 +2581,9 @@ pub struct PackagesBackfillResponse {
 ///
 /// Deliberately synchronous and simple: it walks live artifact rows in pages
 /// and upserts as it goes. Requires admin privileges. An optional
-/// `repository_key` scopes the walk to one repository.
+/// `repository_key` scopes the walk to one repository. Naming a hosted generic
+/// repository repairs artifact and catalog coordinates for confirmed legacy
+/// chunked uploads; an unscoped walk skips generic repositories.
 #[utoipa::path(
     post,
     path = "/packages/backfill",
@@ -4650,10 +4652,11 @@ mod tests {
     /// Instead the handler's own queries ([`collect_system_stats`]) run
     /// inside one REPEATABLE READ transaction. Every statement in it reads
     /// the same snapshot, so rows other tests commit meanwhile are invisible,
-    /// while this transaction's own inserts (and the migration-182 trigger
-    /// writes they cause to `repository_usage_ledger`) are visible. The
-    /// deltas are therefore exact, and nothing is committed: the rollback is
-    /// the cleanup.
+    /// while this transaction's own inserts are visible. The migration-182
+    /// trigger charges are queued and applied at COMMIT since #5084, so the
+    /// helper flushes them explicitly with `SET CONSTRAINTS ALL IMMEDIATE`
+    /// before reading the ledger. The deltas are therefore exact, and nothing
+    /// is committed: the rollback is the cleanup.
     ///
     /// Two things are checked in that snapshot:
     ///  - the per-repository accounting the global figures are built from
@@ -4796,6 +4799,13 @@ mod tests {
         .bind(repo_id)
         .execute(&mut *tx)
         .await?;
+
+        // #5084: row-trigger deltas are queued and applied at COMMIT. Flush
+        // them now so the two same-snapshot reads below observe the ledger
+        // charge without leaving the REPEATABLE READ transaction.
+        sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+            .execute(&mut *tx)
+            .await?;
 
         let after = collect_system_stats(&mut tx)
             .await

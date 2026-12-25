@@ -3643,11 +3643,13 @@ async fn store_rpm(
         write_rpm_metadata_in_tx(&mut tx, id, &rpm_metadata)
             .await
             .map_err(|e| proxy_helpers::internal_error("Database", e))?;
+        // As `proxy_helpers::insert_artifact` does: the hold commits with the row.
+        crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, id)
+            .await
+            .map_err(IntoResponse::into_response)?;
         tx.commit()
             .await
             .map_err(|e| proxy_helpers::internal_error("Database", e))?;
-        // As `proxy_helpers::insert_artifact` does once its row commits.
-        crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, id).await;
         // #4166: the ArtifactService branch above scans via finalize_upload;
         // this direct insert has to trigger scan-on-upload itself.
         crate::services::scanner_service::trigger_scan_on_upload(
@@ -9474,5 +9476,50 @@ mod serve_key_4365_tests {
             assert_eq!(key.scannable, scannable, "{path}");
             assert_eq!(key.cache_key, path, "{path}");
         }
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod age_policy_index_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    const HELD: StatusCode = StatusCode::CONFLICT;
+    const OK: StatusCode = StatusCode::OK;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream dates `repomd.xml` and the files it lists at its last
+    /// sync, so on main they were held. The young package stays held.
+    #[tokio::test]
+    async fn age_policy_serves_the_repodata_and_holds_the_young_package_7237() {
+        const PRIMARY: &str =
+            "repodata/1088b5f8df0560179cb4f6e0802d468ab9d11e650057b03e54de1f2e98c499c0-primary.xml.gz";
+        tdh::assert_age_policy_statuses(
+            "rpm",
+            super::router,
+            vec![
+                file("repodata/repomd.xml", b"<repomd/>", true),
+                file(PRIMARY, br#"<metadata packages="0"/>"#, true),
+                file("el9/x86_64/repodata/repomd.xml", b"<repomd/>", true),
+                file("Packages/old-1.0-1.x86_64.rpm", b"old rpm", false),
+                file("Packages/young-2.0-1.x86_64.rpm", b"young rpm", true),
+            ],
+            &[
+                ("Packages/old-1.0-1.x86_64.rpm", OK),
+                ("Packages/young-2.0-1.x86_64.rpm", HELD),
+                ("repodata/repomd.xml", OK),
+                (PRIMARY, OK),
+                ("el9/x86_64/repodata/repomd.xml", OK),
+            ],
+        )
+        .await;
     }
 }

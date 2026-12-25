@@ -12,12 +12,10 @@ use uuid::Uuid;
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::Result;
-use crate::services::audit_service::{
-    api_token_audit_entry, api_token_mint_audit_entry, audit_fire_and_forget, AuditAction,
-};
+use crate::services::audit_service::{api_token_mint_audit_entry, audit_fire_and_forget};
 use crate::services::auth_service::AuthService;
 
-use super::users::{ApiTokenCreatedResponse, ApiTokenListResponse, ApiTokenResponse};
+use super::users::{ApiTokenCreatedResponse, ApiTokenListResponse};
 
 /// Create profile routes
 pub fn router() -> Router<SharedState> {
@@ -45,32 +43,7 @@ async fn list_access_tokens(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
 ) -> Result<Json<ApiTokenListResponse>> {
-    let tokens = sqlx::query!(
-        r#"
-        SELECT id, name, token_prefix, scopes, expires_at, last_used_at, created_at
-        FROM api_tokens
-        WHERE user_id = $1 AND revoked_at IS NULL
-        ORDER BY created_at DESC
-        "#,
-        auth.user_id
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
-
-    let items = tokens
-        .into_iter()
-        .map(|t| ApiTokenResponse {
-            id: t.id,
-            name: t.name,
-            token_prefix: t.token_prefix,
-            scopes: t.scopes,
-            expires_at: t.expires_at,
-            last_used_at: t.last_used_at,
-            created_at: t.created_at,
-        })
-        .collect();
-
+    let items = super::users::list_api_token_responses(&state.db, auth.user_id).await?;
     Ok(Json(ApiTokenListResponse { items }))
 }
 
@@ -78,6 +51,7 @@ async fn list_access_tokens(
 async fn create_access_token(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
+    headers: axum::http::HeaderMap,
     // 400, not axum's 422, for a refused unknown field (#4226).
     crate::api::extractors::Json(payload): crate::api::extractors::Json<CreateAccessTokenRequest>,
 ) -> Result<Json<ApiTokenCreatedResponse>> {
@@ -113,12 +87,17 @@ async fn create_access_token(
     let inherited = auth.mint_repo_ceiling(false)?;
 
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+    // The new token expires no later than the credential minting it, and is
+    // revoked with it (GHSA-756c-4f93-5cmr).
+    let presenter =
+        crate::api::middleware::auth::mint_presenter(&auth_service, &headers, &auth).await?;
     let minted = auth_service
         .generate_api_token_with_policy(
             auth.user_id,
             &payload.name,
             scopes,
             payload.expires_in_days,
+            presenter,
         )
         .await?;
     if let Some(ids) = inherited {
@@ -159,21 +138,13 @@ async fn revoke_access_token(
     Path(token_id): Path<Uuid>,
 ) -> Result<()> {
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+    // The root's API_TOKEN_REVOKED row is written by the call that revokes
+    // it, before the cascade, so a cascade error and the retry it invites
+    // cannot lose it; a repeat DELETE only finishes the cascade
+    // (GHSA-756c-4f93-5cmr).
     auth_service
-        .revoke_api_token(token_id, auth.user_id)
+        .revoke_api_token_as(token_id, auth.user_id, auth.user_id, Some("profile"))
         .await?;
-
-    audit_fire_and_forget(
-        state.db.clone(),
-        api_token_audit_entry(
-            AuditAction::ApiTokenRevoked,
-            auth.user_id,
-            token_id,
-            None,
-            "profile",
-        ),
-    )
-    .await;
 
     Ok(())
 }
@@ -182,6 +153,7 @@ async fn revoke_access_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::handlers::users::ApiTokenResponse;
     use crate::api::middleware::auth::AuthExtension;
 
     // ── CreateAccessTokenRequest deserialization tests ───────────────
@@ -338,6 +310,8 @@ mod tests {
             expires_at: Some(now + chrono::Duration::days(30)),
             last_used_at: Some(now),
             created_at: now,
+            repo_selector: None,
+            repository_ids: vec![],
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["name"], "deploy-key");
@@ -410,6 +384,39 @@ mod audit_db_tests {
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
     use serde_json::json;
+
+    /// GHSA-cq62-w9h8-9q63: a token's scopes are its ceiling, so an explicit
+    /// empty list (a token that could do nothing past anonymous) is refused
+    /// with a 400 and nothing is stored.
+    #[tokio::test]
+    async fn profile_token_mint_refuses_an_empty_scope_list() {
+        let Some((pool, state, user_id, username)) = setup().await else {
+            return;
+        };
+        let auth = tdh::make_auth(user_id, &username);
+        let body = json!({ "name": "cq62-empty", "scopes": [] }).to_string();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/access-tokens")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let (status, body_bytes) = tdh::send(build_app(state.clone(), auth), req).await;
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        cleanup(&pool, user_id).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&body_bytes)
+        );
+        assert!(String::from_utf8_lossy(&body_bytes).contains("at least one scope"));
+        assert_eq!(stored, 0, "no token row for a refused mint");
+    }
 
     /// `POST /profile/access-tokens` must emit `API_TOKEN_CREATED`, and the
     /// matching revoke must emit `API_TOKEN_REVOKED`.

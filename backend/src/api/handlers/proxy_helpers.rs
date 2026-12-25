@@ -24,7 +24,7 @@ use crate::services::proxy_scan_service::CacheScanGate;
 pub(crate) use crate::services::proxy_service::CachedBody;
 pub use crate::services::proxy_service::StreamingFetchResult;
 use crate::services::proxy_service::{
-    DeferredCommitSlot, DirectUpstreamBody, FreshCacheEntry, ProxyService,
+    DeferredCommitSlot, DirectUpstreamBody, FreshCacheEntry, ProxyService, StreamingFillMode,
 };
 use crate::services::virtual_member_breaker::MemberBreaker;
 // Re-export the per-format buffered-metadata byte ceilings (#1608 Phase 4b /
@@ -2347,11 +2347,71 @@ pub async fn proxy_fetch_streaming_with_disposition_and_format(
     format: RepositoryFormat,
     is_head: bool,
 ) -> Result<Response, Response> {
+    proxy_fetch_streaming_with_disposition_and_format_inner(
+        proxy_service,
+        repo_id,
+        repo_key,
+        upstream_url,
+        path,
+        default_content_type,
+        content_disposition_filename,
+        format,
+        is_head,
+        StreamingFillMode::DetachOnDrop,
+    )
+    .await
+}
+
+/// The same helper for a caller that imposes its own deadline: a dropped body
+/// stops the upstream fill instead of draining it in the shared pool (#6488).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn proxy_fetch_streaming_with_disposition_and_format_with_mode(
+    proxy_service: &ProxyService,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    path: &str,
+    default_content_type: &str,
+    content_disposition_filename: Option<&str>,
+    format: RepositoryFormat,
+    is_head: bool,
+    mode: StreamingFillMode,
+) -> Result<Response, Response> {
+    proxy_fetch_streaming_with_disposition_and_format_inner(
+        proxy_service,
+        repo_id,
+        repo_key,
+        upstream_url,
+        path,
+        default_content_type,
+        content_disposition_filename,
+        format,
+        is_head,
+        mode,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proxy_fetch_streaming_with_disposition_and_format_inner(
+    proxy_service: &ProxyService,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    path: &str,
+    default_content_type: &str,
+    content_disposition_filename: Option<&str>,
+    format: RepositoryFormat,
+    is_head: bool,
+    mode: StreamingFillMode,
+) -> Result<Response, Response> {
     let repo = build_remote_repo_with_format(repo_id, repo_key, upstream_url, format);
     let fetched = if is_head {
         proxy_service.head_artifact_streaming(&repo, path).await
     } else {
-        proxy_service.fetch_artifact_streaming(&repo, path).await
+        proxy_service
+            .fetch_artifact_streaming_with_cache_path_with_mode(&repo, path, path, mode)
+            .await
     };
     streaming_fetch_response(
         fetched,
@@ -2546,6 +2606,13 @@ pub(crate) fn build_streaming_response_with_disposition(
     }
     if let Some(ref etag) = result.etag {
         builder = builder.header("etag", etag);
+    }
+    // Upstream's modification date, verbatim, next to the validator it belongs
+    // to. A value that is no valid header value is dropped, not an error.
+    if let Some(ref last_modified) = result.last_modified {
+        if let Ok(value) = axum::http::HeaderValue::from_str(last_modified) {
+            builder = builder.header("last-modified", value);
+        }
     }
     // The proxy no longer decodes upstream bodies (see
     // `http_client::base_client_builder`), so a content-coded body must be
@@ -3627,6 +3694,37 @@ pub async fn proxy_check_cache_streaming(
     }
 }
 
+/// The refusal a Remote's cached entry at `cache_path` answers while it is
+/// inside a hold (`409`, or `403` once rejected), read from the cache alone,
+/// or `None` when the entry is not held. What a virtual walk answers for a
+/// held member it does not ask its upstream (an open download breaker, a
+/// missed deadline): the hold is terminal (see [`MemberCacheClass::Held`]),
+/// so a lower member's copy is never served in its place.
+pub(crate) async fn proxy_cache_hold_refusal(
+    proxy_service: &ProxyService,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    cache_path: &str,
+    format: RepositoryFormat,
+) -> Option<Response> {
+    let repo = build_remote_repo_with_format(repo_id, repo_key, upstream_url, format);
+    match proxy_service
+        .streaming_cached_artifact_by_path(&repo, cache_path)
+        .await
+    {
+        Err(e) if is_quarantine_block(&e) => Some(map_proxy_error(repo_key, cache_path, e)),
+        _ => None,
+    }
+}
+
+/// Whether a member's fetch `Response` is a hold's refusal (`409`, or `403`
+/// once rejected): terminal for a virtual walk, like
+/// [`MemberCacheClass::Held`].
+pub(crate) fn is_member_hold_response(resp: &Response) -> bool {
+    matches!(resp.status(), StatusCode::CONFLICT | StatusCode::FORBIDDEN)
+}
+
 /// Fetch from upstream directly, bypassing the proxy cache.
 ///
 /// Use this instead of [`proxy_fetch`] when the caller needs the raw upstream
@@ -3895,6 +3993,14 @@ pub(crate) enum MemberCacheClass {
     DefiniteMiss,
     /// A proxy-cache miss that requires an upstream round-trip to resolve.
     NeedsUpstream,
+    /// The member's cache holds the artifact under a hold (a quarantine or
+    /// Package Age Policy block, #1770). Terminal like a definite hit: Pass 1
+    /// stops here and no lower member is a candidate. The member itself is
+    /// the last Pass-2 candidate, so its own answer (the 409/403) surfaces,
+    /// never a lower member's copy. That answer is read from the member's
+    /// own cache, so Pass 2 asks it without its download breaker or the
+    /// deadline: an outage of the member still answers the hold.
+    Held,
 }
 
 /// Final outcome of resolving a single virtual member, after Pass 1 and (where
@@ -3959,18 +4065,24 @@ impl<T, E> MemberResolveOutcome<T, E> {
 /// definite hit already wins over them by priority — so a warm cache hit on a
 /// high-priority member never triggers upstream traffic on the members behind
 /// it (the regression this two-phase split exists to avoid).
+///
+/// A [`MemberCacheClass::Held`] member ends the list the way a definite hit
+/// does, but is itself the last candidate: its hold surfaces through Pass 2,
+/// and no member below it is ever asked.
 pub(crate) fn upstream_candidate_indices(classes: &[MemberCacheClass]) -> Vec<usize> {
-    let cutoff = classes
-        .iter()
-        .position(|c| *c == MemberCacheClass::DefiniteHit)
-        .unwrap_or(classes.len());
-    classes
-        .iter()
-        .take(cutoff)
-        .enumerate()
-        .filter(|(_, c)| **c == MemberCacheClass::NeedsUpstream)
-        .map(|(i, _)| i)
-        .collect()
+    let mut candidates = Vec::new();
+    for (i, class) in classes.iter().enumerate() {
+        match class {
+            MemberCacheClass::DefiniteHit => break,
+            MemberCacheClass::Held => {
+                candidates.push(i);
+                break;
+            }
+            MemberCacheClass::NeedsUpstream => candidates.push(i),
+            MemberCacheClass::DefiniteMiss => {}
+        }
+    }
+    candidates
 }
 
 /// Upper bound on concurrent upstream fetches a virtual-repository
@@ -4277,10 +4389,14 @@ where
             }
             hit => hit,
         };
-        let is_definite_hit = class == MemberCacheClass::DefiniteHit;
+        // A hold is terminal like a hit: nothing below it is probed.
+        let stops = matches!(
+            class,
+            MemberCacheClass::DefiniteHit | MemberCacheClass::Held
+        );
         classes.push(class);
         pass1_hits.push(hit);
-        if is_definite_hit {
+        if stops {
             break;
         }
     }
@@ -4303,8 +4419,19 @@ where
     };
 
     let upstream = &upstream;
+    let classes = &classes;
     // #5810: each member's upstream answer, bounded by the download deadline.
-    let bounded = move |member: &'a Repository| {
+    let bounded = move |i: usize| {
+        let member = &members[i];
+        // A held member's answer is its own cache's refusal, read without
+        // contacting the upstream: neither its breaker nor the deadline
+        // applies, so an outage of the member still answers the hold (409 /
+        // 403), not unavailable, and the refusal neither takes a half-open
+        // probe slot nor closes the breaker.
+        if matches!(classes[i], MemberCacheClass::Held) {
+            let fetch = Box::pin(upstream(member));
+            return futures::future::Either::Right(futures::future::Either::Left(fetch));
+        }
         // An open breaker passes the member over without dialling it; the
         // admission is held across the fetch so an abandoned probe frees
         // its slot when dropped.
@@ -4331,7 +4458,7 @@ where
         // future is held inline by `bounded`, the Pass-2 `FuturesUnordered`
         // task and this walk's own state.
         let fetch = Box::pin(upstream(member));
-        futures::future::Either::Right(async move {
+        futures::future::Either::Right(futures::future::Either::Right(async move {
             let _admission = admission;
             let Some(deadline) = walk.deadline else {
                 return fetch.await;
@@ -4351,7 +4478,7 @@ where
                     MemberResolveOutcome::Unavailable
                 }
             }
-        })
+        }))
     };
 
     // Pass 2, step 1 — confirm the HIGHEST-priority candidate on its own. If it
@@ -4360,7 +4487,7 @@ where
     // cold-positive fan-out for the common "top member has it" case (#2069): a
     // first request for an artifact the top remote member holds costs exactly
     // one upstream request, not one per member.
-    let first_outcome = bounded(&members[first]).await;
+    let first_outcome = bounded(first).await;
     // #5810: in strict mode an unavailable top candidate is the answer.
     if !first_outcome.passes()
         || (walk.strict && matches!(first_outcome, MemberResolveOutcome::Unavailable))
@@ -4390,8 +4517,7 @@ where
         .iter()
         .enumerate()
         .map(|(rank, &i)| {
-            let member = &members[i];
-            let fetch = bounded(member);
+            let fetch = bounded(i);
             async move { (rank, fetch.await) }
         })
         .collect();
@@ -4440,10 +4566,12 @@ where
 /// * `Err(quarantine)` — a *fresh but held* cached entry surfaces from the probe
 ///   as a Package-Age-Policy block (#1770: `Conflict`/`Authorization`). It MUST
 ///   NOT be dropped (that would mask the 409/403 and serve a lower-priority
-///   member or 404). It is classified [`MemberCacheClass::NeedsUpstream`] so
-///   Pass 2 re-resolves it via `fetch_artifact_streaming` — which re-detects the
-///   held cache entry and surfaces the block through `classify_stream_upstream`
-///   WITHOUT contacting upstream (the held entry is a cache hit).
+///   member or 404). It is classified [`MemberCacheClass::Held`]: terminal for
+///   the walk, so no lower member is asked, and the member's own Pass-2 fetch
+///   (`fetch_artifact_streaming`) re-detects the held cache entry and surfaces
+///   the block through `classify_stream_upstream` WITHOUT contacting upstream
+///   (the held entry is a cache hit). That fetch reads the member's own cache,
+///   so it is asked whatever its download breaker says and with no deadline.
 /// * `Err(other)` — a negative-cached 404 or an unusable cache key: a definite
 ///   miss we must NOT re-fetch. A transient error (#5504: e.g. the database
 ///   read behind the member's origin policy failing) is a definite non-winner
@@ -4462,8 +4590,9 @@ pub(crate) fn classify_cache_probe<T, E>(
             Some(MemberResolveOutcome::Hit(hit)),
         ),
         Ok(None) => (MemberCacheClass::NeedsUpstream, None),
-        // A quarantine block must surface (#1770): re-resolve in Pass 2.
-        Err(e) if is_quarantine_block(&e) => (MemberCacheClass::NeedsUpstream, None),
+        // A quarantine block must surface (#1770): terminal for the walk,
+        // re-resolved in Pass 2.
+        Err(e) if is_quarantine_block(&e) => (MemberCacheClass::Held, None),
         Err(e) => (MemberCacheClass::DefiniteMiss, member_failure_outcome(&e)),
     }
 }
@@ -4531,8 +4660,9 @@ pub(crate) fn classify_stream_upstream(
 /// ready-to-serve [`Response`] from a cache hit so it can be returned without
 /// touching upstream. A rare header-build failure degrades to
 /// [`MemberCacheClass::NeedsUpstream`] rather than failing the whole virtual. A
-/// quarantine block (#1770) from the probe is classified `NeedsUpstream` so
-/// Pass 2 re-resolves and surfaces the 409/403 (see [`classify_cache_probe`]);
+/// quarantine block (#1770) from the probe is classified `Held`, terminal for
+/// the walk, and Pass 2 re-resolves and surfaces the 409/403 (see
+/// [`classify_cache_probe`]);
 /// a negative-cached 404 / unusable key is a definite miss.
 pub(crate) fn classify_streaming_cache_probe(
     probe: Result<Option<StreamingFetchResult>, crate::error::AppError>,
@@ -4555,8 +4685,9 @@ pub(crate) fn classify_streaming_cache_probe(
             Err(_) => (MemberCacheClass::NeedsUpstream, None),
         },
         Ok(None) => (MemberCacheClass::NeedsUpstream, None),
-        // A quarantine block must surface (#1770): re-resolve in Pass 2.
-        Err(e) if is_quarantine_block(&e) => (MemberCacheClass::NeedsUpstream, None),
+        // A quarantine block must surface (#1770): terminal for the walk,
+        // re-resolved in Pass 2.
+        Err(e) if is_quarantine_block(&e) => (MemberCacheClass::Held, None),
         Err(e) => (MemberCacheClass::DefiniteMiss, member_failure_outcome(&e)),
     }
 }
@@ -6624,8 +6755,8 @@ pub(crate) async fn effective_virtual_scan_policy(
     virtual_id: Uuid,
     member_id: Uuid,
 ) -> Result<Option<MemberScanPolicy>, Response> {
-    let rows = read_scan_config_rows(db, virtual_id, &[virtual_id, member_id]).await?;
-    Ok(combined_member_policy(&rows, virtual_id, member_id))
+    let rows = read_chain_scan_configs(db, virtual_id, &[member_id]).await?;
+    Ok(chain_policy(rows.iter().map(|row| row.2.as_ref())))
 }
 
 /// The scan-on-proxy policy a DIRECT Remote pull is served under, or `None`
@@ -7300,6 +7431,10 @@ pub async fn try_authorize_virtual_members(
 ) -> Result<Vec<Repository>, Response> {
     use crate::api::handlers::repositories::{member_grant_visibility, member_passes_token_scope};
 
+    // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts walks the
+    // members an anonymous caller walks (public ones), not its grants' nor
+    // the `internal` ones.
+    let auth = crate::api::middleware::auth::read_principal(auth);
     if members.is_empty() {
         return Ok(members);
     }
@@ -8034,6 +8169,7 @@ async fn open_local_stream(
         // streaming resolver can record the download exactly once (#2260).
         artifact_id: Some(artifact.id),
         etag: None,
+        last_modified: None,
         stale_since: None,
     })
 }
@@ -8228,7 +8364,7 @@ pub async fn local_fetch_or_redirect_by_suffix_for_walk(
 /// the reversed string so Postgres recognises it as an escape; doing
 /// it the other way puts the `\` on the wrong side and the special
 /// char would still be treated as a wildcard.
-fn reverse_suffix_for_like(path_suffix: &str) -> String {
+pub(super) fn reverse_suffix_for_like(path_suffix: &str) -> String {
     let mut with_slash = String::with_capacity(path_suffix.len() + 1);
     with_slash.push('/');
     with_slash.push_str(path_suffix);
@@ -9349,7 +9485,7 @@ pub(crate) fn maven_gav_like_pattern(group_id: &str, artifact_id: &str, version:
 /// `path LIKE` against `artifacts.path`. Every segment is escaped to
 /// neutralise `%` / `_` / `\` so a crafted artifactId or version cannot
 /// widen the match. Uses the `(repository_id, path)` btree
-/// (`idx_artifacts_repo_path`).
+/// (`artifacts_repository_id_path_key`).
 ///
 /// Fails closed on DB error (matches `virtual_non_remote_owns_name`).
 #[allow(clippy::result_large_err)]
@@ -10859,16 +10995,20 @@ pub async fn insert_artifact(db: &PgPool, art: NewArtifact<'_>) -> Result<Uuid, 
         super::publish_quota::begin_admitted_publish(db, repository_id, art.path, art.size_bytes)
             .await?;
     let id = insert_artifact_row(&mut tx, art).await?;
-    tx.commit()
-        .await
-        .map_err(|e| internal_error("Database", e))?;
 
     // Apply the upload-time quarantine hold at the shared chokepoint used by the
     // helper-based format handlers (helm, hex, cran, ansible, puppet, rubygems,
     // rpm, huggingface). Scoped to hosted repositories so proxy/remote cache
-    // inserts — which carry their own sidecar quarantine state — are not
-    // double-held. Best-effort: never fails the insert.
-    crate::services::quarantine_service::apply_upload_hold_hosted(db, repository_id, id).await;
+    // inserts, which carry their own sidecar quarantine state, are not
+    // double-held. In the row's own transaction (GHSA-7jgx-44vm-93pr): the
+    // row never commits without its hold, and a hold that cannot be written
+    // fails the insert.
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repository_id, id)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    tx.commit()
+        .await
+        .map_err(|e| internal_error("Database", e))?;
 
     Ok(id)
 }
@@ -10883,12 +11023,10 @@ pub async fn insert_artifact(db: &PgPool, art: NewArtifact<'_>) -> Result<Uuid, 
 /// what keeps a half-written upload retryable instead of wedging the coordinate
 /// behind a 409 (#2635).
 ///
-/// The caller owns two follow-ups that deliberately do **not** belong inside the
-/// transaction:
-///   * `quarantine_service::apply_upload_hold_hosted` — it reads the artifact
-///     row through the pool, so it must run *after* the commit makes the row
-///     visible.
-///   * `record_artifact_metadata` — already best-effort/post-commit by contract.
+/// The caller applies the upload hold to each row it inserts with
+/// `quarantine_service::apply_upload_hold_hosted` on the same transaction,
+/// before the commit (GHSA-7jgx-44vm-93pr), and owns
+/// `record_artifact_metadata`, which is best-effort/post-commit by contract.
 #[allow(clippy::result_large_err)]
 pub async fn insert_artifact_row(
     conn: &mut sqlx::PgConnection,
@@ -12895,31 +13033,38 @@ fn queued_scan_wait(state: &crate::api::SharedState) -> std::time::Duration {
 
 /// [`proxy_scan_and_record`] for the on-demand rescan of cached bytes (#3396).
 ///
-/// A rescan has no request coordinate, so it never pins. It records its
-/// verdict exactly as an inline scan would, except where it would overrule a
-/// stored blocking verdict it graded less of (see [`rescan_replacement`]):
+/// A rescan has no request coordinate, so it pins only an operating-system
+/// package, on the release `expected` carries (the one its stored verdict was
+/// graded on, else the one its own metadata names; see
+/// [`rescan_os_package_pin`](crate::api::handlers::proxy_scan_archive::rescan_os_package_pin)).
+/// It records its verdict exactly as an inline scan would, except where it
+/// would overrule a stored blocking verdict it graded less of (see
+/// [`rescan_replacement`]):
 ///
 /// * one graded as a request-pinned coordinate (a `.deb`, `.rpm` or `.apk`
 ///   of a release, a Go, Composer or Conan coordinate, #5628) is replaced
-///   only by a blocking result at least as severe, under the stored pin;
-///   otherwise the rescan is [`ProxyScanInconclusive::RequestPinned`];
+///   by a rescan that graded that same coordinate, and otherwise only by a
+///   blocking result at least as severe, under the stored pin; anything else
+///   is [`ProxyScanInconclusive::RequestPinned`];
 /// * any other one is not replaced by a `clean` result that cataloged fewer
 ///   components ([`ProxyScanInconclusive::ScanFailed`]).
 ///
 /// An inconclusive rescan leaves the stored verdict, inventory and findings
 /// as they are.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn proxy_rescan_and_record(
     state: &crate::api::SharedState,
     repo_id: Uuid,
     digest: &str,
     synthetic: &crate::models::artifact::Artifact,
     bytes: &Bytes,
+    expected: Option<&crate::services::scanner_service::ExpectedComponent>,
     mode: &ProxyScanMode,
     budget: std::time::Duration,
 ) -> std::result::Result<crate::services::scanner_service::ProxyScanVerdict, ProxyScanInconclusive>
 {
     scan_and_record(
-        state, repo_id, digest, synthetic, bytes, None, mode, budget, true,
+        state, repo_id, digest, synthetic, bytes, expected, mode, budget, true,
     )
     .await
 }
@@ -12936,7 +13081,8 @@ pub(crate) struct StoredRescanRow<'a> {
 /// What a rescan may do with the stored verdict for the same digest.
 #[derive(Debug, Clone)]
 pub(crate) enum RescanReplacement {
-    /// Record the rescan's verdict as an unpinned one.
+    /// Record the rescan's verdict under the pin the rescan graded as, which
+    /// is none unless it pinned an operating-system package on its release.
     Replace,
     /// Record the rescan's verdict under the stored pin (#5628): the stored
     /// verdict was graded as a request-pinned coordinate and the rescan finds
@@ -12954,25 +13100,35 @@ pub(crate) enum RescanReplacement {
 ///   ([`ExpectedComponent::pin_identity_is_request_pinned`](crate::services::scanner_service::ExpectedComponent::pin_identity_is_request_pinned),
 ///   #5628). An OS package is graded against the release its request names
 ///   (`rpm|openssl-libs|…|rhel:9`), and a Go, Composer or Conan archive as
-///   the coordinate its request names. The rescan has no request, so it
-///   grades the bytes as no release and no coordinate: a `.rpm` still
-///   catalogs its own header and finds nothing without a release feed. Such
-///   a rescan replaces the verdict only when it is blocking too and at least
-///   as severe, and the stored pin is kept. Anything less (a `clean`, or a
-///   lower severity that an opted-in severity threshold would serve) is
+///   the coordinate its request names. A rescan that graded that same
+///   coordinate (`rescan_pin`: an OS package pinned on its stored release)
+///   graded the same thing, so its verdict replaces the stored one in either
+///   direction. Any other rescan has no request, so it grades the bytes as
+///   no release and no coordinate: a `.rpm` still catalogs its own header
+///   and finds nothing without a release feed. Such a rescan replaces the
+///   verdict only when it is blocking too and at least as severe, and the
+///   stored pin is kept. Anything less (a `clean`, or a lower severity that
+///   an opted-in severity threshold would serve) is
 ///   [`ProxyScanInconclusive::RequestPinned`].
 /// * **Any other blocking verdict** is replaced by a `clean` one only when
-///   the rescan cataloged at least as many components as the stored verdict
-///   was graded on; otherwise [`ProxyScanInconclusive::ScanFailed`]. A rescan
+///   the rescan cataloged at least as many components as the largest catalog
+///   any recorded scan of the digest has reported
+///   ([`ProxyScanService::lookup_verdict_catalog`](crate::services::proxy_scan_service::ProxyScanService::lookup_verdict_catalog));
+///   otherwise [`ProxyScanInconclusive::ScanFailed`]. A rescan
 ///   that reported no catalog counts as having cataloged nothing.
 /// * Every other replacement (no stored row, a stored `clean`, a rescan that
 ///   finds vulnerabilities) is allowed, as before.
+///
+/// The bar is the high-water mark, not the count the CURRENT verdict was
+/// graded on: a partial rescan that still reports a finding replaces the row
+/// and would otherwise lower the bar for the next one (GHSA-59r3-w7wc-7j42).
 ///
 /// Severities rank as the download gate ranks them: a blocking verdict with
 /// no recorded severity counts as the most severe.
 pub(crate) fn rescan_replacement(
     stored: Option<StoredRescanRow<'_>>,
     new: &crate::services::scanner_service::ProxyScanVerdict,
+    rescan_pin: Option<&str>,
 ) -> RescanReplacement {
     use crate::services::proxy_scan_service::verdict_blocks;
     use crate::services::scanner_service::ExpectedComponent;
@@ -12984,6 +13140,11 @@ pub(crate) fn rescan_replacement(
         .pin_identity
         .filter(|p| ExpectedComponent::pin_identity_is_request_pinned(p))
     {
+        // Graded as the coordinate the stored verdict was graded as: the
+        // caller records it under that same pin.
+        if rescan_pin == Some(pin) {
+            return RescanReplacement::Replace;
+        }
         // `Severity` orders Critical first; `None` ranks above all of it.
         let rank = |s: Option<crate::models::security::Severity>| s.map_or(-1, |s| s as i32);
         let stored_severity = stored
@@ -13025,6 +13186,8 @@ async fn scan_and_record(
 
     let pss = crate::services::proxy_scan_service::ProxyScanService::new(state.db.clone());
     let mut pin = expected.map(crate::services::scanner_service::ExpectedComponent::pin_identity);
+    // A rescan writes only over the row its replacement rule compared with.
+    let mut observed = None;
     if rescan {
         // #3396, #5628: see `rescan_replacement`. An unreadable stored row
         // cannot be compared, so it is inconclusive too.
@@ -13038,13 +13201,15 @@ async fn scan_and_record(
                 return Err(ProxyScanInconclusive::ScanFailed);
             }
         };
-        let stored_row = stored.as_ref().map(|(v, c, p, sev)| StoredRescanRow {
+        observed = Some(stored.as_ref().and_then(|row| row.4));
+        let stored_row = stored.as_ref().map(|(v, c, p, sev, _)| StoredRescanRow {
             verdict: v,
             components_cataloged: *c,
             pin_identity: p.as_deref(),
             max_severity: sev.as_deref(),
         });
-        match rescan_replacement(stored_row, &verdict) {
+        match rescan_replacement(stored_row, &verdict, pin.as_deref()) {
+            // Under the rescan's own pin, if it had one.
             RescanReplacement::Replace => {}
             RescanReplacement::ReplaceKeepingPin(stored_pin) => pin = Some(stored_pin),
             RescanReplacement::Refuse(reason) => {
@@ -13065,16 +13230,27 @@ async fn scan_and_record(
             }
         }
     }
-    record_verdict_row(
+    let written = record_verdict_row(
         &pss,
         repo_id,
         digest,
         &filename,
         &verdict,
         pin.as_deref(),
-        None,
+        observed,
     )
     .await;
+    if !written {
+        // Only a rescan passes `observed`: another scan recorded a verdict for
+        // this digest between the read above and this write. The comparison
+        // was with a row that is gone, so nothing is overwritten.
+        tracing::warn!(
+            repo_id = %repo_id, file = %filename, digest = %digest,
+            "proxy rescan: the stored verdict changed while the rescan ran; inconclusive, \
+             stored verdict unchanged"
+        );
+        return Err(ProxyScanInconclusive::ScanFailed);
+    }
     record_verdict_detail(&pss, repo_id, digest, &filename, &verdict).await;
     Ok(verdict)
 }
@@ -14952,19 +15128,147 @@ pub(crate) async fn virtual_member_scan_policies(
     if !members.iter().any(scannable) {
         return Ok(vec![None; members.len()]);
     }
-    let mut ids: Vec<Uuid> = members
+    let ids: Vec<Uuid> = members
         .iter()
         .filter(|m| scannable(m))
         .map(|m| m.id)
         .collect();
-    ids.push(virtual_id);
-    let rows = read_scan_config_rows(db, virtual_id, &ids).await?;
+    let rows = read_chain_scan_configs(db, virtual_id, &ids).await?;
     Ok(members
         .iter()
         .map(|member| {
             scannable(member)
-                .then(|| combined_member_policy(&rows, virtual_id, member.id))
+                .then(|| {
+                    chain_policy(
+                        rows.iter()
+                            .filter(|row| row.0 == member.id)
+                            .map(|row| row.2.as_ref()),
+                    )
+                })
                 .flatten()
+        })
+        .collect())
+}
+
+/// The virtuals on the way from the requested virtual `$1` down to each of the
+/// members `$2`, as two recursive CTEs: `down(id)` is `$1` and every virtual
+/// nested under it; `up(member_id, repo_id)` is, for each member, every
+/// virtual that contains it directly or through nesting AND lies under `$1`.
+/// The walk up never leaves `down`: every repository on a path from `$1` to a
+/// member is one of `$1`'s descendants, so a member shared with unrelated
+/// virtuals costs nothing for them. Both use `UNION`, so a membership cycle
+/// ends the walk.
+macro_rules! virtual_chain_cte_sql {
+    () => {
+        r#"
+        WITH RECURSIVE down(id) AS (
+            SELECT $1::uuid
+            UNION
+            SELECT vrm.member_repo_id
+              FROM down
+              JOIN virtual_repo_members vrm ON vrm.virtual_repo_id = down.id
+              JOIN repositories r
+                ON r.id = vrm.member_repo_id AND r.repo_type = 'virtual'
+        ),
+        up(member_id, repo_id) AS (
+            SELECT m.id, vrm.virtual_repo_id
+              FROM unnest($2::uuid[]) AS m(id)
+              JOIN virtual_repo_members vrm ON vrm.member_repo_id = m.id
+             WHERE vrm.virtual_repo_id IN (SELECT id FROM down)
+            UNION
+            SELECT up.member_id, vrm.virtual_repo_id
+              FROM up
+              JOIN virtual_repo_members vrm ON vrm.member_repo_id = up.repo_id
+             WHERE vrm.virtual_repo_id IN (SELECT id FROM down)
+        )"#
+    };
+}
+
+/// `(member, nested virtual)` for every virtual strictly between `virtual_id`
+/// and each of `member_ids`: the requested virtual and the member themselves
+/// are left out. For a gate that reads each owner's policy itself (the OCI
+/// blob re-block) and has to count a nested virtual as an owner too.
+pub(crate) async fn nested_virtuals_between(
+    db: &PgPool,
+    virtual_id: Uuid,
+    member_ids: &[Uuid],
+) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        virtual_chain_cte_sql!(),
+        " SELECT member_id, repo_id FROM up WHERE repo_id <> $1 AND repo_id <> member_id"
+    ))
+    .bind(virtual_id)
+    .bind(member_ids)
+    .fetch_all(db)
+    .await
+}
+
+/// One side of a member's chain: `(member, repository on its chain, that
+/// repository's `scan_configs` row if it has one)`.
+type ChainScanConfig = (Uuid, Uuid, Option<ScanConfigRow>);
+
+/// The `scan_configs` of every repository on the way from `virtual_id` to
+/// each of `member_ids`, in ONE read: the requested virtual, the member, and
+/// every nested virtual between them. A nested virtual is a pane an operator
+/// can point clients at and configure like any other, so its policy must hold
+/// when the same member is reached through a virtual that contains it;
+/// reading only the two ends dropped it.
+///
+/// A member reachable along several paths gets the virtuals of all of them,
+/// which errs toward the stricter policy. A repository without a row comes
+/// back with `None` and reads as the column defaults, exactly as the two ends
+/// always have. An unreadable config is the retryable 503 of
+/// [`scan_config_unreadable`].
+async fn read_chain_scan_configs(
+    db: &PgPool,
+    virtual_id: Uuid,
+    member_ids: &[Uuid],
+) -> Result<Vec<ChainScanConfig>, Response> {
+    type Row = (
+        Uuid,
+        Uuid,
+        Option<bool>,
+        Option<String>,
+        Option<bool>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(concat!(
+        virtual_chain_cte_sql!(),
+        r#",
+        chain(member_id, repo_id) AS (
+            SELECT member_id, repo_id FROM up
+            UNION
+            SELECT m.id, m.id FROM unnest($2::uuid[]) AS m(id)
+            UNION
+            SELECT m.id, $1::uuid FROM unnest($2::uuid[]) AS m(id)
+        )
+        SELECT chain.member_id, chain.repo_id, sc.scan_on_proxy, sc.proxy_scan_action,
+               sc.block_on_policy_violation, sc.severity_threshold
+          FROM chain
+          LEFT JOIN scan_configs sc ON sc.repository_id = chain.repo_id
+        "#
+    ))
+    .bind(virtual_id)
+    .bind(member_ids)
+    .fetch_all(db)
+    .await
+    .map_err(|e| {
+        tracing::warn!(
+            repo_id = %virtual_id, error = %e,
+            "could not read the scan-on-proxy config; failing the pull closed (#4365)"
+        );
+        scan_config_unreadable()
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|(member, repo, enabled, action, block, threshold)| {
+            let config = match (enabled, action, block, threshold) {
+                (Some(enabled), Some(action), Some(block), Some(threshold)) => {
+                    Some((enabled, action, block, threshold))
+                }
+                _ => None,
+            };
+            (member, repo, config)
         })
         .collect())
 }
@@ -15001,30 +15305,29 @@ async fn read_scan_config_rows(
         .collect())
 }
 
-/// The stricter-of-two policy for `member_id` behind `virtual_id`, from rows
-/// already read by [`read_scan_config_rows`]: [`stricter_scan_policy`] plus
-/// [`combined_severity_gate`] (so record-only, #3645, resolves the same way
-/// everywhere). `None` when neither side scans.
-fn combined_member_policy(
-    rows: &[(Uuid, ScanConfigRow)],
-    virtual_id: Uuid,
-    member_id: Uuid,
+/// The policy a member is served under, from the `scan_configs` of every
+/// side of its chain (`None` for a side without a row): the requested
+/// virtual, any nested virtual on the way, and the member itself. Folds
+/// [`stricter_scan_policy`] and the stricter severity gate over all of them,
+/// then applies [`combined_severity_gate`] (so record-only, #3645, resolves
+/// the same way everywhere). For two sides this is exactly the stricter-of-two
+/// of #3023. `None` when no side scans.
+fn chain_policy<'a>(
+    sides: impl Iterator<Item = Option<&'a ScanConfigRow>>,
 ) -> Option<MemberScanPolicy> {
-    let config = |id: Uuid| scan_policy_from_row(rows.iter().find(|r| r.0 == id).map(|r| &r.1));
-    let (virtual_enabled, virtual_action, virtual_gate) = config(virtual_id);
-    let (member_enabled, member_action, member_gate) = config(member_id);
-    let (enabled, action) = stricter_scan_policy(
-        virtual_enabled,
-        virtual_action,
-        member_enabled,
-        member_action,
-    );
-    enabled.then(|| {
-        (
-            action,
-            combined_severity_gate(action, virtual_gate, member_gate),
-        )
-    })
+    use crate::services::proxy_scan_service::ProxySeverityGate;
+    let (enabled, action, gate) = sides.map(scan_policy_from_row).reduce(
+        |(enabled, action, gate), (side_enabled, side_action, side_gate)| {
+            let (enabled, action) =
+                stricter_scan_policy(enabled, action, side_enabled, side_action);
+            (
+                enabled,
+                action,
+                ProxySeverityGate::stricter(gate, side_gate),
+            )
+        },
+    )?;
+    enabled.then(|| (action, combined_severity_gate(action, gate, gate)))
 }
 
 /// A Virtual download walk with scan-on-proxy (#4100), over an
@@ -16925,7 +17228,93 @@ mod tests {
         stored: Option<StoredRescanRow<'_>>,
         new: &crate::services::scanner_service::ProxyScanVerdict,
     ) -> String {
-        format!("{:?}", rescan_replacement(stored, new))
+        format!("{:?}", rescan_replacement(stored, new, None))
+    }
+
+    /// [`decide`] for a rescan that graded the bytes as `rescan_pin`.
+    fn decide_pinned(
+        stored: Option<StoredRescanRow<'_>>,
+        new: &crate::services::scanner_service::ProxyScanVerdict,
+        rescan_pin: &str,
+    ) -> String {
+        format!("{:?}", rescan_replacement(stored, new, Some(rescan_pin)))
+    }
+
+    /// GHSA-59r3-w7wc-7j42, the property the Lean model proves
+    /// (`cleared_only_by_a_rescan_as_thorough_as_any_before`): over any
+    /// sequence of rescans, a blocking verdict stops blocking only on a rescan
+    /// that cataloged at least as many components as every scan before it.
+    ///
+    /// The stored row is modelled as the upsert leaves it: the verdict is
+    /// replaced, the bar is the running maximum.
+    mod rescan_sequence_props {
+        use super::super::{rescan_replacement, RescanReplacement, StoredRescanRow};
+        use crate::services::scanner_service::{aggregate_proxy_verdict, ProxyScanVerdict};
+        use proptest::prelude::*;
+
+        fn rescan(vulnerable: bool, cataloged: Option<i32>) -> ProxyScanVerdict {
+            let findings = if vulnerable {
+                vec![crate::models::security::RawFinding {
+                    severity: crate::models::security::Severity::High,
+                    title: "CVE test".to_string(),
+                    description: None,
+                    cve_id: Some("CVE-2026-0001".to_string()),
+                    affected_component: Some("x".to_string()),
+                    affected_version: Some("1.0".to_string()),
+                    fixed_version: None,
+                    source: Some("grype".to_string()),
+                    source_url: None,
+                    finding_class: crate::models::security::FindingClass::Vulnerability,
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut v = aggregate_proxy_verdict(&findings, Some("grype-test".to_string()));
+            v.components_cataloged = cataloged;
+            v
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4000))]
+
+            #[test]
+            fn a_blocking_verdict_is_cleared_only_by_a_rescan_as_thorough_as_any_before(
+                first in 0i32..40,
+                rescans in proptest::collection::vec(
+                    (any::<bool>(), proptest::option::of(0i32..40)),
+                    0..8,
+                ),
+            ) {
+                let mut verdict = "vulnerable";
+                let mut bar: Option<i32> = Some(first);
+                let mut most_seen = first;
+                for (vulnerable, cataloged) in rescans {
+                    let new = rescan(vulnerable, cataloged);
+                    let stored = StoredRescanRow {
+                        verdict,
+                        components_cataloged: bar,
+                        pin_identity: None,
+                        max_severity: Some("high"),
+                    };
+                    if matches!(
+                        rescan_replacement(Some(stored), &new, None),
+                        RescanReplacement::Refuse(_)
+                    ) {
+                        continue; // inconclusive: the stored row is untouched
+                    }
+                    let seen = cataloged.unwrap_or(0);
+                    if verdict == "vulnerable" && !vulnerable {
+                        prop_assert!(
+                            seen >= most_seen,
+                            "cleared by a rescan that cataloged {seen}, after one that cataloged {most_seen}"
+                        );
+                    }
+                    verdict = new.verdict_token();
+                    bar = Some(bar.unwrap_or(0).max(seen));
+                    most_seen = most_seen.max(seen);
+                }
+            }
+        }
     }
 
     /// A rescan replaces a stored `vulnerable` verdict with `clean` only when
@@ -17097,6 +17486,71 @@ mod tests {
         );
     }
 
+    /// GHSA-x3mh-8r9w-7f29: a rescan that pinned an operating-system package
+    /// on the release its stored verdict was graded on graded the same
+    /// coordinate, so it replaces that verdict in either direction. A rescan
+    /// pinned as anything else is held to the #5628 rule, like an unpinned one.
+    #[test]
+    fn rescan_pinned_as_the_stored_coordinate_replaces_its_verdict() {
+        use crate::models::security::Severity;
+        let deb12 = "debian|openssl|3.0.11-1~deb12u2|debian:12";
+        let deb11 = "debian|openssl|3.0.11-1~deb12u2|debian:11";
+        let sev = Some("critical");
+        let critical = |pin| Some(stored_row("vulnerable", Some(1), Some(pin), sev));
+        for new in [
+            rescan_verdict(None, Some(1)),
+            rescan_verdict(None, None),
+            rescan_verdict(Some(Severity::Low), Some(1)),
+            rescan_verdict(Some(Severity::Critical), Some(1)),
+        ] {
+            assert_eq!(decide_pinned(critical(deb12), &new, deb12), "Replace");
+        }
+        // Graded on another release: not the stored coordinate.
+        assert_eq!(
+            decide_pinned(critical(deb12), &rescan_verdict(None, Some(1)), deb11),
+            "Refuse(RequestPinned)"
+        );
+        assert_eq!(
+            decide_pinned(
+                critical(deb12),
+                &rescan_verdict(Some(Severity::Low), Some(1)),
+                deb11
+            ),
+            "Refuse(RequestPinned)"
+        );
+        assert_eq!(
+            decide_pinned(
+                critical(deb12),
+                &rescan_verdict(Some(Severity::Critical), Some(1)),
+                deb11
+            ),
+            format!("ReplaceKeepingPin({deb12:?})")
+        );
+        // A stored blocking verdict with no pin keeps the catalog-size rule.
+        let unpinned = |cataloged| Some(stored_row("vulnerable", cataloged, None, Some("high")));
+        assert_eq!(
+            decide_pinned(unpinned(Some(1)), &rescan_verdict(None, Some(1)), deb12),
+            "Replace"
+        );
+        assert_eq!(
+            decide_pinned(unpinned(Some(3)), &rescan_verdict(None, Some(1)), deb12),
+            "Refuse(ScanFailed)"
+        );
+        // Nothing stored, or a stored clean: recorded.
+        assert_eq!(
+            decide_pinned(None, &rescan_verdict(None, Some(1)), deb12),
+            "Replace"
+        );
+        assert_eq!(
+            decide_pinned(
+                Some(stored_row("clean", Some(1), Some(deb11), None)),
+                &rescan_verdict(None, Some(1)),
+                deb12
+            ),
+            "Replace"
+        );
+    }
+
     /// The recorder must be bounded and must DEGRADE, not queue: an over-cap
     /// call returns immediately with no permit (so the serve is unaffected and
     /// only the statistic is lost), and permits come back when the recordings
@@ -17145,6 +17599,7 @@ mod tests {
             content_length,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             content_encoding: content_encoding.map(str::to_string),
             commit_sha: None,
             stale_since: None,
@@ -19241,6 +19696,22 @@ mod tests {
     }
 
     #[test]
+    fn upstream_candidates_end_at_a_held_member_and_include_it() {
+        use MemberCacheClass::*;
+        // A held member is the last candidate: its own Pass-2 answer
+        // surfaces the hold, and nothing below it is ever asked.
+        let classes = [
+            NeedsUpstream,
+            DefiniteMiss,
+            Held,
+            NeedsUpstream,
+            DefiniteHit,
+        ];
+        assert_eq!(upstream_candidate_indices(&classes), vec![0, 2]);
+        assert_eq!(upstream_candidate_indices(&[Held, DefiniteHit]), vec![0]);
+    }
+
+    #[test]
     fn upstream_candidates_empty_when_all_definite_miss() {
         use MemberCacheClass::*;
         let classes = [DefiniteMiss, DefiniteMiss];
@@ -19776,6 +20247,250 @@ mod tests {
             0,
             "neither the open member nor the lower one is dialled"
         );
+    }
+
+    /// One default (non-strict) walk over `[held, low]` for
+    /// [`held_cache_entry_is_terminal_behind_an_open_breaker_formal`]: `held`
+    /// is a Remote whose fresh cache entry is inside a hold, `low` holds the
+    /// same coordinate. `hang` makes `held`'s Pass-2 fetch answer an hour
+    /// late, far past the download deadline.
+    /// Returns the outcome and how many times `low` was probed.
+    async fn held_then_low_walk(
+        members: &[Repository],
+        breaker: &MemberBreaker,
+        hang: bool,
+    ) -> (Option<MemberResolveOutcome<String, String>>, usize) {
+        let low_probes = std::sync::atomic::AtomicUsize::new(0);
+        let low_probes = &low_probes;
+        let out = resolve_members_two_phase::<String, String, _, _, _, _>(
+            members,
+            |m| async move {
+                if m.key == "held" {
+                    // `streaming_cached_artifact_by_path` on a fresh entry
+                    // inside its hold: `check_quarantine_until` answers 409.
+                    classify_cache_probe::<String, String>(Err(crate::error::AppError::Conflict(
+                        "held".into(),
+                    )))
+                } else {
+                    low_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (
+                        MemberCacheClass::DefiniteHit,
+                        Some(MemberResolveOutcome::Hit(m.key.clone())),
+                    )
+                }
+            },
+            // Pass 2 re-detects the hold, as `fetch_artifact_streaming` does.
+            |m| {
+                let key = m.key.clone();
+                async move {
+                    if hang {
+                        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                    }
+                    MemberResolveOutcome::Quarantine(key)
+                }
+            },
+            MemberWalk {
+                breaker: Some(breaker),
+                ..fallback_5810(VirtualMemberFallback::Available)
+            },
+        )
+        .await;
+        (out, low_probes.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Formal model `formal/ArtifactKeeper/Proxy/MemberWalk.lean`,
+    /// `held_remote_entry_is_terminal_with_breaker_open`: a Remote member whose
+    /// cache holds the artifact under a quarantine hold probes as `Conflict`,
+    /// which is terminal for the walk. The hold surfaces whether the member's
+    /// download breaker is closed or open and however long its (local)
+    /// answer takes: the held member is asked without its breaker or the
+    /// deadline, and its refusal leaves an open breaker open. In no case is
+    /// the lower member's copy served, or the lower member even probed.
+    #[tokio::test(start_paused = true)]
+    async fn held_cache_entry_is_terminal_behind_an_open_breaker_formal() {
+        let members = members_5810(&["held", "low"]);
+
+        let open = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+        open.record(members[0].id, &members[0].key, true);
+        let (out, open_probes) = held_then_low_walk(&members, &open, false).await;
+        assert!(
+            matches!(out, Some(MemberResolveOutcome::Quarantine(ref k)) if k == "held"),
+            "breaker open: the hold surfaces, not unavailable or the lower member's \
+             copy, got {out:?}"
+        );
+        assert!(
+            open.admit(members[0].id).is_none(),
+            "the held member's refusal neither took a probe slot nor closed its breaker"
+        );
+
+        let closed = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+        let (out, late_probes) = held_then_low_walk(&members, &closed, true).await;
+        assert!(
+            matches!(out, Some(MemberResolveOutcome::Quarantine(ref k)) if k == "held"),
+            "past the deadline: the hold surfaces, not unavailable or the lower \
+             member's copy, got {out:?}"
+        );
+
+        let closed = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+        let (out, closed_probes) = held_then_low_walk(&members, &closed, false).await;
+        assert!(
+            matches!(out, Some(MemberResolveOutcome::Quarantine(ref k)) if k == "held"),
+            "breaker closed: the hold surfaces, got {out:?}"
+        );
+
+        assert_eq!(
+            (open_probes, late_probes, closed_probes),
+            (0, 0, 0),
+            "a member below a hold is never probed"
+        );
+    }
+
+    /// The held member's Pass-1 probe as the streaming resolver classifies
+    /// it ([`classify_streaming_cache_probe`]): with the member's breaker
+    /// open, the walk answers the member's 409, not a lower member's copy,
+    /// and the lower member is never probed.
+    #[tokio::test(start_paused = true)]
+    async fn streaming_held_cache_entry_is_terminal_behind_an_open_breaker() {
+        let members = members_5810(&["held", "low"]);
+        let open = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+        open.record(members[0].id, &members[0].key, true);
+        let low_probes = std::sync::atomic::AtomicUsize::new(0);
+        let low_probes = &low_probes;
+        let out = resolve_members_two_phase::<Response, Response, _, _, _, _>(
+            &members,
+            |m| async move {
+                if m.key == "held" {
+                    classify_streaming_cache_probe(
+                        Err(crate::error::AppError::Conflict("held".into())),
+                        "application/octet-stream",
+                        None,
+                    )
+                } else {
+                    low_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (
+                        MemberCacheClass::DefiniteHit,
+                        Some(MemberResolveOutcome::Hit(
+                            (StatusCode::OK, "low").into_response(),
+                        )),
+                    )
+                }
+            },
+            |_| async {
+                MemberResolveOutcome::Quarantine((StatusCode::CONFLICT, "held").into_response())
+            },
+            MemberWalk {
+                breaker: Some(&open),
+                ..fallback_5810(VirtualMemberFallback::Available)
+            },
+        )
+        .await;
+        let status = match &out {
+            Some(MemberResolveOutcome::Quarantine(r)) => Some(r.status()),
+            _ => None,
+        };
+        assert_eq!(
+            (status, low_probes.load(std::sync::atomic::Ordering::SeqCst)),
+            (Some(StatusCode::CONFLICT), 0),
+            "the held member's 409, the lower member never probed"
+        );
+    }
+
+    /// Strict member fallback with a held member behind an open breaker: the
+    /// hold answers (409), not `Unavailable` (503).
+    #[tokio::test(start_paused = true)]
+    async fn strict_walk_answers_a_held_member_behind_an_open_breaker() {
+        let members = members_5810(&["held", "low"]);
+        let open = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+        open.record(members[0].id, &members[0].key, true);
+        let out = resolve_members_two_phase::<String, String, _, _, _, _>(
+            &members,
+            |m| async move {
+                if m.key == "held" {
+                    classify_cache_probe::<String, String>(Err(crate::error::AppError::Conflict(
+                        "held".into(),
+                    )))
+                } else {
+                    (
+                        MemberCacheClass::DefiniteHit,
+                        Some(MemberResolveOutcome::Hit(m.key.clone())),
+                    )
+                }
+            },
+            |m| {
+                let key = m.key.clone();
+                async move { MemberResolveOutcome::Quarantine(key) }
+            },
+            MemberWalk {
+                breaker: Some(&open),
+                ..fallback_5810(VirtualMemberFallback::Strict)
+            },
+        )
+        .await;
+        assert!(
+            matches!(out, Some(MemberResolveOutcome::Quarantine(ref k)) if k == "held"),
+            "strict: the hold answers, got {out:?}"
+        );
+    }
+
+    /// A held member ranked below a member that needs its upstream: the
+    /// upper member's miss (or outage) passes to the held member, whose hold
+    /// answers with its breaker open; the member below the hold is never
+    /// probed.
+    #[tokio::test(start_paused = true)]
+    async fn held_member_behind_a_needs_upstream_member_is_terminal() {
+        for upper_down in [false, true] {
+            let members = members_5810(&["upper", "held", "low"]);
+            let open = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+            open.record(members[1].id, &members[1].key, true);
+            let low_probes = std::sync::atomic::AtomicUsize::new(0);
+            let low_probes = &low_probes;
+            let out = resolve_members_two_phase::<String, String, _, _, _, _>(
+                &members,
+                |m| async move {
+                    match m.key.as_str() {
+                        "upper" => (MemberCacheClass::NeedsUpstream, None),
+                        "held" => classify_cache_probe::<String, String>(Err(
+                            crate::error::AppError::Conflict("held".into()),
+                        )),
+                        _ => {
+                            low_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            (
+                                MemberCacheClass::DefiniteHit,
+                                Some(MemberResolveOutcome::Hit(m.key.clone())),
+                            )
+                        }
+                    }
+                },
+                |m| {
+                    let key = m.key.clone();
+                    async move {
+                        if key == "upper" {
+                            if upper_down {
+                                MemberResolveOutcome::Unavailable
+                            } else {
+                                MemberResolveOutcome::Miss
+                            }
+                        } else {
+                            MemberResolveOutcome::Quarantine(key)
+                        }
+                    }
+                },
+                MemberWalk {
+                    breaker: Some(&open),
+                    ..fallback_5810(VirtualMemberFallback::Available)
+                },
+            )
+            .await;
+            assert!(
+                matches!(out, Some(MemberResolveOutcome::Quarantine(ref k)) if k == "held"),
+                "upper unavailable {upper_down}: the hold answers, got {out:?}"
+            );
+            assert_eq!(
+                low_probes.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the member below the hold is never probed"
+            );
+        }
     }
 
     /// #5810: the stored `virtual_member_fallback` values. Only `strict`
@@ -20354,14 +21069,15 @@ mod tests {
         assert!(hit.is_none());
 
         // A quarantine block (#1770) from a *cached* held entry must NOT be
-        // dropped: it is re-resolved in Pass 2 (which surfaces the 409/403),
-        // so it classifies NeedsUpstream, not DefiniteMiss.
+        // dropped: it is terminal for the walk and re-resolved in Pass 2
+        // (which surfaces the 409/403), so it classifies Held, not
+        // DefiniteMiss or NeedsUpstream.
         let (class, _) =
             classify_cache_probe::<i32, String>(Err(AppError::Conflict("held".into())));
-        assert_eq!(class, MemberCacheClass::NeedsUpstream);
+        assert_eq!(class, MemberCacheClass::Held);
         let (class, _) =
             classify_cache_probe::<i32, String>(Err(AppError::Authorization("rejected".into())));
-        assert_eq!(class, MemberCacheClass::NeedsUpstream);
+        assert_eq!(class, MemberCacheClass::Held);
     }
 
     #[test]
@@ -20402,13 +21118,13 @@ mod tests {
         assert_eq!(class, MemberCacheClass::DefiniteMiss);
         assert!(resp.is_none());
 
-        // A quarantine block (#1770) re-resolves in Pass 2 → NeedsUpstream.
+        // A quarantine block (#1770) is terminal and re-resolves in Pass 2.
         let (class, _) = classify_streaming_cache_probe(
             Err(AppError::Conflict("held".into())),
             "text/xml",
             None,
         );
-        assert_eq!(class, MemberCacheClass::NeedsUpstream);
+        assert_eq!(class, MemberCacheClass::Held);
     }
 
     #[test]
@@ -20623,6 +21339,7 @@ mod tests {
             content_length: Some(0),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         }
     }
@@ -21417,8 +22134,7 @@ mod tests {
         );
         let stats: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM proxy_download_statistics d \
-             JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-             WHERE a.repository_id = $1 AND a.path = $2",
+             WHERE d.repository_id = $1 AND d.path = $2",
         )
         .bind(repo_id)
         .bind(path)
@@ -24157,7 +24873,10 @@ mod tests {
                 upload_max_in_flight_per_principal: 64,
                 rate_limit_enabled: true,
                 rate_limit_auth_per_window: 120,
+                rate_limit_sso_per_window: 120,
                 rate_limit_api_per_window: 5000,
+                rate_limit_registry_per_window: 100000,
+                rate_limit_registry_per_ip_per_window: 50000,
                 rate_limit_search_per_window: 300,
                 rate_limit_presign_per_window: 30,
 
@@ -24192,6 +24911,7 @@ mod tests {
                 presigned_downloads_enabled: false,
                 presigned_download_expiry_secs: 300,
                 download_verify_checksums: true,
+                oci_presign_repair_check_interval_secs: 24 * 60 * 60,
                 storage_scrub_interval_secs: 0,
                 storage_scrub_max_objects: 500,
                 storage_scrub_max_bytes: 2 << 30,
@@ -24367,6 +25087,54 @@ mod tests {
                 .execute(pool)
                 .await;
         }
+    }
+
+    // ── insert_artifact: the upload hold commits with the row ───────────
+
+    /// GHSA-7jgx-44vm-93pr: the helper-based hosted publishes (helm, hex,
+    /// cran, ansible, puppet, rubygems, rpm, huggingface) insert through
+    /// `insert_artifact`. Its row is held when it becomes visible, and a hold
+    /// that cannot be written fails the insert and leaves no row.
+    #[tokio::test]
+    async fn insert_artifact_commits_the_row_with_its_hold() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, _, dir) = tdh::create_repo(&pool, "local", "helm").await;
+        tdh::enable_proxy_quarantine(&pool, repo_id, 60).await;
+        let row = |path: &'static str| NewArtifact {
+            repository_id: repo_id,
+            path,
+            name: "chart",
+            version: "1.0.0",
+            size_bytes: 7,
+            checksum_sha256: "deadbeef",
+            content_type: "application/gzip",
+            storage_key: path,
+            uploaded_by: user_id,
+        };
+
+        let held = insert_artifact(&pool, row("chart-1.0.0.tgz")).await.is_ok();
+        let held_row = tdh::live_hold_at(&pool, repo_id, "chart-1.0.0.tgz").await;
+
+        tdh::fail_upload_hold_writes(&pool, repo_id).await;
+        let failed = insert_artifact(&pool, row("chart-2.0.0.tgz")).await;
+        tdh::restore_upload_hold_writes(&pool, repo_id).await;
+        let failed_row = tdh::live_hold_at(&pool, repo_id, "chart-2.0.0.tgz").await;
+
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(held, "control: the insert succeeds");
+        let (_, status, until) = held_row.expect("control: the row is stored");
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert!(tdh::is_fresh_hour_hold(until), "fresh hold, got {until:?}");
+        assert!(
+            failed.is_err(),
+            "an insert whose hold could not be written must fail"
+        );
+        assert!(failed_row.is_none(), "no row may commit without its hold");
     }
 
     // ── insert_artifact + find_artifact_by_name_lowercase ───────────────
@@ -25538,6 +26306,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, "application/octet-stream")
@@ -25562,6 +26331,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response =
@@ -25588,6 +26358,7 @@ mod tests {
             content_length: Some(12345),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, "application/octet-stream").unwrap();
@@ -25615,6 +26386,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, "application/octet-stream").unwrap();
@@ -25636,10 +26408,66 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, "application/octet-stream").unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    fn result_with_last_modified(last_modified: Option<&str>) -> StreamingFetchResult {
+        StreamingFetchResult {
+            commit_sha: None,
+            content_encoding: None,
+            body: empty_body(),
+            content_type: None,
+            content_length: None,
+            artifact_id: None,
+            etag: None,
+            last_modified: last_modified.map(String::from),
+            stale_since: None,
+        }
+    }
+
+    /// The upstream's modification date reaches the client verbatim, next to
+    /// the `ETag`: a client that versions a file by it (a database refresher,
+    /// a cache validator) otherwise sees a file without a version.
+    #[test]
+    fn test_build_streaming_response_forwards_upstream_last_modified() {
+        let date = "Tue, 01 Dec 2026 06:48:08 GMT";
+        let response = build_streaming_response(
+            result_with_last_modified(Some(date)),
+            "application/octet-stream",
+        )
+        .unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get("last-modified")
+                .and_then(|v| v.to_str().ok()),
+            Some(date)
+        );
+    }
+
+    #[test]
+    fn test_build_streaming_response_omits_last_modified_when_upstream_has_none() {
+        let response =
+            build_streaming_response(result_with_last_modified(None), "application/octet-stream")
+                .unwrap();
+        assert!(response.headers().get("last-modified").is_none());
+    }
+
+    /// A stored value that is no valid header value must not fail the download.
+    #[test]
+    fn test_build_streaming_response_drops_last_modified_that_is_no_header_value() {
+        let response = build_streaming_response(
+            result_with_last_modified(Some("Tue, 01 Dec 2026\r\nX-Injected: 1")),
+            "application/octet-stream",
+        )
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get("last-modified").is_none());
+        assert!(response.headers().get("x-injected").is_none());
     }
 
     #[test]
@@ -25656,6 +26484,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, weird).unwrap();
@@ -25681,6 +26510,7 @@ mod tests {
             content_length: Some(1234),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = stream_fetch_result(result, "application/octet-stream", Some("pkg.whl"))
@@ -25713,6 +26543,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = stream_fetch_result(result, "application/octet-stream", None)
@@ -27222,7 +28053,7 @@ mod tests {
     /// inside the #2069 two-phase resolver) must apply the same hold gate as
     /// `proxy_fetch_or_redirect`. A held member entry on a redirect-capable
     /// backend must surface as 409 — routed through the resolver's quarantine
-    /// channel (Pass-1 `NeedsUpstream` -> Pass-2 re-detect, no upstream
+    /// channel (Pass-1 `Held` -> Pass-2 re-detect, no upstream
     /// contact) — never a 302 to the cached object, and must not sign.
     ///
     /// DB-gated like the sibling #1555 redirect test: skips without a live
@@ -29350,6 +30181,75 @@ mod tests {
         );
     }
 
+    /// A nested virtual's scan-on-proxy policy holds when its Remote member
+    /// is reached through the virtual that contains it, on the batched and
+    /// the per-member read alike; a virtual elsewhere in the graph does not
+    /// leak its policy in.
+    #[tokio::test]
+    async fn nested_virtual_scan_policy_applies_through_the_root() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::proxy_scan_service::ProxyScanAction;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let user_id = db_helpers::create_user(&pool).await;
+        let (root_id, _rk, rd) = db_helpers::create_repo(&pool, "virtual", "maven").await;
+        let (mid_id, _mk, md) = db_helpers::create_repo(&pool, "virtual", "maven").await;
+        let (unrelated_id, _uk, ud) = db_helpers::create_repo(&pool, "virtual", "maven").await;
+        db_helpers::link_member(&pool, root_id, mid_id, 1).await;
+        let up = "http://upstream.example.test";
+        let (nested_leaf, _, ld) = tdh::attach_remote_member(&pool, mid_id, "maven", up, 1).await;
+        let (direct_leaf, _, dd) = tdh::attach_remote_member(&pool, root_id, "maven", up, 2).await;
+        // The unrelated virtual also contains the direct leaf and is
+        // fail-closed, but it is not on any path from the root.
+        db_helpers::link_member(&pool, unrelated_id, direct_leaf, 1).await;
+        tdh::enable_proxy_scan(&pool, unrelated_id, "fail_closed").await;
+
+        let members = fetch_virtual_members(&pool, root_id).await.expect("root");
+        let read = |label: &'static str| {
+            let (pool, members) = (pool.clone(), members.clone());
+            async move {
+                let batched = virtual_member_scan_policies(&pool, root_id, &members)
+                    .await
+                    .unwrap_or_else(|_| panic!("{label}: batched"));
+                let mut out = Vec::new();
+                for (member, got) in members.iter().zip(batched) {
+                    let single = effective_virtual_scan_policy(&pool, root_id, member.id)
+                        .await
+                        .unwrap_or_else(|_| panic!("{label}: single"));
+                    assert_eq!(got, single, "{label}: batched and per-member agree");
+                    out.push((member.id, got.map(|p| p.0)));
+                }
+                out
+            }
+        };
+        let before = read("no policy").await;
+        tdh::enable_proxy_scan(&pool, mid_id, "fail_closed").await;
+        let after = read("nested fail-closed").await;
+
+        cleanup_member_graph(
+            &pool,
+            &[root_id, mid_id, unrelated_id, nested_leaf, direct_leaf],
+            user_id,
+            &[rd, md, ud, ld, dd],
+        )
+        .await;
+
+        assert_eq!(
+            before,
+            vec![(nested_leaf, None), (direct_leaf, None)],
+            "nothing on either member's chain scans"
+        );
+        assert_eq!(
+            after,
+            vec![
+                (nested_leaf, Some(ProxyScanAction::FailClosed)),
+                (direct_leaf, None)
+            ],
+            "the nested virtual's policy reaches its own member only"
+        );
+    }
+
     /// Priority flattening rule (#3840): depth-first pre-order. A nested
     /// virtual's leaves are inlined at the slot the nested virtual occupies
     /// in its parent's priority order, and within the nested virtual by its
@@ -30963,6 +31863,57 @@ mod tests {
         assert!(allowed.is_ok(), "non-matching package must pass through");
 
         curation_cleanup(&pool, repo_id, user_id).await;
+    }
+
+    /// GHSA-mgvw-7cm5-2jcr: through the seam every format handler calls, a
+    /// version-bounded rule on an npm repository is decided by SemVer
+    /// precedence, both for a caller that carries the repository row and for
+    /// the by-id lookup (Cargo, OCI) that does not know the format.
+    #[tokio::test]
+    async fn test_enforce_curation_orders_npm_versions_by_semver() {
+        let Some(pool) = db_helpers::try_pool().await else {
+            return;
+        };
+        let (user_id, repo_id, key) = seed_curated_repo(&pool, "remote", true, None).await;
+        sqlx::query(
+            "INSERT INTO curation_rules (staging_repo_id, package_pattern, version_constraint, \
+             architecture, action, priority, reason, created_by) \
+             VALUES ($1, 'bounded-pkg', '< 2.0.0', '*', 'block', 100, 'version bound', $2)",
+        )
+        .bind(repo_id)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("insert version-bounded block rule");
+        let repo = repo_info_for(repo_id, &key, "remote", true);
+
+        let mut wrong = Vec::new();
+        for (version, blocked) in [
+            ("2.0.0-rc.1", true),
+            ("1.9.9", true),
+            ("2.0.0", false),
+            ("2.0.0+build.1", false),
+        ] {
+            let via_repo = enforce_curation(&pool, &repo, "bounded-pkg", Some(version)).await;
+            let via_lookup = enforce_curation_lookup(
+                &pool,
+                repo_id,
+                &key,
+                "remote",
+                "bounded-pkg",
+                Some(version),
+            )
+            .await;
+            if via_repo.is_err() != blocked || via_lookup.is_err() != blocked {
+                wrong.push(format!(
+                    "{version}: repo blocked={}, lookup blocked={}, want {blocked}",
+                    via_repo.is_err(),
+                    via_lookup.is_err()
+                ));
+            }
+        }
+        curation_cleanup(&pool, repo_id, user_id).await;
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[tokio::test]
@@ -33778,25 +34729,72 @@ mod scan_policy_read_tests {
     }
 
     #[test]
-    fn combined_member_policy_is_the_stricter_of_two() {
-        let (virt, member, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let rows = vec![
-            (virt, row(false, "fail_closed")),
-            (member, row(true, "fail_open")),
-        ];
-        // The virtual's fail-closed action wins even though only the member scans.
+    fn chain_policy_is_the_strictest_side() {
+        let off = row(false, "fail_closed");
+        let open = row(true, "fail_open");
+        let closed = row(true, "fail_closed");
+        let record = row(true, "record_only");
+        let policy = |sides: &[Option<&ScanConfigRow>]| chain_policy(sides.iter().copied());
+        // Two sides, as before: a fail-closed action wins even from a side
+        // that does not itself scan.
         assert_eq!(
-            combined_member_policy(&rows, virt, member).map(|p| p.0),
+            policy(&[Some(&off), Some(&open)]).map(|p| p.0),
             Some(ProxyScanAction::FailClosed)
         );
-        // Neither side scans: no policy.
-        assert_eq!(combined_member_policy(&rows, virt, other), None);
+        // No side scans: no policy.
+        assert_eq!(policy(&[None, None]), None);
+        assert_eq!(policy(&[]), None);
         // Record-only on every enabled side stays record-only.
-        let rec = vec![(member, row(true, "record_only"))];
         assert_eq!(
-            combined_member_policy(&rec, virt, member),
+            policy(&[None, Some(&record)]),
             Some((ProxyScanAction::RecordOnly, ProxySeverityGate::RecordOnly))
         );
+        // A nested virtual in the middle counts like either end.
+        assert_eq!(
+            policy(&[None, Some(&closed), None]).map(|p| p.0),
+            Some(ProxyScanAction::FailClosed)
+        );
+        assert_eq!(
+            policy(&[Some(&record), Some(&open), Some(&record)]).map(|p| p.0),
+            Some(ProxyScanAction::FailOpen)
+        );
+    }
+
+    proptest::proptest! {
+        /// The policy does not depend on the order the sides are read in,
+        /// and adding a side never weakens it: a fail-closed side anywhere
+        /// gives fail-closed, and a scanning side anywhere gives a policy.
+        #[test]
+        fn chain_policy_is_order_independent_and_never_weakened(
+            sides in proptest::collection::vec(
+                proptest::option::of((
+                    proptest::bool::ANY,
+                    proptest::sample::select(vec!["fail_open", "fail_closed", "record_only"]),
+                )),
+                0..6,
+            ),
+            rotate in 0usize..6,
+        ) {
+            let rows: Vec<Option<ScanConfigRow>> = sides
+                .iter()
+                .map(|s| s.map(|(enabled, action)| row(enabled, action)))
+                .collect();
+            let forward = chain_policy(rows.iter().map(|r| r.as_ref()));
+            let mut rotated = rows.clone();
+            if !rotated.is_empty() {
+                let by = rotate % rotated.len();
+                rotated.rotate_left(by);
+            }
+            rotated.reverse();
+            proptest::prop_assert_eq!(forward, chain_policy(rotated.iter().map(|r| r.as_ref())));
+
+            let any_enabled = sides.iter().flatten().any(|(enabled, _)| *enabled);
+            let any_closed = sides.iter().flatten().any(|(_, action)| *action == "fail_closed");
+            proptest::prop_assert_eq!(forward.is_some(), any_enabled);
+            if any_enabled && any_closed {
+                proptest::prop_assert_eq!(forward.map(|p| p.0), Some(ProxyScanAction::FailClosed));
+            }
+        }
     }
 }
 
@@ -33924,8 +34922,7 @@ mod virtual_winner_recording_tests_3844 {
         async fn recorded_at(&self, index: usize, path: &str) -> i64 {
             sqlx::query_scalar(
                 "SELECT COUNT(*) FROM proxy_download_statistics d \
-                 JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-                 WHERE a.repository_id = $1 AND a.path = $2",
+                 WHERE d.repository_id = $1 AND d.path = $2",
             )
             .bind(self.members[index].0)
             .bind(path)
@@ -33939,8 +34936,7 @@ mod virtual_winner_recording_tests_3844 {
         async fn recorded_any(&self, index: usize) -> i64 {
             sqlx::query_scalar(
                 "SELECT COUNT(*) FROM proxy_download_statistics d \
-                 JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-                 WHERE a.repository_id = $1",
+                 WHERE d.repository_id = $1",
             )
             .bind(self.members[index].0)
             .fetch_one(&self.pool)

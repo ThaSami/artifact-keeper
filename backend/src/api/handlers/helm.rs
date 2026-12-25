@@ -1246,15 +1246,19 @@ async fn upload_chart(
         None => None,
     };
 
+    // The upload holds commit with the rows (GHSA-7jgx-44vm-93pr).
+    for id in std::iter::once(artifact_id).chain(prov_artifact_id) {
+        quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, id)
+            .await
+            .map_err(IntoResponse::into_response)?;
+    }
+
     // Until this returns, a fault has left the repository exactly as it was.
     tx.commit()
         .await
         .map_err(|e| proxy_helpers::internal_error("Database", e))?;
 
-    // Post-commit follow-ups. The quarantine hold reads the artifact row back
-    // through the pool, so it can only run once the rows are visible; metadata
-    // recording is best-effort by contract.
-    quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id).await;
+    // Post-commit follow-ups: metadata recording is best-effort by contract.
 
     // Build metadata JSON including the full Chart.yaml data
     let helm_metadata = serde_json::json!({
@@ -1301,8 +1305,6 @@ async fn upload_chart(
     .await;
 
     if let Some(prov_artifact_id) = prov_artifact_id {
-        quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, prov_artifact_id).await;
-
         proxy_helpers::record_artifact_metadata(
             &state.db,
             prov_artifact_id,
@@ -5165,5 +5167,45 @@ mod hosted_serve_verification_4989_tests {
         let (get_0, body_0) = send(tdh::get(format!("/{key}/charts/v4989-0.1.0.tgz"))).await;
         fx.teardown().await;
         tdh::assert_integrity_refusal(get_0, &body_0, b"stored bytes 498X");
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_index_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    const HELD: StatusCode = StatusCode::CONFLICT;
+    const OK: StatusCode = StatusCode::OK;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream dates `index.yaml` at its last publish, so on main it
+    /// was held and no chart resolved. The young chart stays held.
+    #[tokio::test]
+    async fn age_policy_serves_the_index_and_holds_the_young_chart_7237() {
+        let index = b"apiVersion: v1\nentries:\n  demo:\n    - name: demo\n      version: 1.0.0\n      urls: [charts/demo-1.0.0.tgz]\n    - name: demo\n      version: 2.0.0\n      urls: [charts/demo-2.0.0.tgz]\n";
+        tdh::assert_age_policy_statuses(
+            "helm",
+            super::router,
+            vec![
+                file("index.yaml", index, true),
+                file("charts/demo-1.0.0.tgz", b"old chart", false),
+                file("charts/demo-2.0.0.tgz", b"young chart", true),
+            ],
+            &[
+                ("index.yaml", OK),
+                ("charts/demo-1.0.0.tgz", OK),
+                ("charts/demo-2.0.0.tgz", HELD),
+            ],
+        )
+        .await;
     }
 }

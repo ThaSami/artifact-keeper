@@ -584,6 +584,124 @@ async fn acknowledgement_survives_promotion_and_the_verdict_travels_with_it() {
 
 /// A copied verdict is provenance, not a pin: a staging repository can be emptied
 /// after its artifacts were promoted, and the copy keeps its findings.
+/// A scan that could not grade an operating-system package must not reach a
+/// promotion target looking scanned: the target sees it as unscanned. One that
+/// did grade it carries, with the coordinate it was graded as.
+#[tokio::test]
+#[ignore]
+async fn an_os_package_verdict_travels_only_if_it_was_graded() {
+    let mut fx = Fx::new().await;
+    let release_reason = "the distribution release of this operating-system package could not be established, so it was not graded; set the repository's distribution: PUT /api/v1/repositories/{key}/security/os-release";
+    let cases = [
+        ("partial", Some(release_reason), None, false),
+        ("partial", Some("named as an operating-system package in a repository with no distribution release, so it was not graded"), None, false),
+        ("partial", Some("scanned before operating-system packages were graded against a distribution release; rescan to grade it"), None, false),
+        // A complete row with no coordinate graded nothing either.
+        ("complete", None, None, false),
+        (
+            "complete",
+            Some("graded against debian:12, from the package's version marker"),
+            Some("debian|a|1.0-1+deb12u1|debian:12"),
+            true,
+        ),
+    ];
+    for (completeness, reason, pin, carried) in cases {
+        let staging = fx.repo().await;
+        let release = fx.repo().await;
+        sqlx::query("UPDATE repositories SET format = 'debian' WHERE id = ANY($1)")
+            .bind(vec![staging, release])
+            .execute(&fx.pool)
+            .await
+            .expect("debian repositories");
+        sqlx::query("UPDATE scan_policies SET block_unscanned = true WHERE repository_id = $1")
+            .bind(release)
+            .execute(&fx.pool)
+            .await
+            .expect("block_unscanned");
+        let d = digest();
+        let original = fx.artifact(staging, "a_1.0-1+deb12u1_amd64.deb", &d).await;
+        let source = fx.scan(staging, original, "grype", &[]).await;
+        sqlx::query(
+            "UPDATE scan_results SET scan_completeness = $2, scan_completeness_reason = $3, \
+                                     pin_identity = $4 WHERE id = $1",
+        )
+        .bind(source)
+        .bind(completeness)
+        .bind(reason)
+        .bind(pin)
+        .execute(&fx.pool)
+        .await
+        .expect("shape the scan");
+        let promoted = fx.artifact(release, "a_1.0-1+deb12u1_amd64.deb", &d).await;
+        let outcome = FindingAcknowledgementService::new(fx.pool.clone())
+            .carry_to_promoted_artifact(original, promoted, fx.admin_principal())
+            .await
+            .expect("carry");
+        assert_eq!(
+            outcome.verdict_carried, carried,
+            "{completeness} {reason:?}"
+        );
+        assert_eq!(
+            fx.allowed(release, promoted).await,
+            carried,
+            "{completeness} {reason:?}: only a graded verdict satisfies block_unscanned at the target"
+        );
+        if carried {
+            let copied: Option<String> = sqlx::query_scalar(
+                "SELECT pin_identity FROM scan_results WHERE artifact_id = $1 AND source_scan_id = $2",
+            )
+            .bind(promoted)
+            .bind(source)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("the copied verdict");
+            assert_eq!(copied.as_deref(), pin);
+        }
+    }
+    fx.cleanup().await;
+}
+
+/// A verdict on another release than the target's distribution setting does not
+/// arrive looking scanned; one on the same release does.
+#[tokio::test]
+#[ignore]
+async fn an_os_package_verdict_does_not_carry_past_the_targets_setting() {
+    let mut fx = Fx::new().await;
+    for (setting, carried) in [("debian:12", false), ("debian:7", true)] {
+        let staging = fx.repo().await;
+        let release = fx.repo().await;
+        sqlx::query("UPDATE repositories SET format = 'debian' WHERE id = ANY($1)")
+            .bind(vec![staging, release])
+            .execute(&fx.pool)
+            .await
+            .expect("debian repositories");
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, 'os_release', $2)",
+        )
+        .bind(release)
+        .bind(setting)
+        .execute(&fx.pool)
+        .await
+        .expect("setting");
+        let d = digest();
+        let original = fx.artifact(staging, "a_1.0-1+deb7u1_amd64.deb", &d).await;
+        let source = fx.scan(staging, original, "grype", &[]).await;
+        sqlx::query("UPDATE scan_results SET pin_identity = $2 WHERE id = $1")
+            .bind(source)
+            .bind("debian|a|1.0-1+deb7u1|debian:7")
+            .execute(&fx.pool)
+            .await
+            .expect("pin");
+        let promoted = fx.artifact(release, "a_1.0-1+deb7u1_amd64.deb", &d).await;
+        let outcome = FindingAcknowledgementService::new(fx.pool.clone())
+            .carry_to_promoted_artifact(original, promoted, fx.admin_principal())
+            .await
+            .expect("carry");
+        assert_eq!(outcome.verdict_carried, carried, "{setting}");
+    }
+    fx.cleanup().await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn the_source_of_a_carried_verdict_can_still_be_deleted() {
@@ -2566,21 +2684,29 @@ async fn a_decision_that_already_reaches_the_target_opens_its_gate_for_anyone() 
 async fn a_lapsed_or_revoked_decision_opens_no_promotion_gate() {
     let mut fx = Fx::new().await;
     let rig = gate_rig(&mut fx).await;
-    fx.svc
+    let acknowledgement_id = fx
+        .svc
         .acknowledge_finding(
             rig.finding,
             &fx.actor(),
-            "short",
+            "everywhere",
             AcknowledgeOptions {
                 scope: AcknowledgementScope::AllRepositories,
-                expires_at: Some(Utc::now() + Duration::milliseconds(300)),
                 ..Default::default()
             },
         )
         .await
-        .expect("acknowledge");
+        .expect("acknowledge")
+        .acknowledgement_id
+        .expect("decision");
     assert_eq!(gates(&fx, &rig, false).await, (true, true));
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    sqlx::query(
+        "UPDATE finding_acknowledgements SET expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1",
+    )
+    .bind(acknowledgement_id)
+    .execute(&fx.pool)
+    .await
+    .expect("expire the decision");
     assert_eq!(gates(&fx, &rig, true).await, (false, false), "expired");
 
     fx.svc

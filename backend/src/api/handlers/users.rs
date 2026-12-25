@@ -18,9 +18,8 @@ use crate::error::{AppError, Result};
 use crate::models::user::{AuthProvider, User};
 use crate::services::audit_export::details as audit_details;
 use crate::services::audit_service::{
-    api_token_audit_entry, api_token_mint_audit_entry, audit_fire_and_forget,
-    password_change_audit_entry, sessions_invalidated_audit_entry, AuditAction, AuditEntry,
-    ResourceType,
+    api_token_mint_audit_entry, audit_fire_and_forget, password_change_audit_entry,
+    sessions_invalidated_audit_entry, AuditAction, AuditEntry, ResourceType,
 };
 use crate::services::auth_service::{
     invalidate_user_token_cache_entries, invalidate_user_tokens, AuthService,
@@ -619,6 +618,13 @@ pub async fn update_user(
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
+    // The pre-mark above cannot reject an API-token validation that read the
+    // user between it and this UPDATE: that entry is dated after the mark.
+    // Marking again now that the change is committed does.
+    if privilege_changed || matches!(payload.is_active, Some(false)) {
+        invalidate_user_token_cache_entries(id);
+    }
+
     // #3723: the setup gate is latched off at runtime once the ACTIVE built-in
     // admin is no longer pending a password change, and is never re-evaluated
     // on its own. Reactivating that account while it is still flagged
@@ -626,20 +632,24 @@ pub async fn update_user(
     // next gated request on this replica re-checks the DB and refuses until
     // the password is rotated. Other replicas re-arm at their next restart,
     // as with boot-time arming. Only the built-in `admin` arms the gate
-    // (#4634); another admin's pending change is enforced per user instead.
+    // (#4634), and only for its initial setup, not when it was reset or told
+    // to change its password meanwhile (#7430); any other pending change is
+    // enforced per user instead. A failed lookup re-arms too: the next gated
+    // request repeats it.
     if matches!(payload.is_active, Some(true))
         && user.username == crate::api::BUILTIN_ADMIN_USERNAME
         && user.is_admin
         && user.must_change_password
         && user.external_id.is_none()
+        && state.setup_pending_in_db().await.unwrap_or(true)
     {
         state
             .setup_required
             .store(true, std::sync::atomic::Ordering::Relaxed);
         tracing::warn!(
             user_id = %user.id,
-            "Reactivated an admin with a pending password change; setup gate re-armed \
-             until it is rotated"
+            "Reactivated the built-in admin before it finished setup; setup gate re-armed \
+             until its password is changed"
         );
     }
 
@@ -1068,6 +1078,82 @@ pub struct ApiTokenResponse {
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// The repository selector the token is restricted to (#6943), as stored
+    /// at mint (`repo_selector` on the create request, or the restriction a
+    /// repository-restricted credential passed on). Always present: `null`
+    /// for a token with no selector, as on a service-account token listing.
+    #[schema(value_type = Option<Object>, required = true)]
+    pub repo_selector: Option<serde_json::Value>,
+    /// Explicit repository IDs the token is restricted to (from the
+    /// `api_token_repositories` join table), as on a service-account token
+    /// listing. Empty when it has none.
+    pub repository_ids: Vec<Uuid>,
+}
+
+/// The caller-visible tokens of `user_id`, newest first, with each token's
+/// repository restriction (#6943). Shared by `GET /api/v1/users/{id}/tokens`,
+/// `GET /api/v1/users/me/tokens` and `GET /api/v1/profile/access-tokens`;
+/// authorization is the caller's.
+pub(crate) async fn list_api_token_responses(
+    db: &sqlx::PgPool,
+    user_id: Uuid,
+) -> Result<Vec<ApiTokenResponse>> {
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        Uuid,
+        String,
+        String,
+        Vec<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        chrono::DateTime<chrono::Utc>,
+        Option<serde_json::Value>,
+        Vec<Uuid>,
+    )> = sqlx::query_as(
+        r#"
+        SELECT t.id, t.name, t.token_prefix, t.scopes, t.expires_at, t.last_used_at,
+               t.created_at, t.repo_selector,
+               ARRAY(
+                   SELECT r.repo_id FROM api_token_repositories r
+                   WHERE r.token_id = t.id
+                   ORDER BY r.repo_id
+               ) AS repository_ids
+        FROM api_tokens t
+        WHERE t.user_id = $1 AND t.revoked_at IS NULL
+        ORDER BY t.created_at DESC
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                name,
+                token_prefix,
+                scopes,
+                expires_at,
+                last_used_at,
+                created_at,
+                repo_selector,
+                repository_ids,
+            )| ApiTokenResponse {
+                id,
+                name,
+                token_prefix,
+                scopes,
+                expires_at,
+                last_used_at,
+                created_at,
+                repo_selector,
+                repository_ids,
+            },
+        )
+        .collect())
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -1120,32 +1206,7 @@ async fn list_user_tokens_inner(
     state: &SharedState,
     id: Uuid,
 ) -> Result<Json<ApiTokenListResponse>> {
-    let tokens = sqlx::query!(
-        r#"
-        SELECT id, name, token_prefix, scopes, expires_at, last_used_at, created_at
-        FROM api_tokens
-        WHERE user_id = $1 AND revoked_at IS NULL
-        ORDER BY created_at DESC
-        "#,
-        id
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let items = tokens
-        .into_iter()
-        .map(|t| ApiTokenResponse {
-            id: t.id,
-            name: t.name,
-            token_prefix: t.token_prefix,
-            scopes: t.scopes,
-            expires_at: t.expires_at,
-            last_used_at: t.last_used_at,
-            created_at: t.created_at,
-        })
-        .collect();
-
+    let items = list_api_token_responses(&state.db, id).await?;
     Ok(Json(ApiTokenListResponse { items }))
 }
 
@@ -1172,12 +1233,13 @@ pub async fn create_api_token(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
     // 400, not axum's 422, for a refused unknown field (#4226).
     crate::api::extractors::Json(payload): crate::api::extractors::Json<CreateUserApiTokenRequest>,
 ) -> Result<Json<ApiTokenCreatedResponse>> {
     // Users can only create tokens for themselves unless admin
     auth.require_self_or_admin(id, "Cannot create tokens for other users")?;
-    create_api_token_inner(&state, &auth, id, payload).await
+    create_api_token_inner(&state, &auth, &headers, id, payload).await
 }
 
 /// Shared token-mint for both `POST /users/:id/tokens` (self-or-admin) and
@@ -1187,6 +1249,7 @@ pub async fn create_api_token(
 async fn create_api_token_inner(
     state: &SharedState,
     auth: &AuthExtension,
+    headers: &axum::http::HeaderMap,
     id: Uuid,
     payload: CreateUserApiTokenRequest,
 ) -> Result<Json<ApiTokenCreatedResponse>> {
@@ -1198,6 +1261,13 @@ async fn create_api_token_inner(
     // `write:users`.
     crate::services::token_service::enforce_admin_only_scopes(&payload.scopes, auth.is_admin)
         .map_err(AppError::Authorization)?;
+
+    // A CI OIDC exchanged credential must not outlive its CI token by minting
+    // an API token, as `/profile/access-tokens`, `/auth/tokens` and the
+    // repository-token route already refuse (GHSA-rcx4-wrm2-5m2r). Keyed on
+    // the caller, so an administrator can still issue a token for a CI
+    // account through `/users/{id}/tokens`.
+    crate::services::token_service::refuse_ci_account_mint(&state.db, auth.user_id).await?;
 
     // Delegation ceiling (#2996): a scoped credential may not mint a token
     // that exceeds its own scopes. Interactive sessions (`scopes: None`)
@@ -1218,8 +1288,18 @@ async fn create_api_token_inner(
     };
 
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+    // The new token expires no later than the credential minting it, and is
+    // revoked with it (GHSA-756c-4f93-5cmr).
+    let presenter =
+        crate::api::middleware::auth::mint_presenter(&auth_service, headers, auth).await?;
     let minted = auth_service
-        .generate_api_token_with_policy(id, &payload.name, payload.scopes, payload.expires_in_days)
+        .generate_api_token_with_policy(
+            id,
+            &payload.name,
+            payload.scopes,
+            payload.expires_in_days,
+            presenter,
+        )
         .await?;
     // If this write fails the plaintext is never returned, so the
     // unrestricted row is unusable.
@@ -1290,19 +1370,13 @@ async fn revoke_api_token_inner(
     token_id: Uuid,
 ) -> Result<()> {
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
-    auth_service.revoke_api_token(token_id, user_id).await?;
-
-    audit_fire_and_forget(
-        state.db.clone(),
-        api_token_audit_entry(
-            AuditAction::ApiTokenRevoked,
-            auth.user_id,
-            token_id,
-            None,
-            "user",
-        ),
-    )
-    .await;
+    // The root's API_TOKEN_REVOKED row is written by the call that revokes
+    // it, before the cascade, so a cascade error and the retry it invites
+    // cannot lose it; a repeat DELETE only finishes the cascade
+    // (GHSA-756c-4f93-5cmr).
+    auth_service
+        .revoke_api_token_as(token_id, user_id, auth.user_id, Some("user"))
+        .await?;
 
     Ok(())
 }
@@ -1345,7 +1419,8 @@ pub async fn change_password(
 
 /// Shared password-change for both `POST /users/:id/password` (self-or-admin)
 /// and `POST /users/me/password` (self only). Ownership is enforced by the
-/// caller; the current-password check (`auth.user_id == id && !auth.is_admin`)
+/// caller; the current-password check (own password, unless an admin in an
+/// interactive session)
 /// and the configurable password policy are enforced HERE so both routes keep
 /// the #1315/#1026 invariants. Both routes ride the password-change rate-limit
 /// layer (they are registered in `self_password_router`).
@@ -1373,8 +1448,17 @@ async fn change_password_inner(
         .0
         .ok_or_else(|| AppError::Validation("Cannot change password for SSO users".to_string()))?;
 
-    // For non-admins changing their own password, verify current password
-    if auth.user_id == id && !auth.is_admin {
+    // Changing one's own password needs the current one, except for an admin
+    // in an interactive session. A credential minted from a token (an API
+    // token, or a JWT exchanged from one: `scopes` is `Some`) or restricted to
+    // repositories always needs it, admin or not, so a leaked token cannot
+    // take over its owner's account (GHSA-8jr5-m466-gr96).
+    let token_credential = auth.scopes.is_some()
+        || matches!(
+            auth.access_scope(),
+            crate::models::access_scope::AccessScope::Restricted(_)
+        );
+    if auth.user_id == id && (!auth.is_admin || token_credential) {
         let current_password = payload
             .current_password
             .ok_or_else(|| AppError::Validation("Current password required".to_string()))?;
@@ -1414,7 +1498,7 @@ async fn change_password_inner(
 
     // Update password and clear must_change_password flag
     let result = sqlx::query(
-        "UPDATE users SET password_hash = $2, must_change_password = false, password_changed_at = NOW(), updated_at = NOW() WHERE id = $1",
+        "UPDATE users SET password_hash = $2, must_change_password = false, setup_pending = false, password_changed_at = NOW(), updated_at = NOW() WHERE id = $1",
     )
     .bind(id)
     .bind(&new_hash)
@@ -1582,8 +1666,9 @@ pub async fn reset_password(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    // Update password and set must_change_password=true
-    sqlx::query("UPDATE users SET password_hash = $1, must_change_password = true, password_changed_at = NOW(), updated_at = NOW() WHERE id = $2")
+    // Update password and set must_change_password=true. The account no longer
+    // has the password it was provisioned with, so this is not setup (#7430).
+    sqlx::query("UPDATE users SET password_hash = $1, must_change_password = true, setup_pending = false, password_changed_at = NOW(), updated_at = NOW() WHERE id = $2")
         .bind(&password_hash)
         .bind(id)
         .execute(&mut *tx)
@@ -1780,11 +1865,17 @@ pub async fn force_password_change(
         ));
     }
 
-    sqlx::query("UPDATE users SET must_change_password = true, updated_at = NOW() WHERE id = $1")
-        .bind(id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    // Setup that is pending stays pending, but forcing a change does not start
+    // it (#7430): `must_change_password` on the right is the old value.
+    sqlx::query(
+        "UPDATE users SET must_change_password = true, \
+             setup_pending = setup_pending AND must_change_password, updated_at = NOW() \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
 
     // Invalidate existing sessions so the user must re-authenticate.
     // See change_password for the cache-invalidation rationale (#1023/#1027).
@@ -1889,10 +1980,11 @@ pub async fn list_current_user_tokens(
 pub async fn create_current_user_api_token(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
+    headers: axum::http::HeaderMap,
     // 400, not axum's 422, for a refused unknown field (#4226).
     crate::api::extractors::Json(payload): crate::api::extractors::Json<CreateUserApiTokenRequest>,
 ) -> Result<Json<ApiTokenCreatedResponse>> {
-    create_api_token_inner(&state, &auth, auth.user_id, payload).await
+    create_api_token_inner(&state, &auth, &headers, auth.user_id, payload).await
 }
 
 /// Revoke one of the authenticated caller's own API tokens.
@@ -2673,11 +2765,18 @@ mod tests {
             expires_at: Some(now),
             last_used_at: None,
             created_at: now,
+            repo_selector: None,
+            repository_ids: vec![],
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["name"], "test_token");
         assert_eq!(json["token_prefix"], "ak_");
         assert!(json["last_used_at"].is_null());
+        // #6943: an unrestricted token reports `repo_selector: null`, present,
+        // not absent (the web reads an absent field as "not reported").
+        assert!(json.as_object().unwrap().contains_key("repo_selector"));
+        assert!(json["repo_selector"].is_null());
+        assert_eq!(json["repository_ids"], serde_json::json!([]));
     }
 
     #[test]
@@ -4600,5 +4699,289 @@ mod password_audit_tests {
             "change_password with a PBKDF2 current hash failed: {:?}",
             changed.err()
         );
+    }
+}
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod scoped_admin_token_escalation_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::{Body, Bytes};
+    use axum::http::{Request, StatusCode};
+
+    async fn call(
+        state: &crate::api::SharedState,
+        method: &str,
+        uri: String,
+        bearer: &str,
+        body: serde_json::Value,
+    ) -> StatusCode {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::from(Bytes::from(body.to_string())))
+            .expect("request");
+        tdh::send(crate::api::routes::create_router(state.clone()), req)
+            .await
+            .0
+    }
+
+    /// GHSA-8jr5-m466-gr96, through the real router and auth middleware. An
+    /// admin's API token carrying the `admin` scope but restricted to one
+    /// repository is not an administrator: it cannot create an admin user,
+    /// promote a user, or change its owner's password without the current
+    /// one. An unrestricted admin token can still create users, and also needs
+    /// the current password to change its own.
+    #[tokio::test]
+    async fn repo_restricted_admin_token_cannot_escalate() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (admin_id, _) = tdh::create_user(&fx.pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(admin_id)
+            .execute(&fx.pool)
+            .await
+            .expect("promote admin");
+        let auth_service = crate::services::auth_service::AuthService::new(
+            fx.state.db.clone(),
+            std::sync::Arc::new(fx.state.config.clone()),
+        );
+        let (open_token, _) = auth_service
+            .generate_api_token(admin_id, "esc-open", vec!["admin".into()], None)
+            .await
+            .expect("mint unrestricted admin token");
+        let (pinned_token, pinned_id) = auth_service
+            .generate_api_token(admin_id, "esc-pinned", vec!["admin".into()], None)
+            .await
+            .expect("mint restricted admin token");
+        sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
+            .bind(pinned_id)
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("restrict token to the fixture repository");
+
+        let new_user = |tag: &str| {
+            let name = format!("esc-{tag}-{}", uuid::Uuid::new_v4().simple());
+            serde_json::json!({
+                "username": name,
+                "email": format!("{name}@test.local"),
+                "password": "Escalation-Test-Passw0rd!",
+                "is_admin": true,
+            })
+        };
+        let pinned_create = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users".into(),
+            &pinned_token,
+            new_user("pinned"),
+        )
+        .await;
+        let pinned_promote = call(
+            &fx.state,
+            "PATCH",
+            format!("/api/v1/users/{}", fx.user_id),
+            &pinned_token,
+            serde_json::json!({"is_admin": true}),
+        )
+        .await;
+        let pinned_password = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users/me/password".into(),
+            &pinned_token,
+            serde_json::json!({"new_password": "Escalation-New-Passw0rd!"}),
+        )
+        .await;
+        let open_password = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users/me/password".into(),
+            &open_token,
+            serde_json::json!({"new_password": "Escalation-New-Passw0rd!"}),
+        )
+        .await;
+        let open_create = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users".into(),
+            &open_token,
+            new_user("open"),
+        )
+        .await;
+        let promoted: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+            .bind(fx.user_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("read fixture user");
+
+        let _ = sqlx::query(
+            "DELETE FROM users WHERE username LIKE 'esc-%' AND email LIKE '%@test.local'",
+        )
+        .execute(&fx.pool)
+        .await;
+        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+            .bind(admin_id)
+            .execute(&fx.pool)
+            .await;
+        tdh::cleanup_user(&fx.pool, admin_id).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            pinned_create,
+            StatusCode::FORBIDDEN,
+            "restricted token creates an admin user"
+        );
+        assert_eq!(
+            pinned_promote,
+            StatusCode::FORBIDDEN,
+            "restricted token promotes a user"
+        );
+        assert!(!promoted, "the fixture user stayed a non-admin");
+        assert!(
+            pinned_password.is_client_error(),
+            "restricted token changes the password without the current one: {pinned_password}"
+        );
+        assert!(
+            open_password.is_client_error(),
+            "an API token changes its owner's password without the current one: {open_password}"
+        );
+        assert!(
+            open_create.is_success(),
+            "unrestricted admin token creates a user: {open_create}"
+        );
+    }
+}
+
+/// #6943: every personal-token listing reports each token's repository
+/// restriction, through the real router and auth middleware.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod token_list_restriction_tests_6943 {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::{Body, Bytes};
+    use axum::http::{Request, StatusCode};
+
+    async fn call(
+        state: &crate::api::SharedState,
+        method: &str,
+        uri: &str,
+        bearer: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(match body {
+                Some(b) => Body::from(Bytes::from(b.to_string())),
+                None => Body::empty(),
+            })
+            .expect("request");
+        let (status, bytes) =
+            tdh::send(crate::api::routes::create_router(state.clone()), req).await;
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    fn item<'a>(list: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+        list["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .find(|t| t["id"] == id)
+            .unwrap_or_else(|| panic!("token {id} missing from {list}"))
+    }
+
+    #[tokio::test]
+    async fn token_listings_report_the_repository_restriction() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let auth_service = crate::services::auth_service::AuthService::new(
+            fx.state.db.clone(),
+            std::sync::Arc::new(fx.state.config.clone()),
+        );
+        let user =
+            sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
+                .bind(fx.user_id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("fetch user");
+        let session = auth_service
+            .generate_tokens(&user)
+            .expect("mint session")
+            .access_token;
+
+        // Minted through the API: one unrestricted, one with a selector.
+        let selector = serde_json::json!({ "match_repos": [fx.repo_id] });
+        let (status, open) = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users/me/tokens",
+            &session,
+            Some(serde_json::json!({"name": "open-6943", "scopes": ["read:artifacts"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{open}");
+        let (status, pinned) = call(
+            &fx.state,
+            "POST",
+            "/api/v1/users/me/tokens",
+            &session,
+            Some(serde_json::json!({
+                "name": "pinned-6943",
+                "scopes": ["read:artifacts"],
+                "repo_selector": selector,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pinned}");
+        // And one restricted by explicit join-table rows, the form a
+        // service-account `repository_ids` mint stores.
+        let (_, rows_id) = auth_service
+            .generate_api_token(fx.user_id, "rows-6943", vec!["read:artifacts".into()], None)
+            .await
+            .expect("mint rows token");
+        sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
+            .bind(rows_id)
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("restrict token by row");
+
+        let open_id = open["id"].as_str().expect("open id").to_string();
+        let pinned_id = pinned["id"].as_str().expect("pinned id").to_string();
+        let rows_id = rows_id.to_string();
+        let repo = serde_json::json!([fx.repo_id]);
+        for uri in [
+            format!("/api/v1/users/{}/tokens", fx.user_id),
+            "/api/v1/users/me/tokens".to_string(),
+            "/api/v1/profile/access-tokens".to_string(),
+        ] {
+            let (status, list) = call(&fx.state, "GET", &uri, &session, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {list}");
+
+            let t = item(&list, &open_id);
+            assert!(
+                t.as_object().unwrap().contains_key("repo_selector"),
+                "{uri}: an unrestricted token must report repo_selector: null, not omit it: {t}"
+            );
+            assert!(t["repo_selector"].is_null(), "{uri}: {t}");
+            assert_eq!(t["repository_ids"], serde_json::json!([]), "{uri}: {t}");
+
+            let t = item(&list, &pinned_id);
+            assert_eq!(t["repo_selector"], selector, "{uri}: {t}");
+            assert_eq!(t["repository_ids"], serde_json::json!([]), "{uri}: {t}");
+
+            let t = item(&list, &rows_id);
+            assert!(t["repo_selector"].is_null(), "{uri}: {t}");
+            assert_eq!(t["repository_ids"], repo, "{uri}: {t}");
+        }
     }
 }
