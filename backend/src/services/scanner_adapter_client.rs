@@ -36,6 +36,9 @@
 //! scans have no grype `dir:`-mode fallback covering the same surface.
 
 use std::path::Path;
+use std::sync::Arc;
+
+use tempfile::NamedTempFile;
 
 use crate::error::{AppError, Result};
 use crate::services::image_scanner::TrivyReport;
@@ -815,9 +818,10 @@ impl TrivyEngine {
         &self,
         client: &ScannerAdapterFsClient,
         dir: &Path,
+        spool_dir: &Path,
         cap_bytes: u64,
     ) -> Result<AdapterFsScan> {
-        let tar = tar_workspace_capped_async(dir, cap_bytes).await?;
+        let tar = tar_workspace_capped_async(dir, spool_dir, cap_bytes).await?;
         let body = client.scan_workspace_tar(tar).await?;
         if let Some(ver) = body.scanner_version.filter(|v| !v.is_empty()) {
             let normalized = if ver.starts_with("trivy-") {
@@ -876,6 +880,40 @@ pub(crate) struct ScannerAdapterFsClient {
     /// Redirects disabled so a `302 Found` "report not ready" is observed
     /// rather than followed.
     poll_http: reqwest::Client,
+    /// `X-Scan-Client` on uploads, see [`fs_scan_client_header`].
+    scan_client: Option<reqwest::header::HeaderValue>,
+}
+
+/// Header naming the adapter client of a filesystem upload (#5944).
+const SCAN_CLIENT_HEADER: &str = "X-Scan-Client";
+
+/// The adapter's client key for a registry URL, `clientKey` in
+/// `docker/scanner-adapter/sched.go`: trimmed, `http://` then `https://`
+/// dropped, trailing slashes dropped, everything up to the last `@` dropped,
+/// lowercased. `None` for a non-ASCII URL, where Go and Rust lowercasing may
+/// differ. Pinned to the adapter by `testdata/client_key_vectors.json`.
+fn adapter_client_key(registry_url: &str) -> Option<String> {
+    let host = registry_url.trim();
+    if !host.is_ascii() {
+        return None;
+    }
+    let host = host.strip_prefix("http://").unwrap_or(host);
+    let host = host.strip_prefix("https://").unwrap_or(host);
+    let host = host.trim_end_matches('/');
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    Some(host.to_ascii_lowercase())
+}
+
+/// `X-Scan-Client` for filesystem uploads (#6635): the adapter's client key
+/// for the registry URL image scans send, so both count against one client
+/// in the adapter's limits file. Only a key the adapter maps back to itself
+/// is sent, otherwise nothing and the adapter keys the upload by remote IP.
+fn fs_scan_client_header(registry_url: &str) -> Option<String> {
+    let key = adapter_client_key(registry_url)?;
+    let sendable = !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_graphic())
+        && adapter_client_key(&key).as_deref() == Some(key.as_str());
+    sendable.then_some(key)
 }
 
 impl ScannerAdapterFsClient {
@@ -887,7 +925,17 @@ impl ScannerAdapterFsClient {
     const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
     pub fn new(adapter_url: String) -> Self {
+        let registry_url = crate::services::image_scanner::configured_adapter_registry_url();
         Self::with_auth(adapter_url, AdapterAuth::from_env())
+            .with_scan_client(registry_url.as_deref())
+    }
+
+    /// Name uploads after `registry_url`, the one image scans send (#6635).
+    fn with_scan_client(mut self, registry_url: Option<&str>) -> Self {
+        self.scan_client = registry_url
+            .and_then(fs_scan_client_header)
+            .and_then(|key| reqwest::header::HeaderValue::from_str(&key).ok());
+        self
     }
 
     /// Build a client that authenticates with `auth` (#5948).
@@ -909,6 +957,7 @@ impl ScannerAdapterFsClient {
                 .build()
                 .unwrap_or_default(),
             auth,
+            scan_client: None,
         }
     }
 
@@ -916,12 +965,12 @@ impl ScannerAdapterFsClient {
     /// The single public entry point: readiness gate, submit, poll -- again,
     /// with the same tar, when the adapter lost the job or trivy's cache
     /// lock failed it (#5657).
-    pub async fn scan_workspace_tar(&self, tar: Vec<u8>) -> Result<FsScanReportBody> {
-        let tar = bytes::Bytes::from(tar);
+    pub async fn scan_workspace_tar(&self, tar: NamedTempFile) -> Result<FsScanReportBody> {
+        let tar = Arc::new(tar);
         let (this, tar) = (self, &tar);
         with_adapter_resubmits("Scanner-adapter filesystem scan", move || async move {
             this.ensure_ready().await?;
-            let scan_id = this.submit(tar.clone()).await?;
+            let scan_id = this.submit(Arc::clone(tar)).await?;
             this.poll_report(&scan_id).await
         })
         .await
@@ -954,7 +1003,9 @@ impl ScannerAdapterFsClient {
 
     /// Gate on `/probe/ready`: three attempts, or within
     /// `SCANNER_ADAPTER_READY_TIMEOUT_SECS` when set (#5945). Any failure
-    /// here is an availability state, not a scan failure.
+    /// here is an availability state, not a scan failure. Every failed
+    /// attempt counts `ak_scanner_health_check_failures_total{scanner="trivy"}`
+    /// like the image path, so an autoscaler sees a refused fs scan (#6634).
     async fn ensure_ready(&self) -> Result<()> {
         if let Some(why) = self.auth.unusable() {
             return Err(self.unavailable(why));
@@ -967,6 +1018,10 @@ impl ScannerAdapterFsClient {
             wait,
             |t| probe_adapter_ready(&self.http, &url, t),
             |attempt, kind, detail| {
+                crate::services::metrics_service::record_scanner_health_check_failure(
+                    "trivy",
+                    kind.metric_reason(),
+                );
                 if fixed {
                     tracing::warn!(
                         "scanner-adapter fs readiness attempt {}/{} failed: {} ({})",
@@ -1002,7 +1057,20 @@ impl ScannerAdapterFsClient {
     /// POST the tar body; returns the adapter-assigned job id. Transport
     /// errors and 503s are availability; any other adapter response that is
     /// not a valid accepted job is fail-closed `Internal`.
-    async fn submit(&self, tar: bytes::Bytes) -> Result<String> {
+    async fn submit(&self, tar: Arc<NamedTempFile>) -> Result<String> {
+        // Reopen the same file with an independent offset for each resubmission.
+        // A cloned file descriptor would share the previous upload's cursor.
+        let file = tokio::task::spawn_blocking(move || tar.reopen())
+            .await
+            .map_err(|e| AppError::Internal(format!("Workspace tar reopen task failed: {e}")))?
+            .map_err(|e| AppError::Internal(format!("Failed to reopen workspace tar: {e}")))?;
+        let file = tokio::fs::File::from_std(file);
+        let len = file
+            .metadata()
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed to stat workspace tar: {e}")))?
+            .len();
+        let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
         let url = format!("{}/api/v1/filesystem/scan", self.adapter_url);
         let mut req = self
             .http
@@ -1013,8 +1081,12 @@ impl ScannerAdapterFsClient {
             let (name, value) = crate::services::scan_queue::BACKGROUND_PRIORITY_HEADER;
             req = req.header(name, value);
         }
+        if let Some(client) = &self.scan_client {
+            req = req.header(SCAN_CLIENT_HEADER, client.clone());
+        }
         let resp = req
-            .body(tar)
+            .header(reqwest::header::CONTENT_LENGTH, len)
+            .body(reqwest::Body::wrap_stream(stream))
             .send()
             .await
             .map_err(|e| self.unreachable(format!("workspace upload failed: {}", e)))?;
@@ -1121,17 +1193,21 @@ impl ScannerAdapterFsClient {
     }
 }
 
-/// Tar a prepared scan workspace into memory, enforcing `cap_bytes` over the
-/// cumulative regular-file size. Symlinks are archived as links (never
-/// followed), so an in-rootfs `var/run -> /run` cannot pull host content into
-/// the upload.
-///
-/// Over-cap is an availability decision, not a scan failure: the artifact is
-/// too large to ship to the sidecar, so the scan degrades to `not_applicable`
-/// via [`AppError::ScannerEngineUnavailable`] rather than buffering an
-/// unbounded tree in memory (availability/OOM guard).
-pub(crate) fn tar_workspace_capped(dir: &Path, cap_bytes: u64) -> Result<Vec<u8>> {
-    let mut builder = tar::Builder::new(Vec::new());
+/// Spool beside the scan jobs under SCAN_WORKSPACE_PATH. The spool must stay
+/// outside the walked tree. The caller retains the file through polling and
+/// retries, and dropping it removes the archive even on errors or cancellation.
+/// The cap still counts regular file bytes, excluding tar headers and padding.
+pub(crate) fn tar_workspace_capped(
+    dir: &Path,
+    spool_dir: &Path,
+    cap_bytes: u64,
+) -> Result<NamedTempFile> {
+    let spool = NamedTempFile::new_in(spool_dir).map_err(|e| {
+        AppError::Internal(format!(
+            "Failed to create workspace tar in SCAN_WORKSPACE_PATH: {e}"
+        ))
+    })?;
+    let mut builder = tar::Builder::new(spool);
     builder.follow_symlinks(false);
     let mut total_bytes: u64 = 0;
 
@@ -1148,8 +1224,10 @@ pub(crate) fn tar_workspace_capped(dir: &Path, cap_bytes: u64) -> Result<Vec<u8>
             .map_err(|e| AppError::Internal(format!("Workspace entry escaped its root: {}", e)))?;
 
         if entry.file_type().is_file() {
-            total_bytes =
-                total_bytes.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            let metadata = entry.metadata().map_err(|e| {
+                AppError::Internal(format!("Failed to stat scan workspace entry: {e}"))
+            })?;
+            total_bytes = total_bytes.saturating_add(metadata.len());
             if total_bytes > cap_bytes {
                 return Err(AppError::ScannerEngineUnavailable(format!(
                     "Scan workspace exceeds the {} byte adapter upload budget; \
@@ -1176,9 +1254,14 @@ pub(crate) fn tar_workspace_capped(dir: &Path, cap_bytes: u64) -> Result<Vec<u8>
 
 /// Async wrapper for [`tar_workspace_capped`]: the walk + tar build is
 /// blocking I/O, so it runs on the blocking pool.
-pub(crate) async fn tar_workspace_capped_async(dir: &Path, cap_bytes: u64) -> Result<Vec<u8>> {
+async fn tar_workspace_capped_async(
+    dir: &Path,
+    spool_dir: &Path,
+    cap_bytes: u64,
+) -> Result<NamedTempFile> {
     let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || tar_workspace_capped(&dir, cap_bytes))
+    let spool_dir = spool_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || tar_workspace_capped(&dir, &spool_dir, cap_bytes))
         .await
         .map_err(|e| AppError::Internal(format!("Workspace tar task failed: {}", e)))?
 }
@@ -1676,10 +1759,10 @@ mod tests {
         );
     }
 
-    fn tiny_tar() -> Vec<u8> {
+    fn tiny_tar() -> NamedTempFile {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("composer.lock"), b"{}").unwrap();
-        tar_workspace_capped(dir.path(), 1024 * 1024).unwrap()
+        tar_workspace_capped(dir.path(), &std::env::temp_dir(), 1024 * 1024).unwrap()
     }
 
     /// A ready adapter + successful job round-trips trivy's NATIVE report:
@@ -1762,6 +1845,67 @@ mod tests {
         }
     }
 
+    /// #6635: the key matches the adapter's `clientKey` byte for byte on
+    /// the vectors its Go tests read, and only a key it maps back to itself
+    /// goes out as `X-Scan-Client`.
+    #[test]
+    fn test_adapter_client_key_matches_the_adapter_vectors() {
+        let file: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docker/scanner-adapter/testdata/client_key_vectors.json"
+        ))
+        .expect("vectors parse");
+        let vectors = file["vectors"].as_array().expect("vectors array");
+        assert!(!vectors.is_empty());
+        for v in vectors {
+            let url = v["url"].as_str().expect("url");
+            let key = v["key"].as_str().expect("key");
+            let header = v["header"].as_str();
+            match adapter_client_key(url) {
+                Some(got) => assert_eq!(got, key, "adapter_client_key({url:?})"),
+                None => assert!(!url.trim().is_ascii(), "{url:?} is ASCII, needs a key"),
+            }
+            assert_eq!(
+                fs_scan_client_header(url).as_deref(),
+                header,
+                "fs_scan_client_header({url:?})"
+            );
+        }
+    }
+
+    /// #6635: an upload names its client after the registry URL image scans
+    /// send, and sends no `X-Scan-Client` without one.
+    #[tokio::test]
+    async fn test_fs_upload_scan_client_header_follows_the_registry_url() {
+        let body = serde_json::json!({ "report": {"Results": []} });
+        for (registry_url, want) in [
+            (
+                Some("https://user:pw@AK.Example:8443/"),
+                Some("ak.example:8443"),
+            ),
+            (Some("HTTPS://AK.Example"), None),
+            (None, None),
+        ] {
+            let server = MockServer::start().await;
+            mount_fs_scan_success(&server, "fs-client", body.clone()).await;
+            let client = ScannerAdapterFsClient::with_auth(server.uri(), AdapterAuth::None)
+                .with_scan_client(registry_url);
+            client.scan_workspace_tar(tiny_tar()).await.expect("scan");
+            let requests = server.received_requests().await.unwrap_or_default();
+            let submit = requests
+                .iter()
+                .find(|r| r.method == wiremock::http::Method::POST)
+                .expect("an upload");
+            assert_eq!(
+                submit
+                    .headers
+                    .get("x-scan-client")
+                    .and_then(|v| v.to_str().ok()),
+                want,
+                "registry_url={registry_url:?}"
+            );
+        }
+    }
+
     /// An unreachable adapter is an availability state: the scan must degrade
     /// (ScannerEngineUnavailable -> not_applicable, #2324), NOT fail closed.
     #[tokio::test]
@@ -1804,6 +1948,69 @@ mod tests {
             matches!(err, AppError::ScannerEngineUnavailable(_)),
             "a 503 readiness probe must be ScannerEngineUnavailable, got {err:?}"
         );
+    }
+
+    fn health_check_failures(
+        snapshotter: &metrics_util::debugging::Snapshotter,
+        reason: &str,
+    ) -> u64 {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(key, ..)| {
+                key.key().name() == "ak_scanner_health_check_failures_total"
+                    && key
+                        .key()
+                        .labels()
+                        .any(|l| l.key() == "reason" && l.value() == reason)
+                    && key
+                        .key()
+                        .labels()
+                        .any(|l| l.key() == "scanner" && l.value() == "trivy")
+            })
+            .map(|(.., value)| match value {
+                metrics_util::debugging::DebugValue::Counter(n) => n,
+                other => panic!("expected a counter, got {other:?}"),
+            })
+            .unwrap_or(0)
+    }
+
+    /// An fs scan refused at the readiness gate moves the same counter as
+    /// the image path, once per failed attempt, so an autoscaler waking the
+    /// adapter from zero sees it (#6634).
+    #[tokio::test]
+    async fn test_fs_not_ready_counts_health_check_failures() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/probe/ready"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let err = ScannerAdapterFsClient::new(server.uri())
+            .with_ready_wait(AdapterReadyWait::Fixed)
+            .scan_workspace_tar(tiny_tar())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::ScannerEngineUnavailable(_)));
+        assert_eq!(health_check_failures(&snapshotter, "unhealthy"), 3);
+        assert_eq!(health_check_failures(&snapshotter, "unreachable"), 0);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let err = ScannerAdapterFsClient::new(closed)
+            .with_ready_wait(AdapterReadyWait::Fixed)
+            .scan_workspace_tar(tiny_tar())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::ScannerEngineUnavailable(_)));
+        assert_eq!(health_check_failures(&snapshotter, "unreachable"), 3);
     }
 
     /// A FAILED job (report 500) means the engine ran and broke: fail closed
@@ -1891,10 +2098,14 @@ mod tests {
         mount_fs_report(&server, "fs-new", ok_fs_report()).await;
 
         let client = ScannerAdapterFsClient::new(server.uri());
+        let spool = tiny_tar();
+        let path = spool.path().to_owned();
+        let expected = std::fs::read(&path).unwrap();
         client
-            .scan_workspace_tar(tiny_tar())
+            .scan_workspace_tar(spool)
             .await
             .expect("a lost scan id must be resubmitted");
+        assert!(!path.exists());
         assert_eq!(fs_posts(&server).await, 2);
         // The same workspace both times.
         let bodies: Vec<Vec<u8>> = server
@@ -1903,8 +2114,12 @@ mod tests {
             .unwrap()
             .into_iter()
             .filter(|r| r.method == wiremock::http::Method::POST)
-            .map(|r| r.body)
+            .map(|r| {
+                assert_eq!(r.headers["content-length"], expected.len().to_string());
+                r.body
+            })
             .collect();
+        assert_eq!(bodies[0], expected);
         assert_eq!(bodies[0], bodies[1]);
     }
 
@@ -2145,6 +2360,35 @@ mod tests {
     // tar_workspace_capped
     // -------------------------------------------------------------------
 
+    #[tokio::test]
+    async fn dropping_scan_removes_workspace_tar() {
+        let server = MockServer::start().await;
+        mount_fs_ready_and_submit(&server, "pending").await;
+        mount_fs_report(
+            &server,
+            "pending",
+            ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(60)),
+        )
+        .await;
+        let client = ScannerAdapterFsClient::new(server.uri());
+        let spool = tiny_tar();
+        let path = spool.path().to_owned();
+        {
+            let scan = client.scan_workspace_tar(spool);
+            tokio::pin!(scan);
+            tokio::select! {
+                result = &mut scan => panic!("scan ended before cancellation: {result:?}"),
+                _ = async {
+                    while fs_posts(&server).await == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                } => assert!(path.exists()),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no upload"),
+            }
+        }
+        assert!(!path.exists());
+    }
+
     /// The tar round-trips regular files under nested directories.
     #[test]
     fn test_tar_workspace_contains_files() {
@@ -2153,9 +2397,9 @@ mod tests {
         std::fs::write(dir.path().join("nested/go.sum"), b"example v1\n").unwrap();
         std::fs::write(dir.path().join("Cargo.lock"), b"[[package]]\n").unwrap();
 
-        let tar_bytes = tar_workspace_capped(dir.path(), 1024 * 1024).unwrap();
+        let spool = tar_workspace_capped(dir.path(), &std::env::temp_dir(), 1024 * 1024).unwrap();
 
-        let mut archive = tar::Archive::new(std::io::Cursor::new(tar_bytes));
+        let mut archive = tar::Archive::new(spool.reopen().unwrap());
         let names: Vec<String> = archive
             .entries()
             .unwrap()
@@ -2166,14 +2410,16 @@ mod tests {
     }
 
     /// Over-cap workspaces degrade to `not_applicable` (availability guard):
-    /// the tar is refused BEFORE buffering the tree, and the error variant is
+    /// the partial spool is removed and the error variant is
     /// ScannerEngineUnavailable, never a hard failure.
     #[test]
     fn test_tar_workspace_over_cap_is_engine_unavailable() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("big.bin"), vec![0u8; 4096]).unwrap();
 
-        let err = tar_workspace_capped(dir.path(), 1024).unwrap_err();
+        let spools = tempfile::tempdir().unwrap();
+        let err = tar_workspace_capped(dir.path(), spools.path(), 1024).unwrap_err();
+        assert_eq!(spools.path().read_dir().unwrap().count(), 0);
         assert!(
             matches!(err, AppError::ScannerEngineUnavailable(_)),
             "over-cap must map to ScannerEngineUnavailable, got {err:?}"
@@ -2189,9 +2435,9 @@ mod tests {
         std::fs::write(dir.path().join("ok.txt"), b"fine").unwrap();
         std::os::unix::fs::symlink("/etc/hostname", dir.path().join("escape")).unwrap();
 
-        let tar_bytes = tar_workspace_capped(dir.path(), 1024 * 1024).unwrap();
+        let spool = tar_workspace_capped(dir.path(), &std::env::temp_dir(), 1024 * 1024).unwrap();
 
-        let mut archive = tar::Archive::new(std::io::Cursor::new(tar_bytes));
+        let mut archive = tar::Archive::new(spool.reopen().unwrap());
         for entry in archive.entries().unwrap() {
             let entry = entry.unwrap();
             if entry.path().unwrap().to_string_lossy() == "escape" {

@@ -330,8 +330,7 @@ impl OidcService {
             ("client_secret", &self.config.client_secret),
         ];
 
-        let response = self
-            .http_client
+        let response = crate::services::http_client::credentialed_sso_client()
             .post(token_endpoint)
             .form(&params)
             .send()
@@ -946,6 +945,7 @@ mod tests {
             plugins_enabled: true,
             terraform_default_repo: None,
             plugins_require_signed: true,
+            plugins_require_signed_manifest: false,
             plugins_trusted_pubkey: None,
             conda_attestation_require_verified: true,
             conda_attestation_issuers: Vec::new(),
@@ -1003,7 +1003,10 @@ mod tests {
             upload_max_in_flight_per_principal: 64,
             rate_limit_enabled: true,
             rate_limit_auth_per_window: 120,
+            rate_limit_sso_per_window: 120,
             rate_limit_api_per_window: 5000,
+            rate_limit_registry_per_window: 100000,
+            rate_limit_registry_per_ip_per_window: 50000,
             rate_limit_search_per_window: 300,
             rate_limit_presign_per_window: 30,
 
@@ -1038,6 +1041,7 @@ mod tests {
             presigned_downloads_enabled: false,
             presigned_download_expiry_secs: 300,
             download_verify_checksums: true,
+            oci_presign_repair_check_interval_secs: 24 * 60 * 60,
             storage_scrub_interval_secs: 0,
             storage_scrub_max_objects: 500,
             storage_scrub_max_bytes: 2 << 30,
@@ -1137,6 +1141,7 @@ mod tests {
             plugins_enabled: true,
             terraform_default_repo: None,
             plugins_require_signed: true,
+            plugins_require_signed_manifest: false,
             plugins_trusted_pubkey: None,
             conda_attestation_require_verified: true,
             conda_attestation_issuers: Vec::new(),
@@ -1194,7 +1199,10 @@ mod tests {
             upload_max_in_flight_per_principal: 64,
             rate_limit_enabled: true,
             rate_limit_auth_per_window: 120,
+            rate_limit_sso_per_window: 120,
             rate_limit_api_per_window: 5000,
+            rate_limit_registry_per_window: 100000,
+            rate_limit_registry_per_ip_per_window: 50000,
             rate_limit_search_per_window: 300,
             rate_limit_presign_per_window: 30,
 
@@ -1229,6 +1237,7 @@ mod tests {
             presigned_downloads_enabled: false,
             presigned_download_expiry_secs: 300,
             download_verify_checksums: true,
+            oci_presign_repair_check_interval_secs: 24 * 60 * 60,
             storage_scrub_interval_secs: 0,
             storage_scrub_max_objects: 500,
             storage_scrub_max_bytes: 2 << 30,
@@ -1632,6 +1641,37 @@ mod tests {
             user_from_token("a b", "u1", None).email,
             user_from_token("a/b", "u2", None).email
         );
+    }
+
+    /// The client secret and the authorization code stay on the token
+    /// endpoint's origin, also on a 307, which repeats the form body.
+    #[tokio::test]
+    async fn token_exchange_does_not_follow_a_redirect_to_another_origin() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let (idp, _allowlisted) = tdh::non_loopback_mock_server().await;
+        let _no_proxy = tdh::pin_no_proxy(&idp);
+        let other = tdh::mount_redirects(&idp, 307, "/moved", "/renamed", "/token").await;
+        for server in [&idp, &other] {
+            wiremock::Mock::given(wiremock::matchers::path("/token"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"access_token": "at", "token_type": "Bearer"}),
+                ))
+                .mount(server)
+                .await;
+        }
+        let svc = offline_service();
+        let moved = svc
+            .exchange_code("auth-code", &format!("{}/moved", idp.uri()))
+            .await;
+        let renamed = svc
+            .exchange_code("auth-code", &format!("{}/renamed", idp.uri()))
+            .await;
+
+        let at_other = other.received_requests().await.unwrap_or_default();
+        assert!(at_other.is_empty(), "the form was repeated: {at_other:?}");
+        assert!(moved.is_err());
+        assert!(renamed.is_ok(), "control: a redirect on the same origin");
     }
 
     // The other defaulting site: claims read from the userinfo endpoint rather

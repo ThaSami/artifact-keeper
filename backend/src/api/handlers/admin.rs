@@ -136,7 +136,7 @@ pub(crate) fn audit_page_bounds(page: Option<u32>, per_page: Option<u32>) -> (i6
     let per_page = per_page
         .unwrap_or(AUDIT_DEFAULT_PER_PAGE)
         .clamp(1, AUDIT_MAX_PER_PAGE);
-    let offset = i64::from(page - 1) * i64::from(per_page);
+    let offset = ak_gates::bounds::offset_for(page, per_page);
     (offset, i64::from(per_page), page, per_page)
 }
 
@@ -399,9 +399,8 @@ pub async fn list_backups(
     State(state): State<SharedState>,
     Query(query): Query<ListBackupsQuery>,
 ) -> Result<Json<BackupListResponse>> {
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (_, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 20, 0, 100);
 
     let status = query.status.as_ref().and_then(|s| parse_backup_status(s));
     let backup_type = query
@@ -2288,9 +2287,8 @@ async fn query_downloads(
     db: &sqlx::PgPool,
     query: &ListDownloadsQuery,
 ) -> Result<DownloadListResponse> {
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(20).clamp(1, 100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (page, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 20, 1, 100);
     let from = parse_rfc3339_bound(query.from.as_deref(), "from")?;
     let to = parse_rfc3339_bound(query.to.as_deref(), "to")?;
     validate_downloader_filter(query)?;
@@ -2581,7 +2579,9 @@ pub struct PackagesBackfillResponse {
 ///
 /// Deliberately synchronous and simple: it walks live artifact rows in pages
 /// and upserts as it goes. Requires admin privileges. An optional
-/// `repository_key` scopes the walk to one repository.
+/// `repository_key` scopes the walk to one repository. Naming a hosted generic
+/// repository repairs artifact and catalog coordinates for confirmed legacy
+/// chunked uploads; an unscoped walk skips generic repositories.
 #[utoipa::path(
     post,
     path = "/packages/backfill",
@@ -2906,7 +2906,7 @@ impl From<crate::services::proxy_scan_service::ProxyScanRow> for ProxyScanVerdic
             high_count: r.high_count,
             medium_count: r.medium_count,
             low_count: r.low_count,
-            max_severity: r.max_severity,
+            max_severity: crate::services::proxy_scan_service::shown_severity(r.max_severity),
             scanner_version: r.scanner_version,
             scanned_at: r.scanned_at,
         }
@@ -3040,7 +3040,7 @@ pub async fn delete_proxy_scan_verdicts(
                 "scan_type": r.scan_type,
                 "verdict": r.verdict,
                 "findings_count": r.findings_count,
-                "max_severity": r.max_severity,
+                "max_severity": crate::services::proxy_scan_service::shown_severity(r.max_severity.clone()),
                 "scanner_version": r.scanner_version,
                 "scanned_at": r.scanned_at,
             }))
@@ -4650,10 +4650,11 @@ mod tests {
     /// Instead the handler's own queries ([`collect_system_stats`]) run
     /// inside one REPEATABLE READ transaction. Every statement in it reads
     /// the same snapshot, so rows other tests commit meanwhile are invisible,
-    /// while this transaction's own inserts (and the migration-182 trigger
-    /// writes they cause to `repository_usage_ledger`) are visible. The
-    /// deltas are therefore exact, and nothing is committed: the rollback is
-    /// the cleanup.
+    /// while this transaction's own inserts are visible. The migration-182
+    /// trigger charges are queued and applied at COMMIT since #5084, so the
+    /// helper flushes them explicitly with `SET CONSTRAINTS ALL IMMEDIATE`
+    /// before reading the ledger. The deltas are therefore exact, and nothing
+    /// is committed: the rollback is the cleanup.
     ///
     /// Two things are checked in that snapshot:
     ///  - the per-repository accounting the global figures are built from
@@ -4796,6 +4797,13 @@ mod tests {
         .bind(repo_id)
         .execute(&mut *tx)
         .await?;
+
+        // #5084: row-trigger deltas are queued and applied at COMMIT. Flush
+        // them now so the two same-snapshot reads below observe the ledger
+        // charge without leaving the REPEATABLE READ transaction.
+        sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+            .execute(&mut *tx)
+            .await?;
 
         let after = collect_system_stats(&mut tx)
             .await

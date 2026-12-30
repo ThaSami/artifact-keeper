@@ -57,10 +57,10 @@ impl Severity {
     /// Penalty weight used in security score calculation.
     pub fn penalty_weight(self) -> i32 {
         match self {
-            Severity::Critical => 25,
-            Severity::High => 10,
-            Severity::Medium => 3,
-            Severity::Low => 1,
+            Severity::Critical => ak_gates::bounds::CRITICAL_PENALTY,
+            Severity::High => ak_gates::bounds::HIGH_PENALTY,
+            Severity::Medium => ak_gates::bounds::MEDIUM_PENALTY,
+            Severity::Low => ak_gates::bounds::LOW_PENALTY,
             Severity::Info => 0,
         }
     }
@@ -179,15 +179,11 @@ impl Severity {
     }
 }
 
-/// Quarantine status for artifacts fetched via proxy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "VARCHAR", rename_all = "lowercase")]
-#[serde(rename_all = "lowercase")]
-pub enum QuarantineStatus {
-    Unscanned,
-    Clean,
-    Flagged,
-}
+/// The value of `artifacts.quarantine_status` (#6824). Defined, with its
+/// column decoders, in the `ak-gates` crate beside the decisions taken on it
+/// (`ak_gates::quarantine`), where Kani checks them (#6830); this is the name
+/// the rest of the backend uses.
+pub use ak_gates::quarantine::QuarantineStatus;
 
 /// Security grade derived from numeric score.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,12 +197,13 @@ pub enum Grade {
 
 impl Grade {
     pub fn from_score(score: i32) -> Self {
-        match score {
-            90.. => Grade::A,
-            75..=89 => Grade::B,
-            50..=74 => Grade::C,
-            25..=49 => Grade::D,
-            _ => Grade::F,
+        use ak_gates::bounds::GradeBand;
+        match ak_gates::bounds::grade_band(score) {
+            GradeBand::A => Grade::A,
+            GradeBand::B => Grade::B,
+            GradeBand::C => Grade::C,
+            GradeBand::D => Grade::D,
+            GradeBand::F => Grade::F,
         }
     }
 

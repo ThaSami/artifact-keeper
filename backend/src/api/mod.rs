@@ -10,6 +10,13 @@ pub mod routes;
 pub mod serve;
 pub mod validation;
 
+#[cfg(ak_test_shard = "services-2")]
+#[cfg(test)]
+mod app_state_builder_tests;
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod route_inventory;
+
 use crate::config::Config;
 use crate::services::artifact_service::ArtifactService;
 use crate::services::dependency_track_service::DependencyTrackService;
@@ -34,7 +41,7 @@ use bytes::Bytes;
 use metrics_exporter_prometheus::PrometheusHandle;
 use sqlx::PgPool;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{RwLock, Semaphore};
@@ -123,8 +130,39 @@ pub async fn invalidate_repo_key(
     repo_miss_cache: &RepoMissCache,
     key: &str,
 ) {
+    REPO_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
     repo_cache.write().await.remove(key);
     repo_miss_cache.write().await.remove(key);
+}
+
+/// Drop every entry of both repository caches: the cache-invalidation
+/// listener may have missed a change.
+pub async fn flush_repo_caches(repo_cache: &RepoCache, repo_miss_cache: &RepoMissCache) {
+    REPO_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    repo_cache.write().await.clear();
+    repo_miss_cache.write().await.clear();
+}
+
+/// Counts the invalidations of the repository caches. Moved before the entries
+/// are removed, so a lookup that stores under a cache's lock either still sees
+/// the old count and is removed after, or sees the new one and does not store.
+static REPO_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The epoch to note before reading a repository row for [`store_repo`] or
+/// the negative cache.
+pub fn repo_cache_epoch() -> u64 {
+    REPO_CACHE_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Cache `entry` under `key` and evict expired entries. A repository cache
+/// invalidated since `epoch` was noted keeps nothing: the row may have been
+/// read before the change, for example while the repository was still public.
+pub async fn store_repo(repo_cache: &RepoCache, key: &str, entry: CachedRepo, epoch: u64) {
+    let mut cache = repo_cache.write().await;
+    cache.retain(|_, (_, at)| at.elapsed().as_secs() < REPO_CACHE_TTL_SECS);
+    if repo_cache_epoch() == epoch {
+        cache.insert(key.to_string(), (entry, Instant::now()));
+    }
 }
 
 /// Thread-safe in-process cache for rendered cargo sparse-index entries.
@@ -366,7 +404,10 @@ impl AppState {
         }
     }
 
-    /// Create state with WASM plugin support
+    /// Create state with WASM plugin support: [`Self::new`] plus the plugin
+    /// registry and runtime. There is one builder (#6740), so a component
+    /// added to `new` cannot be missing or built differently on the plugin
+    /// path, which is the one production uses when plugins are enabled.
     pub fn with_wasm_plugins(
         config: Config,
         db: PgPool,
@@ -375,51 +416,10 @@ impl AppState {
         plugin_registry: Arc<PluginRegistry>,
         wasm_plugin_service: Arc<WasmPluginService>,
     ) -> Self {
-        let permission_service = Arc::new(PermissionService::new(db.clone()));
-        let auth_semaphore = build_auth_semaphore(config.auth_max_concurrency);
-        crate::services::auth_service::install_global_auth_semaphore(auth_semaphore.clone());
-        if config.auth_max_concurrency == 0 {
-            tracing::warn!(
-                "AUTH_MAX_CONCURRENCY=0: bcrypt-bound auth runs without a process-wide cap"
-            );
-        }
-        let npm_packument_cache = NpmPackumentCache::from_config(&config);
-        let npm_attestation_cache = NpmAttestationCache::from_config(&config);
-        let guest_access_policy = build_guest_access_policy(&db, &config);
-        let transfer_meter = build_quota_state(&db, &config);
-        Self {
-            config,
-            db,
-            probe_pool: None,
-            storage,
-            storage_registry,
-            plugin_registry: Some(plugin_registry),
-            wasm_plugin_service: Some(wasm_plugin_service),
-            scanner_service: None,
-            quality_check_service: None,
-            search_service: None,
-            dependency_track: None,
-            permission_service,
-            proxy_service: None,
-            age_gate_service: None,
-            smtp_service: None,
-            metrics_handle: None,
-            setup_required: Arc::new(AtomicBool::new(false)),
-            event_bus: Arc::new(EventBus::new(1024)),
-            repo_cache: Arc::new(RwLock::new(HashMap::new())),
-            repo_miss_cache: Arc::new(RwLock::new(HashMap::new())),
-            index_cache: Arc::new(RwLock::new(HashMap::new())),
-            npm_packument_cache,
-            npm_attestation_cache,
-            upstream_feed_status: Arc::default(),
-            signed_release_cache: Arc::new(RwLock::new(HashMap::new())),
-            signed_release_cache_index: Arc::new(RwLock::new(HashMap::new())),
-            rpm_repodata_cache: Arc::new(RpmRepodataCache::new()),
-            auth_semaphore,
-            guest_access_policy,
-            transfer_meter,
-            shutdown_token: tokio_util::sync::CancellationToken::new(),
-        }
+        let mut state = Self::new(config, db, storage, storage_registry);
+        state.plugin_registry = Some(plugin_registry);
+        state.wasm_plugin_service = Some(wasm_plugin_service);
+        state
     }
 
     /// The pool health and readiness probes query: the dedicated probe pool
@@ -437,23 +437,11 @@ impl AppState {
     /// the replica that served that request. In a multi-replica deployment
     /// every OTHER replica kept blocking the API (and reporting setup mode)
     /// until it was restarted (#2492). This method makes the DB row the
-    /// authority: while the local flag is still `true`, consult
-    /// `users.must_change_password` for the admin account and latch the flag
-    /// to `false` once the DB confirms setup completed. The flag never flips
-    /// back to `true` at runtime, so after the first confirmation no further
-    /// queries are issued.
-    ///
-    /// Only the built-in `admin` account counts (#4634), the same account
-    /// `provision_admin_user` arms the gate for at boot. Any other admin with a
-    /// pending change would keep every replica locked after `admin` had
-    /// already rotated its password, and it is still forced to rotate at its
-    /// own login by the per-user 428 in the auth middleware.
-    ///
-    /// Only an **active** admin counts (#3723): local login filters on
-    /// `is_active`, so a deactivated built-in admin can never complete the
-    /// change-password flow, and gating on it would lock the instance with
-    /// no in-band way out. This matches the boot-time check in
-    /// `provision_admin_user`.
+    /// authority: while the local flag is still `true`, ask it
+    /// ([`Self::setup_pending_in_db`]) and latch the flag to `false` once it
+    /// confirms setup completed, so after that no further queries are issued.
+    /// At runtime the flag flips back to `true` only when an admin that never
+    /// finished setup is reactivated (#3723).
     ///
     /// Fails closed: if the DB cannot be reached the setup lock is kept.
     pub async fn setup_still_required(&self) -> bool {
@@ -463,14 +451,7 @@ impl AppState {
         {
             return false;
         }
-        match sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM users \
-             WHERE username = 'admin' AND is_admin = true AND external_id IS NULL \
-               AND must_change_password = true AND is_active = true)",
-        )
-        .fetch_one(&self.db)
-        .await
-        {
+        match self.setup_pending_in_db().await {
             Ok(true) => true,
             Ok(false) => {
                 self.setup_required
@@ -489,6 +470,30 @@ impl AppState {
                 true
             }
         }
+    }
+
+    /// Whether initial setup is pending according to the database: the
+    /// built-in `admin` still has to replace the password it was provisioned
+    /// with. `provision_admin_user` arms the gate at boot on the same terms.
+    ///
+    /// `must_change_password` alone is an ordinary pending change (an admin
+    /// reset, a forced change, an expired password), and so is one on any other
+    /// admin (#4634): it is enforced at that account's own login, by the
+    /// per-user 428 in the auth middleware, and must not lock anyone else out
+    /// (#7430).
+    ///
+    /// Only an **active** admin counts (#3723): local login filters on
+    /// `is_active`, so a deactivated built-in admin can never complete the
+    /// change-password flow, and gating on it would lock the instance with
+    /// no in-band way out.
+    pub(crate) async fn setup_pending_in_db(&self) -> sqlx::Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users \
+             WHERE username = 'admin' AND is_admin = true AND external_id IS NULL \
+               AND must_change_password = true AND setup_pending = true AND is_active = true)",
+        )
+        .fetch_one(&self.db)
+        .await
     }
 
     /// Get the storage backend for a given repository.

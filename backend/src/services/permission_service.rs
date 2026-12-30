@@ -8,6 +8,7 @@
 
 use sqlx::PgPool;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
@@ -289,6 +290,25 @@ pub(crate) fn request_ip_sql_ref() -> String {
     }
 }
 
+/// The in-flight request's VERIFIED client IP (#1849), read the same way by
+/// [`PermissionService::check_repository_action`] and its set form
+/// [`PermissionService::repository_access_set`] so the two cannot drift.
+/// `None` outside a request scope or behind an unasserted trusted proxy,
+/// which fails conditioned rules closed.
+fn verified_client_ip() -> Option<std::net::IpAddr> {
+    crate::api::middleware::client_ip::current_verified_client_ip()
+}
+
+/// The repositories [`PermissionService::repository_access_set`] decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessCandidates<'a> {
+    /// These repositories.
+    Ids(&'a [Uuid]),
+    /// Every `private` repository, so a caller that wants all of them need
+    /// not send their ids.
+    AllPrivate,
+}
+
 /// How long cached permission entries remain valid before a fresh DB lookup.
 const CACHE_TTL: Duration = Duration::from_secs(30);
 
@@ -393,6 +413,11 @@ pub struct PermissionService {
     db: PgPool,
     cache: RwLock<HashMap<CacheKey, CacheEntry>>,
     rules_cache: RwLock<HashMap<RulesCacheKey, RulesCacheEntry>>,
+    /// Counts [`Self::invalidate_cache`] calls. A lookup notes it before it
+    /// reads the database and keeps its result only if it has not moved, so
+    /// a value read before a change is not cached after the change's
+    /// invalidation.
+    generation: AtomicU64,
 }
 
 impl PermissionService {
@@ -401,6 +426,7 @@ impl PermissionService {
             db,
             cache: RwLock::new(HashMap::new()),
             rules_cache: RwLock::new(HashMap::new()),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -466,6 +492,12 @@ impl PermissionService {
             .await
     }
 
+    /// The single-repository decision. [`Self::repository_access_set`] is
+    /// its set form (GHSA-m5cg-2v6v-hf7w) and restates the same rules in one
+    /// query for many repositories: a change to the rules here must be made
+    /// there too. `user_can_access_repo_agrees_with_the_set_form_db` and the
+    /// randomised `set_form_matches_single_path_randomised_db`
+    /// (`repository_service` tests) fail when the two disagree.
     async fn check_repository_action_on(
         &self,
         user_id: Uuid,
@@ -485,7 +517,7 @@ impl PermissionService {
         // without the operator's `XFF_TRUSTED_FOR_AUTHZ` assertion — it is
         // None, which matches nothing: conditioned grants fail closed
         // rather than trust an unverifiable XFF chain.
-        let client_ip = crate::api::middleware::client_ip::current_verified_client_ip();
+        let client_ip = verified_client_ip();
         // `candidate_rules` are the rules naming this principal and target;
         // `applicable_rules` the ones whose IP condition holds. Splitting them
         // lets the same query report how the conditions evaluated (#4677).
@@ -577,6 +609,132 @@ impl PermissionService {
         );
 
         Ok(allowed)
+    }
+
+    /// The set form of `RepositoryService::user_can_access_repo` for
+    /// `action` (GHSA-m5cg-2v6v-hf7w): for each of `candidate_ids`, whether
+    /// the user passes its tenant gate and whether
+    /// [`Self::check_repository_action`] (`is_admin = false`, not the MCP
+    /// surface) allows `action`, in ONE query whatever the number of
+    /// candidates. The aggregate paths used to call the single-repository
+    /// check per candidate, one round trip each (about 0.6 ms, so 600 ms for
+    /// a global reader over 1000 private repositories).
+    ///
+    /// Same rules, keyed by candidate, every lookup a hash join:
+    /// * tenant: any role assignment (global, or on the repository), or an
+    ///   applicable rule with a non-empty action set (`permissions_grant_exists`);
+    /// * action: an `admin` role (global or on the repository) allows; else,
+    ///   when a rule naming the user (directly, as a service account or
+    ///   through a group) on the repository or its project is applicable to
+    ///   this request's IP ([`ip_condition_expr`]), the applicable rules
+    ///   decide alone; else the global and repository roles decide.
+    ///
+    /// Returns the candidates that pass the tenant gate and, unless
+    /// `tenant_only`, whose action check allows `action`, in no particular
+    /// order. `user_can_access_repo_agrees_with_the_set_form_db` pins this
+    /// against the single-repository checks.
+    pub async fn repository_access_set(
+        &self,
+        user_id: Uuid,
+        candidates: AccessCandidates<'_>,
+        action: &str,
+        tenant_only: bool,
+    ) -> Result<Vec<Uuid>> {
+        let (candidate_filter, candidate_ids) = match candidates {
+            AccessCandidates::Ids([]) => return Ok(Vec::new()),
+            AccessCandidates::Ids(ids) => ("r.id = ANY($2)", Some(ids)),
+            AccessCandidates::AllPrivate => {
+                ("r.visibility = 'private' AND $2::uuid[] IS NULL", None)
+            }
+        };
+        let client_ip = verified_client_ip();
+        let query = format!(
+            r#"
+            WITH cand AS (
+                SELECT r.id, r.project_id FROM repositories r WHERE {candidate_filter}
+            ),
+            user_rules AS (
+                SELECT p.target_type, p.target_id, p.actions
+                FROM permissions p
+                WHERE (
+                    (p.principal_type IN ('user', 'service_account') AND p.principal_id = $1)
+                    OR (
+                        p.principal_type = 'group'
+                        AND p.principal_id IN (
+                            SELECT group_id FROM user_group_members WHERE user_id = $1
+                        )
+                    )
+                )
+                AND p.target_type IN ('repository', 'project')
+                AND {ip_ok}
+            ),
+            rule_hits AS (
+                SELECT c.id AS repo_id, u.actions
+                FROM cand c
+                JOIN user_rules u ON u.target_type = 'repository' AND u.target_id = c.id
+                UNION ALL
+                SELECT c.id AS repo_id, u.actions
+                FROM cand c
+                JOIN user_rules u ON u.target_type = 'project' AND u.target_id = c.project_id
+            ),
+            rules AS (
+                SELECT repo_id,
+                       bool_or(actions <> '{{}}') AS tenant,
+                       bool_or($3 = ANY(actions) OR 'admin' = ANY(actions)) AS allows
+                FROM rule_hits
+                GROUP BY repo_id
+            ),
+            user_roles AS (
+                SELECT ra.repository_id, r.permissions
+                FROM role_assignments ra
+                JOIN roles r ON r.id = ra.role_id
+                WHERE ra.user_id = $1
+            ),
+            global_roles AS (
+                SELECT COUNT(*) > 0 AS assigned,
+                       COALESCE(bool_or('admin' = ANY(permissions)), false) AS admin,
+                       COALESCE(
+                           bool_or($3 = ANY(permissions) OR 'admin' = ANY(permissions)),
+                           false
+                       ) AS allows
+                FROM user_roles
+                WHERE repository_id IS NULL
+            ),
+            repo_roles AS (
+                SELECT repository_id AS repo_id,
+                       bool_or('admin' = ANY(permissions)) AS admin,
+                       bool_or($3 = ANY(permissions) OR 'admin' = ANY(permissions)) AS allows
+                FROM user_roles
+                WHERE repository_id IS NOT NULL
+                GROUP BY repository_id
+            )
+            SELECT c.id
+            FROM cand c
+            CROSS JOIN global_roles g
+            LEFT JOIN repo_roles rr ON rr.repo_id = c.id
+            LEFT JOIN rules ru ON ru.repo_id = c.id
+            WHERE (g.assigned OR rr.repo_id IS NOT NULL OR COALESCE(ru.tenant, false))
+              AND (
+                    $5
+                    OR g.admin
+                    OR COALESCE(rr.admin, false)
+                    OR CASE
+                        WHEN ru.repo_id IS NOT NULL THEN ru.allows
+                        ELSE g.allows OR COALESCE(rr.allows, false)
+                    END
+              )
+            "#,
+            ip_ok = ip_condition_expr("p", "$4"),
+        );
+        sqlx::query_scalar(sqlx::AssertSqlSafe(&*query))
+            .bind(user_id)
+            .bind(candidate_ids)
+            .bind(action)
+            .bind(client_ip.map(|ip| ip.to_string()))
+            .bind(tenant_only)
+            .fetch_all(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))
     }
 
     /// Check an action for an ANONYMOUS (unauthenticated) caller against
@@ -687,6 +845,7 @@ impl PermissionService {
         }
 
         debug!(target_type, %target_id, "rules cache miss, querying database");
+        let generation = self.generation();
 
         // Projects (#2472): a repository target also has rules when its owning
         // project carries a grant, so the fine-grained gate engages for
@@ -712,31 +871,7 @@ impl PermissionService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        // Populate cache.
-        match self.rules_cache.write() {
-            Ok(mut cache) => {
-                cache.retain(|_, v| !v.is_expired());
-                cache.insert(
-                    key,
-                    RulesCacheEntry {
-                        exists,
-                        inserted_at: Instant::now(),
-                    },
-                );
-            }
-            Err(poisoned) => {
-                error!("rules cache write lock poisoned, recovering to update cache");
-                let mut cache = poisoned.into_inner();
-                cache.retain(|_, v| !v.is_expired());
-                cache.insert(
-                    key,
-                    RulesCacheEntry {
-                        exists,
-                        inserted_at: Instant::now(),
-                    },
-                );
-            }
-        }
+        self.store_rules_exist(key, exists, generation);
 
         if !exists {
             warn!(target_type, %target_id, "no permission rules found for target");
@@ -748,6 +883,9 @@ impl PermissionService {
     /// Clear both permission caches. Call this after any CRUD operation
     /// on the `permissions` table to ensure stale grants are not served.
     pub fn invalidate_cache(&self) {
+        // Before the clears: a lookup that stores under the lock either still
+        // sees the old count and is cleared below, or sees the new one.
+        self.generation.fetch_add(1, Ordering::SeqCst);
         match self.cache.write() {
             Ok(mut cache) => cache.clear(),
             Err(poisoned) => {
@@ -762,6 +900,50 @@ impl PermissionService {
                 poisoned.into_inner().clear();
             }
         }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Cache `actions` for `key`, unless the cache was invalidated since
+    /// `generation` was noted. Evicts stale entries to keep memory bounded.
+    fn store_actions(&self, key: CacheKey, actions: Vec<String>, generation: u64) {
+        let mut cache = self.cache.write().unwrap_or_else(|poisoned| {
+            error!("permission cache write lock poisoned, recovering to update cache");
+            poisoned.into_inner()
+        });
+        if self.generation() != generation {
+            return;
+        }
+        cache.retain(|_, v| !v.is_expired());
+        cache.insert(
+            key,
+            CacheEntry {
+                actions,
+                inserted_at: Instant::now(),
+            },
+        );
+    }
+
+    /// [`Self::store_actions`] for the rules cache. A stale `false` here would
+    /// leave a target's new rules unenforced.
+    fn store_rules_exist(&self, key: RulesCacheKey, exists: bool, generation: u64) {
+        let mut cache = self.rules_cache.write().unwrap_or_else(|poisoned| {
+            error!("rules cache write lock poisoned, recovering to update cache");
+            poisoned.into_inner()
+        });
+        if self.generation() != generation {
+            return;
+        }
+        cache.retain(|_, v| !v.is_expired());
+        cache.insert(
+            key,
+            RulesCacheEntry {
+                exists,
+                inserted_at: Instant::now(),
+            },
+        );
     }
 
     /// Validate that `principal_id` names an existing principal of the declared
@@ -851,6 +1033,7 @@ impl PermissionService {
         debug!(%user_id, target_type, %target_id, "permission cache miss, querying database");
 
         // Cache miss or expired -- query the database.
+        let generation = self.generation();
         let actions = self.query_actions(user_id, target_type, target_id).await?;
 
         if actions.is_empty() {
@@ -862,32 +1045,7 @@ impl PermissionService {
             );
         }
 
-        // Populate cache. Evict stale entries while we hold the write lock
-        // to keep memory bounded over time.
-        match self.cache.write() {
-            Ok(mut cache) => {
-                cache.retain(|_, v| !v.is_expired());
-                cache.insert(
-                    key,
-                    CacheEntry {
-                        actions: actions.clone(),
-                        inserted_at: Instant::now(),
-                    },
-                );
-            }
-            Err(poisoned) => {
-                error!("permission cache write lock poisoned, recovering to update cache");
-                let mut cache = poisoned.into_inner();
-                cache.retain(|_, v| !v.is_expired());
-                cache.insert(
-                    key,
-                    CacheEntry {
-                        actions: actions.clone(),
-                        inserted_at: Instant::now(),
-                    },
-                );
-            }
-        }
+        self.store_actions(key, actions.clone(), generation);
 
         Ok(actions)
     }
@@ -2076,6 +2234,37 @@ mod tests {
         let service = lazy_service();
         assert!(service.cache.read().unwrap().is_empty());
         assert!(service.rules_cache.read().unwrap().is_empty());
+    }
+
+    /// A lookup that read the database before a change must not put its result
+    /// into the cache after the invalidation of that change. A lookup that
+    /// started later is cached.
+    #[tokio::test]
+    async fn test_lookup_from_before_an_invalidation_is_not_cached() {
+        let service = lazy_service();
+        let (user_id, target_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let store = |generation| {
+            service.store_actions(
+                CacheKey::new(user_id, "repository", target_id),
+                vec!["read".to_string()],
+                generation,
+            );
+            service.store_rules_exist(
+                RulesCacheKey::new("repository", target_id),
+                false,
+                generation,
+            );
+        };
+
+        let before = service.generation();
+        service.invalidate_cache();
+        store(before);
+        assert!(service.cache.read().unwrap().is_empty());
+        assert!(service.rules_cache.read().unwrap().is_empty());
+
+        store(service.generation());
+        assert_eq!(service.cache.read().unwrap().len(), 1);
+        assert_eq!(service.rules_cache.read().unwrap().len(), 1);
     }
 
     // -----------------------------------------------------------------------
