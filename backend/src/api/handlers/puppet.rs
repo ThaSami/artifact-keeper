@@ -24,10 +24,12 @@ use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::puppet::PuppetHandler;
-use crate::models::repository::RepositoryType;
+use crate::models::repository::{RepositoryFormat, RepositoryType};
+use crate::services::quarantine_service::HeldRows;
 
 // ---------------------------------------------------------------------------
 // Router
@@ -219,6 +221,7 @@ async fn module_info(
         &state.db,
         repo.id,
         &format!("{}-{}", owner, name),
+        HeldRows::LeftOut,
     )
     .await?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "Module not found").into_response())?;
@@ -250,7 +253,7 @@ async fn release_list(
 ) -> Result<Response, Response> {
     let repo = resolve_puppet_repo(&state.db, &repo_key).await?;
     let (owner, name) = parse_owner_name(&owner_name)?;
-    let releases = hosted_releases(&state.db, repo.id, &owner, &name).await?;
+    let releases = hosted_releases(&state.db, repo.id, &owner, &name, HeldRows::LeftOut).await?;
     let query = ReleasesQuery::default();
     Ok(super::json_response(&paginate_releases(
         releases, &query, &owner, &name,
@@ -381,17 +384,19 @@ fn paginate_releases(
 }
 
 /// Every stored release of `owner-name` in one hosted repository, newest
-/// published first, in the Forge release shape.
+/// published first, in the Forge release shape, with or without the `held`.
 async fn hosted_releases(
     db: &PgPool,
     repo_id: uuid::Uuid,
     owner: &str,
     name: &str,
+    held: HeldRows,
 ) -> Result<Vec<serde_json::Value>, Response> {
     let artifacts = proxy_helpers::list_artifacts_by_name_lowercase(
         db,
         repo_id,
         &format!("{}-{}", owner, name),
+        held,
     )
     .await?;
     Ok(artifacts
@@ -493,7 +498,8 @@ async fn list_releases(
     let (owner, name) = parse_owner_name(&module.replace('/', "-"))?;
 
     if repo.repo_type != RepositoryType::Virtual {
-        let releases = hosted_releases(&state.db, repo.id, &owner, &name).await?;
+        let releases =
+            hosted_releases(&state.db, repo.id, &owner, &name, HeldRows::LeftOut).await?;
         return Ok(super::json_response(&paginate_releases(
             releases, &query, &owner, &name,
         )));
@@ -506,7 +512,8 @@ async fn list_releases(
         .iter()
         .filter(|m| m.repo_type != RepositoryType::Remote)
     {
-        releases.extend(hosted_releases(&state.db, member.id, &owner, &name).await?);
+        releases
+            .extend(hosted_releases(&state.db, member.id, &owner, &name, HeldRows::Listed).await?);
     }
     let upstream_path = format!(
         "v3/releases?module={}&limit={}&sort_by=version&exclude_fields={}",
@@ -704,14 +711,13 @@ async fn publish_module(
     let computed_sha256 = format!("{:x}", hasher.finalize());
 
     let artifact_path = format!("{}/{}/{}", full_name, module_version, filename);
+    // Owner, name and version come from the uploaded JSON and become the
+    // storage key.
+    crate::services::upload_service::validate_artifact_path(&artifact_path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
-    proxy_helpers::ensure_unique_artifact_path(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        "Module version already exists",
-    )
-    .await?;
+    let taken = "Module version already exists";
+    proxy_helpers::reject_if_path_taken(&state.db, repo.id, &artifact_path, taken).await?;
 
     // Repo-scoped on a shared cloud namespace (#5662), so two repositories
     // holding the same module release do not collide on one key; reads go
@@ -722,7 +728,6 @@ async fn publish_module(
         repo.id,
         &format!("{}/{}/{}", full_name, module_version, filename),
     );
-    proxy_helpers::put_artifact_bytes(&state, &repo, &storage_key, tarball.clone()).await?;
 
     let puppet_metadata = serde_json::json!({
         "owner": owner,
@@ -734,8 +739,12 @@ async fn publish_module(
 
     let size_bytes = tarball.len() as i64;
 
-    let artifact_id = proxy_helpers::insert_artifact(
-        &state.db,
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        PublishRules::new(TrashedRow::Released(&RepositoryFormat::Puppet), || {
+            (StatusCode::CONFLICT, taken).into_response()
+        }),
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
             path: &artifact_path,
@@ -747,6 +756,7 @@ async fn publish_module(
             storage_key: &storage_key,
             uploaded_by: user_id,
         },
+        proxy_helpers::PublishBody::Bytes(tarball),
     )
     .await?;
 
@@ -767,7 +777,7 @@ async fn publish_module(
     .await;
 
     // Catalog row + the one artifact.uploaded webhook event this publish fires
-    // (#3659, #3939). Not inside `insert_artifact`: its other callers already
+    // (#3659, #3939). Not inside `publish_artifact`: its other callers already
     // register, so emitting there would double-deliver.
     crate::services::package_service::register_published_package(
         &state.db,
@@ -1185,6 +1195,22 @@ mod tests {
             },
             download: &|key| tdh::get(format!("/{key}/v3/files/acme-ntp-5.6.62.tar.gz")),
             expected: tarball.as_bytes(),
+        })
+        .await;
+    }
+
+    /// #6972: two racing uploads of one module release must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_publishes_of_one_release_6972() {
+        tdh::assert_publish_race("puppet", super::router, |key, publisher| {
+            let tarball = format!("{publisher} module");
+            let request = tdh::post(
+                format!("/{key}/v3/releases"),
+                "multipart/form-data; boundary=B",
+                acme_ntp_multipart("6.9.72", &tarball),
+            );
+            (request, vec![tarball.into()])
         })
         .await;
     }

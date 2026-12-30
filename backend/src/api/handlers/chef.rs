@@ -23,10 +23,11 @@ use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishIdentity, PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::chef::ChefHandler;
-use crate::models::repository::RepositoryType;
+use crate::models::repository::{RepositoryFormat, RepositoryType};
 
 // ---------------------------------------------------------------------------
 // Router
@@ -366,6 +367,9 @@ async fn download_cookbook(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
+    let stream =
+        proxy_helpers::verify_opened_row(&state.db, &repo, artifact.id, ctx.is_head, stream)
+            .await?;
 
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
 
@@ -492,6 +496,9 @@ async fn upload_cookbook(
     let filename = format!("{}-{}.tar.gz", cookbook_name, cookbook_version);
 
     let artifact_path = format!("{}/{}/{}", cookbook_name, cookbook_version, filename);
+    // Name and version come from the uploaded JSON and become the storage key.
+    crate::services::upload_service::validate_artifact_path(&artifact_path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
     // Check for duplicate
     let existing = sqlx::query_scalar!(
@@ -503,14 +510,22 @@ async fn upload_cookbook(
     .await
     .map_err(crate::api::handlers::db_err)?;
 
+    let taken = || (StatusCode::CONFLICT, "Cookbook version already exists").into_response();
     if existing.is_some() {
-        return Err((StatusCode::CONFLICT, "Cookbook version already exists").into_response());
+        return Err(taken());
     }
+    // GHSA-2f3m-rx6c-qp6f: the path keeps the name's case while downloads
+    // match it case-insensitively, so a case variant of a live or trashed
+    // version is the same release at another path.
+    super::refuse_version_at_other_path(
+        &state.db,
+        repo.id,
+        (&cookbook_name, &cookbook_version, &artifact_path),
+        super::VersionIdentity::Exact,
+        taken,
+    )
+    .await?;
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
-
-    // Stream the staged tarball into the repo's StorageBackend, from local
-    // scratch or by copying the object the backend already staged (#4990).
     // Repo-scoped on a shared cloud namespace (#5662), so two repositories
     // holding the same cookbook version do not collide on one key; reads go
     // through the row's storage_key, so legacy flat-key rows keep serving.
@@ -520,16 +535,7 @@ async fn upload_cookbook(
         repo.id,
         &format!("{}/{}/{}", cookbook_name, cookbook_version, filename),
     );
-    let put = proxy_helpers::put_staged_body(
-        &state,
-        &repo,
-        super::publish_quota::PublishAt::StorageKey(&storage_key),
-        &storage_key,
-        staged,
-        &digests,
-    )
-    .await?;
-    let computed_sha256 = put.checksum_sha256;
+    let size_bytes = staged.size_bytes();
 
     // Captured before `cookbook_json` is moved into the metadata JSON below.
     let cookbook_description = cookbook_json
@@ -546,41 +552,33 @@ async fn upload_cookbook(
         "cookbook_json": cookbook_json,
     });
 
-    let size_bytes = put.bytes_written as i64;
-
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        size_bytes,
+    // Store the tarball, from local scratch or by copying the object the
+    // backend already staged (#4990), and its artifact record.
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        PublishRules::new(TrashedRow::Released(&RepositoryFormat::Chef), taken).unique(
+            PublishIdentity {
+                name: &cookbook_name,
+                version: &cookbook_version,
+                release: Some(super::VersionIdentity::Exact),
+            },
+        ),
+        proxy_helpers::NewArtifact {
+            repository_id: repo.id,
+            path: &artifact_path,
+            name: &cookbook_name,
+            version: &cookbook_version,
+            size_bytes,
+            checksum_sha256: &digests.sha256,
+            content_type: "application/gzip",
+            storage_key: &storage_key,
+            uploaded_by: user_id,
+        },
+        proxy_helpers::PublishBody::Staged(staged),
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        cookbook_name,
-        cookbook_version,
-        size_bytes,
-        computed_sha256,
-        "application/gzip",
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(crate::api::handlers::db_err)?;
-    tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -612,7 +610,7 @@ async fn upload_cookbook(
         &cookbook_name,
         &cookbook_version,
         size_bytes,
-        &computed_sha256,
+        &digests.sha256,
         cookbook_description.as_deref(),
     )
     .await;
@@ -1127,6 +1125,22 @@ mod upload_stream_tests {
                 ))
             },
             expected: tarball,
+        })
+        .await;
+    }
+
+    /// #6972: two racing uploads of one cookbook version must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_uploads_of_one_cookbook_6972() {
+        tdh::assert_publish_race("chef", super::router, |key, publisher| {
+            let tarball = bytes::Bytes::from(format!("{publisher} cookbook"));
+            let request = tdh::post(
+                format!("/{key}/api/v1/cookbooks"),
+                "multipart/form-data; boundary=CHEFBND",
+                cookbook_multipart("CHEFBND", "race-cb", "1.0.0", &tarball),
+            );
+            (request, vec![tarball])
         })
         .await;
     }

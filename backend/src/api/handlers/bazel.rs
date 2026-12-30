@@ -614,20 +614,13 @@ async fn put_file(
     let checksum = format!("{:x}", Sha256::digest(&body));
     // A deleted version stays immutable: re-publishing the same path is only
     // allowed with identical bytes (Bazel lockfiles pin these hashes).
-    super::cleanup_soft_deleted_artifact_checked(
-        &state.db,
-        &RepositoryFormat::Bazel,
-        repo.id,
-        &artifact_path,
-        &checksum,
-    )
-    .await
-    .map_err(|e| e.into_response())?;
     let ensure_unique = || {
         proxy_helpers::ensure_unique_artifact_path(
             &state.db,
+            RepositoryFormat::Bazel,
             repo.id,
             &artifact_path,
+            &checksum,
             "Module file already exists",
         )
     };
@@ -644,6 +637,7 @@ async fn put_file(
     );
     proxy_helpers::put_artifact_bytes(&state, &repo, &storage_key, body.clone()).await?;
 
+    // NO-PUBLISH-LOCK: the key contains the SHA-256 of the bytes (#6972).
     let inserted = proxy_helpers::insert_artifact(
         &state.db,
         proxy_helpers::NewArtifact {

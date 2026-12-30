@@ -107,6 +107,58 @@ impl Drop for SilentUpstream {
     }
 }
 
+pub struct NoProxyGuard {
+    previous_upper: Option<String>,
+    previous_lower: Option<String>,
+}
+
+impl Drop for NoProxyGuard {
+    fn drop(&mut self) {
+        match &self.previous_upper {
+            Some(v) => std::env::set_var("NO_PROXY", v),
+            None => std::env::remove_var("NO_PROXY"),
+        }
+        match &self.previous_lower {
+            Some(v) => std::env::set_var("no_proxy", v),
+            None => std::env::remove_var("no_proxy"),
+        }
+    }
+}
+
+/// Keep HTTP(S)_PROXY from swallowing the wiremock listener. Restored on
+/// drop (including panic) so it shares the same restore discipline as
+/// [`non_loopback_mock_server`].
+pub fn pin_no_proxy(server: &wiremock::MockServer) -> NoProxyGuard {
+    let host = server
+        .uri()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let previous_upper = std::env::var("NO_PROXY").ok();
+    let previous_lower = std::env::var("no_proxy").ok();
+    if !host.is_empty() {
+        let mut no_proxy = previous_upper.clone().unwrap_or_default();
+        if !no_proxy
+            .split(',')
+            .any(|entry| entry.trim().eq_ignore_ascii_case(&host))
+        {
+            if !no_proxy.is_empty() && !no_proxy.ends_with(',') {
+                no_proxy.push(',');
+            }
+            no_proxy.push_str(&host);
+            std::env::set_var("NO_PROXY", &no_proxy);
+            std::env::set_var("no_proxy", &no_proxy);
+        }
+    }
+    NoProxyGuard {
+        previous_upper,
+        previous_lower,
+    }
+}
+
 /// Start wiremock on a non-loopback interface accepted by the upstream SSRF
 /// policy, returning a guard that restores the process environment on drop.
 pub(crate) async fn non_loopback_mock_server() -> (wiremock::MockServer, SsrfTestAllowlistGuard) {
@@ -132,6 +184,37 @@ pub(crate) async fn non_loopback_mock_server() -> (wiremock::MockServer, SsrfTes
             previous,
         },
     )
+}
+
+/// Start a server on another port of `server`'s address, which is another
+/// origin, and make `server` answer `status` on two paths: `moved` redirects to
+/// `target` on the new server and `renamed` to `target` on `server` itself.
+/// The caller mounts `target`.
+pub(crate) async fn mount_redirects(
+    server: &wiremock::MockServer,
+    status: u16,
+    moved: &str,
+    renamed: &str,
+    target: &str,
+) -> wiremock::MockServer {
+    let listener =
+        std::net::TcpListener::bind((server.address().ip(), 0)).expect("bind another origin");
+    let other = wiremock::MockServer::builder()
+        .listener(listener)
+        .start()
+        .await;
+    for (from, to) in [
+        (moved, format!("{}{target}", other.uri())),
+        (renamed, target.to_string()),
+    ] {
+        wiremock::Mock::given(wiremock::matchers::path(from))
+            .respond_with(
+                wiremock::ResponseTemplate::new(status).insert_header("location", to.as_str()),
+            )
+            .mount(server)
+            .await;
+    }
+    other
 }
 
 /// Open a dedicated Postgres session and take `pg_advisory_lock(lock_key)`,
@@ -665,6 +748,26 @@ pub(crate) async fn sync_claim_recovery_serial_lock() -> SyncClaimRecoverySerial
     }
 }
 
+/// Advisory-lock key for [`placeholder_sweep_serial_lock`] (#6648).
+const PLACEHOLDER_SWEEP_TEST_LOCK_KEY: i64 = 0x5057_6648; // "PW" + issue #6648
+
+/// Cross-process serialization guard for the proxy-cache placeholder sweep
+/// tests (#6648). The sweep deletes the old placeholders of every repository,
+/// so one test's sweep removes the rows another has just aged: the other then
+/// counts none, or finds fewer than it left. Tests take it for their whole
+/// body.
+pub struct PlaceholderSweepSerialGuard {
+    _conn: Option<sqlx::PgConnection>,
+}
+
+/// Acquire the placeholder sweep test lock, blocking until it is free.
+/// Inert when no database is configured, like [`try_pool`].
+pub(crate) async fn placeholder_sweep_serial_lock() -> PlaceholderSweepSerialGuard {
+    PlaceholderSweepSerialGuard {
+        _conn: serial_lock_session(PLACEHOLDER_SWEEP_TEST_LOCK_KEY).await,
+    }
+}
+
 /// Refresh the materialized storage stats for a test, absorbing transient
 /// cross-suite interference.
 ///
@@ -795,6 +898,7 @@ fn cfg(storage_path: &str) -> Config {
         plugins_enabled: true,
         terraform_default_repo: None,
         plugins_require_signed: true,
+        plugins_require_signed_manifest: false,
         plugins_trusted_pubkey: None,
         conda_attestation_require_verified: true,
         conda_attestation_issuers: Vec::new(),
@@ -852,7 +956,10 @@ fn cfg(storage_path: &str) -> Config {
         upload_max_in_flight_per_principal: 64,
         rate_limit_enabled: true,
         rate_limit_auth_per_window: 120,
+        rate_limit_sso_per_window: 120,
         rate_limit_api_per_window: 5000,
+        rate_limit_registry_per_window: 100000,
+        rate_limit_registry_per_ip_per_window: 50000,
         rate_limit_search_per_window: 300,
         rate_limit_presign_per_window: 30,
 
@@ -887,6 +994,7 @@ fn cfg(storage_path: &str) -> Config {
         presigned_downloads_enabled: false,
         presigned_download_expiry_secs: 300,
         download_verify_checksums: true,
+        oci_presign_repair_check_interval_secs: 24 * 60 * 60,
         storage_scrub_interval_secs: 0,
         storage_scrub_max_objects: 500,
         storage_scrub_max_bytes: 2 << 30,
@@ -1128,6 +1236,7 @@ impl crate::storage::StorageBackend for FallbackProbeStorage {
 pub struct FailingStorage {
     message: String,
     fail_exists: bool,
+    stages: bool,
 }
 
 impl FailingStorage {
@@ -1135,6 +1244,7 @@ impl FailingStorage {
         Self {
             message: message.into(),
             fail_exists: false,
+            stages: false,
         }
     }
 
@@ -1142,6 +1252,13 @@ impl FailingStorage {
     /// that is down: the read paths that probe before they read (#5894).
     pub fn failing_exists(mut self) -> Self {
         self.fail_exists = true;
+        self
+    }
+
+    /// An upload can still be staged on the store; only the write to its final
+    /// key fails (#6972).
+    pub fn staging_uploads(mut self) -> Self {
+        self.stages = true;
         self
     }
 
@@ -1172,9 +1289,13 @@ impl crate::storage::StorageBackend for FailingStorage {
     }
     async fn put_stream(
         &self,
-        _key: &str,
-        _stream: futures::stream::BoxStream<'static, crate::error::Result<Bytes>>,
+        key: &str,
+        stream: futures::stream::BoxStream<'static, crate::error::Result<Bytes>>,
     ) -> crate::error::Result<crate::storage::PutStreamResult> {
+        if self.stages {
+            let staged = MemStorage::default();
+            return crate::storage::buffered_put_stream_fallback(&staged, key, stream).await;
+        }
         self.fail()
     }
     fn supports_streamed_assembly(&self) -> bool {
@@ -1932,6 +2053,23 @@ pub(crate) async fn grant_permission(
     .expect("insert permission rule")
 }
 
+/// A new administrator and a login token of theirs, for a step only an
+/// administrator may take. The caller removes the user with [`cleanup_user`].
+pub(crate) async fn admin_bearer(pool: &PgPool, state: &SharedState) -> (Uuid, String) {
+    let (id, _) = create_user(pool).await;
+    sqlx::query(
+        "UPDATE users SET is_admin = true, \
+                password_changed_at = NOW() - INTERVAL '60 seconds', \
+                privileges_changed_at = NOW() - INTERVAL '60 seconds' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("make the user an administrator");
+    let bearer = bearer_for(state, id).await;
+    (id, bearer)
+}
+
 /// Mint a `Bearer <jwt>` authorization header for `user_id` using the same
 /// `AuthService` the handlers validate against (the state's DB + config). Shared
 /// so authz tests that need a SECOND authenticated identity don't copy-paste the
@@ -1956,7 +2094,7 @@ pub(crate) async fn bearer_for(state: &SharedState, user_id: Uuid) -> String {
     format!(
         "Bearer {}",
         auth_service
-            .generate_tokens(&user)
+            .generate_session_tokens(&user)
             .expect("mint bearer token")
             .access_token
     )
@@ -3163,6 +3301,48 @@ impl Fixture {
             .expect("set promotion_only");
     }
 
+    /// Switch curation on for the fixture repository, serving by default, and
+    /// add one rule to it. A lower `priority` is evaluated first.
+    pub(crate) async fn add_curation_rule(
+        &self,
+        package: &str,
+        constraint: &str,
+        action: &str,
+        priority: i32,
+    ) {
+        sqlx::query(
+            "UPDATE repositories SET curation_enabled = true, \
+             curation_default_action = 'allow' WHERE id = $1",
+        )
+        .bind(self.repo_id)
+        .execute(&self.pool)
+        .await
+        .expect("enable curation");
+        sqlx::query(
+            "INSERT INTO curation_rules (staging_repo_id, package_pattern, version_constraint, \
+             architecture, action, priority, reason, created_by) \
+             VALUES ($1, $2, $3, '*', $4, $5, 'version bound', $6)",
+        )
+        .bind(self.repo_id)
+        .bind(package)
+        .bind(constraint)
+        .bind(action)
+        .bind(priority)
+        .bind(self.user_id)
+        .execute(&self.pool)
+        .await
+        .expect("insert curation rule");
+    }
+
+    /// Remove the fixture repository's curation rules before its teardown.
+    pub(crate) async fn drop_curation_rules(&self) {
+        sqlx::query("DELETE FROM curation_rules WHERE staging_repo_id = $1")
+            .bind(self.repo_id)
+            .execute(&self.pool)
+            .await
+            .expect("delete curation rules");
+    }
+
     /// Build a `RepoInfo` matching this fixture's repository. Mirrors the
     /// shape callers need for direct `proxy_helpers` invocations.
     pub fn repo_info(
@@ -3291,6 +3471,46 @@ impl Fixture {
     pub(crate) async fn teardown(&self) {
         cleanup(&self.pool, self.repo_id, self.user_id).await;
         let _ = std::fs::remove_dir_all(&self.storage_dir);
+    }
+}
+
+/// GHSA-483p-hm66-v5qh, at the download route of one format: a `< release`
+/// block rule refuses a pre-release of `release` and lets `release` itself
+/// through, on a Remote and on a Virtual repository.
+///
+/// `uri` builds the download request for a repository key and a version. The
+/// repositories have no upstream and no members, so a request curation lets
+/// through ends in some other error than its 403.
+pub(crate) async fn assert_block_rule_covers_prerelease(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    package: &str,
+    uri: fn(&str, &str) -> String,
+    release: &str,
+    prerelease: &str,
+) {
+    for repo_type in ["remote", "virtual"] {
+        let Some(fx) = Fixture::setup(repo_type, format).await else {
+            return;
+        };
+        fx.add_curation_rule(package, &format!("< {release}"), "block", 100)
+            .await;
+
+        let mut got = Vec::new();
+        for version in [prerelease, release] {
+            let (status, body) =
+                send(fx.router_anon(router()), get(uri(&fx.repo_key, version))).await;
+            let refused = status == StatusCode::FORBIDDEN
+                && String::from_utf8_lossy(&body).contains("curation_blocked");
+            got.push((version, refused, status));
+        }
+        fx.drop_curation_rules().await;
+        fx.teardown().await;
+        assert!(
+            got[0].1 && !got[1].1 && got[1].2 != StatusCode::FORBIDDEN,
+            "{format} {repo_type}: `< {release}` must refuse only {prerelease}, \
+             got (version, refused by curation, status) {got:?}"
+        );
     }
 }
 
@@ -3452,6 +3672,12 @@ pub(crate) enum CacheRowSidecar {
     Missing,
     /// Fresh, but recording another size: the entry was refilled.
     OtherSize,
+    /// Fresh, and refilled with other bytes of the same size: the body and
+    /// the sidecar agree, the row still records the earlier digest.
+    OtherBytes,
+    /// Fresh and agreeing with the row, but the stored body is another one of
+    /// the same size.
+    ChangedBody,
 }
 
 /// A Remote whose proxy cache is a presign-capable in-memory backend, holding
@@ -3484,7 +3710,7 @@ impl CacheRowRig {
 
     /// Seed `artifact_path` as a proxy-cache row of the Remote: its body in
     /// the cache and the repository's storage, its sidecar per `sidecar`, and
-    /// the row (`name`, `version`) keyed on the entry. Returns the body.
+    /// the row (`name`, `version`) keyed on the entry. Returns the stored body.
     pub(crate) async fn row(
         &self,
         artifact_path: &str,
@@ -3492,9 +3718,40 @@ impl CacheRowRig {
         version: &str,
         sidecar: CacheRowSidecar,
     ) -> Bytes {
+        let stored = Bytes::from(format!("cached-row-{}", Uuid::new_v4()));
+        let recorded = match sidecar {
+            CacheRowSidecar::OtherBytes | CacheRowSidecar::ChangedBody => {
+                Bytes::from(format!("cached-row-{}", Uuid::new_v4()))
+            }
+            _ => stored.clone(),
+        };
+        self.row_with(artifact_path, name, version, sidecar, &recorded, &stored)
+            .await;
+        stored
+    }
+
+    /// [`Self::row`] with the body given: the row records the digest of
+    /// `recorded`, and `stored` is what the cache and the storage hold. The
+    /// sidecar describes `stored`, except for
+    /// [`CacheRowSidecar::ChangedBody`], where it describes `recorded`.
+    pub(crate) async fn row_with(
+        &self,
+        artifact_path: &str,
+        name: &str,
+        version: &str,
+        sidecar: CacheRowSidecar,
+        recorded: &Bytes,
+        stored: &Bytes,
+    ) {
+        use sha2::Digest as _;
+        let sha256 = |bytes: &Bytes| hex::encode(sha2::Sha256::digest(bytes));
         let prefix = format!("proxy-cache/{}/{artifact_path}", self.fx.repo_key);
         let storage_key = format!("{prefix}/__content__");
-        let body = Bytes::from(format!("cached-row-{}", Uuid::new_v4()));
+        let described = if sidecar == CacheRowSidecar::ChangedBody {
+            recorded
+        } else {
+            stored
+        };
         let now = chrono::Utc::now();
         let hour = chrono::Duration::hours(1);
         let meta = crate::services::proxy_service::CacheMetadata {
@@ -3512,12 +3769,12 @@ impl CacheRowRig {
             content_type: Some("application/octet-stream".to_string()),
             content_encoding: None,
             upstream_commit_sha: None,
-            size_bytes: body.len() as i64 + i64::from(sidecar == CacheRowSidecar::OtherSize),
-            checksum_sha256: String::new(),
+            size_bytes: described.len() as i64 + i64::from(sidecar == CacheRowSidecar::OtherSize),
+            checksum_sha256: sha256(described),
         };
         {
             let mut objects = self.backend.objects.lock().unwrap();
-            objects.insert(storage_key.clone(), body.clone());
+            objects.insert(storage_key.clone(), stored.clone());
             if sidecar != CacheRowSidecar::Missing {
                 objects.insert(
                     format!("{prefix}/__cache_meta__.json"),
@@ -3525,7 +3782,7 @@ impl CacheRowRig {
                 );
             }
         }
-        seed_artifact(
+        seed_artifact_with_checksum(
             &self.state,
             &self.fx.pool,
             &self.repo,
@@ -3534,11 +3791,11 @@ impl CacheRowRig {
             name,
             version,
             "application/octet-stream",
-            body.clone(),
+            stored.clone(),
             self.fx.user_id,
+            &sha256(recorded),
         )
         .await;
-        body
     }
 
     pub(crate) async fn teardown(self) {
@@ -3846,6 +4103,117 @@ pub(crate) async fn enable_proxy_quarantine(pool: &PgPool, repo_id: Uuid, minute
     .await
     .expect("enable quarantine config");
     crate::services::quarantine_service::invalidate_config_cache(repo_id);
+}
+
+/// Make every upload-hold write on `repo_id`'s artifact rows fail, as a
+/// database error would (GHSA-7jgx-44vm-93pr). A trigger scoped to the
+/// repository, so tests running in parallel on other repositories are not
+/// affected. Undo it with [`restore_upload_hold_writes`] before asserting.
+pub(crate) async fn fail_upload_hold_writes(pool: &PgPool, repo_id: Uuid) {
+    let tag = repo_id.simple();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION ak_test_fail_hold_{tag}() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'injected upload hold write failure'; END $$"
+    )))
+    .execute(pool)
+    .await
+    .expect("create the failing hold trigger function");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER ak_test_fail_hold_{tag} BEFORE UPDATE ON artifacts FOR EACH ROW \
+         WHEN (NEW.repository_id = '{repo_id}' AND NEW.quarantine_status = 'quarantined' \
+               AND NEW.quarantine_source = 'upload') \
+         EXECUTE FUNCTION ak_test_fail_hold_{tag}()"
+    )))
+    .execute(pool)
+    .await
+    .expect("create the failing hold trigger");
+}
+
+/// Undo [`fail_upload_hold_writes`].
+pub(crate) async fn restore_upload_hold_writes(pool: &PgPool, repo_id: Uuid) {
+    let name = format!("ak_test_fail_hold_{}", repo_id.simple());
+    drop_test_trigger(pool, "artifacts", &name, &name).await;
+}
+
+/// The live `artifacts` row at `path` in `repo_id`: its id and hold columns.
+pub(crate) async fn live_hold_at(
+    pool: &PgPool,
+    repo_id: Uuid,
+    path: &str,
+) -> Option<(Uuid, Option<String>, Option<chrono::DateTime<chrono::Utc>>)> {
+    sqlx::query_as(
+        "SELECT id, quarantine_status, quarantine_until FROM artifacts \
+         WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
+    )
+    .bind(repo_id)
+    .bind(path)
+    .fetch_optional(pool)
+    .await
+    .expect("read the live row's hold")
+}
+
+/// Whether `until` is a fresh upload hold of about an hour (the tests'
+/// `quarantine_duration_minutes = 60`), not an inherited, nearly spent one.
+pub(crate) fn is_fresh_hour_hold(until: Option<chrono::DateTime<chrono::Utc>>) -> bool {
+    until.is_some_and(|u| u > chrono::Utc::now() + chrono::Duration::minutes(55))
+}
+
+/// An upstream file for [`assert_age_policy_statuses`]: its path, body, and
+/// whether upstream dates it now (`young`) or in 2015.
+pub(crate) struct DatedFile {
+    pub path: &'static str,
+    pub body: Vec<u8>,
+    pub young: bool,
+}
+
+/// #7237: GET each request path (relative to the repository) in order from a
+/// public Remote of `format` under a one day Package Age Policy, proxying an
+/// upstream that serves `files` with their dates, and assert its status.
+pub(crate) async fn assert_age_policy_statuses(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    files: Vec<DatedFile>,
+    expected: &[(&str, StatusCode)],
+) {
+    use wiremock::matchers::{method, path};
+    let Some(fx) = Fixture::setup("remote", format).await else {
+        return;
+    };
+    publish_repo(&fx.pool, fx.repo_id).await;
+    let upstream = wiremock::MockServer::start().await;
+    let date = |young: bool| {
+        let at = if young {
+            chrono::Utc::now()
+        } else {
+            chrono::DateTime::from_timestamp(1_445_412_480, 0).expect("2015")
+        };
+        at.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+    };
+    for file in files {
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/{}", file.path)))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("last-modified", date(file.young).as_str())
+                    .set_body_bytes(file.body),
+            )
+            .mount(&upstream)
+            .await;
+    }
+    let (state, _cache) = rewire_remote_proxy(&fx, &upstream.uri()).await;
+    enable_proxy_quarantine(&fx.pool, fx.repo_id, 1440).await;
+    let mut got = Vec::new();
+    for (request, _) in expected {
+        let app = router_anon(router(), state.clone());
+        let (status, _) = send(app, get(format!("/{}/{request}", fx.repo_key))).await;
+        got.push((*request, status));
+    }
+    crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+    fx.teardown().await;
+    assert_eq!(
+        got, expected,
+        "{format} Remote under the Package Age Policy"
+    );
 }
 
 /// Build a state whose scanner service holds exactly the given mock leaf
@@ -5209,6 +5577,38 @@ pub fn expected_after_label_write_5625() -> Vec<(String, String, Option<String>,
     ]
 }
 
+/// Run DDL on a table that other tests use at the same time, in one
+/// transaction.
+///
+/// While a table lock waits, every later statement on the table waits behind
+/// it. One of them may be what another test needs before it ends the very
+/// transaction the lock waits for, a deadlock Postgres cannot see (#6972). So
+/// the wait is given up after a moment and begun again, as in the migrations
+/// that alter `artifacts`.
+pub(crate) async fn run_test_ddl(pool: &PgPool, statements: &[String]) {
+    const ATTEMPTS: usize = 200;
+    for attempt in 1.. {
+        let ran: Result<(), sqlx::Error> = async {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout = '500ms'")
+                .execute(&mut *tx)
+                .await?;
+            for sql in statements {
+                sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await
+        }
+        .await;
+        let Err(e) = ran else { return };
+        // 55P03 lock_not_available: the wait ran past `lock_timeout`.
+        let gave_up = e.as_database_error().and_then(|d| d.code()).as_deref() == Some("55P03");
+        assert!(gave_up && attempt < ATTEMPTS, "{statements:?}: {e}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// Drop a trigger, and its function, that a test put on a shared table
 /// (#5647).
 ///
@@ -5218,18 +5618,12 @@ pub fn expected_after_label_write_5625() -> Vec<(String, String, Option<String>,
 /// other's upgrade waits for, and Postgres aborts one of them with 40P01.
 /// Taking the exclusive lock first, in the same transaction, makes them queue.
 pub(crate) async fn drop_test_trigger(pool: &PgPool, table: &str, trigger: &str, function: &str) {
-    let mut tx = pool.begin().await.expect("begin test trigger drop");
-    for sql in [
+    let statements = [
         format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"),
         format!("DROP TRIGGER IF EXISTS {trigger} ON {table}"),
         format!("DROP FUNCTION IF EXISTS {function}()"),
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .execute(&mut *tx)
-            .await
-            .expect("drop test trigger");
-    }
-    tx.commit().await.expect("commit test trigger drop");
+    ];
+    run_test_ddl(pool, &statements).await;
 }
 
 /// Install an `INSERT OR UPDATE` row trigger on `artifacts`, fired at
@@ -5249,24 +5643,21 @@ pub(crate) async fn install_artifact_row_fault(
     body: &str,
 ) -> String {
     let func = format!("ak_test_artifact_fault_{suffix}");
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE OR REPLACE FUNCTION {func}() RETURNS trigger AS $$ \
-         BEGIN \
-           IF NEW.checksum_sha256 = '{checksum_sha256}' THEN {body} END IF; \
-           RETURN NEW; \
-         END; \
-         $$ LANGUAGE plpgsql"
-    )))
-    .execute(pool)
-    .await
-    .expect("create artifact fault function");
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE TRIGGER {func} {timing} INSERT OR UPDATE ON artifacts \
-         FOR EACH ROW EXECUTE FUNCTION {func}()"
-    )))
-    .execute(pool)
-    .await
-    .expect("create artifact fault trigger");
+    let statements = [
+        format!(
+            "CREATE OR REPLACE FUNCTION {func}() RETURNS trigger AS $$ \
+             BEGIN \
+               IF NEW.checksum_sha256 = '{checksum_sha256}' THEN {body} END IF; \
+               RETURN NEW; \
+             END; \
+             $$ LANGUAGE plpgsql"
+        ),
+        format!(
+            "CREATE TRIGGER {func} {timing} INSERT OR UPDATE ON artifacts \
+             FOR EACH ROW EXECUTE FUNCTION {func}()"
+        ),
+    ];
+    run_test_ddl(pool, &statements).await;
     func
 }
 
@@ -5606,4 +5997,839 @@ impl WriteFault {
     pub(crate) async fn remove(self) {
         drop_test_trigger(&self.pool, self.table, &self.name, &self.name).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Publish races (#6972)
+// ---------------------------------------------------------------------------
+
+/// Advisory-lock key of the publish races. They run one at a time: each puts a
+/// trigger on `artifacts`, and the table lock that takes waits for the
+/// transaction another race keeps open on purpose.
+const PUBLISH_RACE_TEST_LOCK_KEY: i64 = 0x5052_6972; // "PR" + issue #6972
+
+/// How long a publish race waits for any one of its steps.
+const RACE_STEP_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One publish of a race: its request, and the body of every artifact row it
+/// commits, in the order it inserts them.
+pub(crate) type RacingPublish = (Request<Body>, Vec<Bytes>);
+
+/// `gzip`, a gzip file, stamped with a modification time of the publisher's
+/// own: other bytes, the same content.
+pub(crate) fn gzip_by(publisher: &str, mut gzip: Vec<u8>) -> Bytes {
+    gzip[4] = publisher.len() as u8;
+    gzip.into()
+}
+
+/// How the second publish of a coordinate must end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecondPublish {
+    /// Refused with 409.
+    Refused,
+    /// Accepted, and what the coordinate holds afterwards.
+    Replaces,
+}
+
+/// Two servers on one database and one storage directory, each with a pool of
+/// its own, whose sessions carry the server's name.
+struct RacingServers {
+    /// The test's own connections, neither server's.
+    pool: PgPool,
+    names: [String; 2],
+    routers: [Router; 2],
+    user_id: Uuid,
+    repo_id: Uuid,
+    repo_key: String,
+    storage_dir: PathBuf,
+}
+
+type Publishing = tokio::task::JoinHandle<(StatusCode, Bytes)>;
+
+impl RacingServers {
+    async fn start(format: &str, router: fn() -> Router<SharedState>) -> Option<Self> {
+        let pool = try_pool().await?;
+        let options: sqlx::postgres::PgConnectOptions = crate::testing::require_db_url()?
+            .parse()
+            .expect("parse DATABASE_URL");
+        let (user_id, username) = create_user(&pool).await;
+        let (repo_id, repo_key, storage_dir) = create_repo(&pool, "local", format).await;
+        let tag = &repo_id.simple().to_string()[..12];
+        let names = ["first", "second"].map(|which| format!("ak-race-{tag}-{which}"));
+        let routers = names.each_ref().map(|name| {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(3)
+                .connect_lazy_with(options.clone().application_name(name));
+            let state = build_state(pool, storage_dir.to_str().unwrap());
+            router_with_auth(router(), state, admin_auth(user_id, &username))
+        });
+        Some(Self {
+            pool,
+            names,
+            routers,
+            user_id,
+            repo_id,
+            repo_key,
+            storage_dir,
+        })
+    }
+
+    fn publish(&self, server: usize, request: Request<Body>) -> Publishing {
+        tokio::spawn(send(self.routers[server].clone(), request))
+    }
+
+    /// Make the insert of the row that records `body` run `sql` first or, with
+    /// `"AFTER"`, last. Remove it with [`drop_test_trigger`].
+    async fn on_insert_of(&self, body: &Bytes, timing: &str, sql: &str) -> String {
+        let suffix = self.repo_id.simple().to_string();
+        let sha = super::proxy_helpers::sha256_hex(body);
+        install_artifact_row_fault(&self.pool, &suffix, &sha, timing, sql).await
+    }
+
+    /// Wait until a session of `server` waits for a lock (with `advisory`, for
+    /// an advisory one) or its publish has finished: `Ok(true)` when it waits.
+    async fn waits_or_finishes(
+        &self,
+        server: usize,
+        publishing: &Publishing,
+        advisory: bool,
+    ) -> Result<bool, String> {
+        let deadline = std::time::Instant::now() + RACE_STEP_BOUND;
+        while std::time::Instant::now() < deadline {
+            if publishing.is_finished() {
+                return Ok(false);
+            }
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE application_name = $1 AND wait_event_type = 'Lock' \
+                   AND (wait_event = 'advisory' OR NOT $2))",
+            )
+            .bind(&self.names[server])
+            .bind(advisory)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| format!("could not look for a waiting session: {e}"))?;
+            if waits {
+                return Ok(true);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Err(format!(
+            "{} neither waited for a lock nor finished within {RACE_STEP_BOUND:?}",
+            self.names[server]
+        ))
+    }
+
+    async fn finish(
+        &self,
+        server: usize,
+        publishing: Publishing,
+    ) -> Result<(StatusCode, Bytes), String> {
+        match tokio::time::timeout(RACE_STEP_BOUND, publishing).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(e)) => Err(format!("{} failed: {e}", self.names[server])),
+            Err(_) => Err(format!(
+                "{} did not finish within {RACE_STEP_BOUND:?}",
+                self.names[server]
+            )),
+        }
+    }
+
+    /// The SHA-256 of the bytes stored at `storage_key`, or why there are none.
+    async fn stored_sha(&self, storage_key: &str) -> String {
+        let storage = crate::storage::filesystem::FilesystemStorage::new(&self.storage_dir);
+        match crate::storage::StorageBackend::get(&storage, storage_key).await {
+            Ok(bytes) => super::proxy_helpers::sha256_hex(&bytes),
+            Err(e) => format!("no object ({e})"),
+        }
+    }
+
+    /// Path, recorded SHA-256 and stored SHA-256 of every row, trashed ones
+    /// only with `trashed`.
+    async fn rows(&self, trashed: bool) -> Vec<(String, String, String)> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT path, checksum_sha256, storage_key FROM artifacts \
+             WHERE repository_id = $1 AND (is_deleted = false OR $2) ORDER BY path",
+        )
+        .bind(self.repo_id)
+        .bind(trashed)
+        .fetch_all(&self.pool)
+        .await
+        .expect("read the rows of a race");
+        let mut found = Vec::new();
+        for (path, recorded, storage_key) in rows {
+            let stored = self.stored_sha(&storage_key).await;
+            found.push((path, recorded, stored));
+        }
+        found
+    }
+
+    /// End both servers' sessions, stuck ones too, and remove every trace.
+    async fn stop(self) {
+        let _ = sqlx::query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE application_name = ANY($1)",
+        )
+        .bind(&self.names[..])
+        .execute(&self.pool)
+        .await;
+        cleanup(&self.pool, self.repo_id, self.user_id).await;
+        let _ = std::fs::remove_dir_all(&self.storage_dir);
+    }
+}
+
+/// Race two publishes of one coordinate through a format's real router: the
+/// first is accepted, the second is refused with 409, and every live row names
+/// the bytes stored for it (#6972).
+///
+/// `publish(repo_key, publisher)` builds the request of the publisher `"first"`
+/// or `"second"`; the two must carry different bytes.
+pub(crate) async fn assert_publish_race(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    publish_race(format, router, SecondPublish::Refused, publish).await;
+}
+
+/// [`assert_publish_race`] for a format in which a second publish replaces the
+/// first: both are accepted, and the second one's row and bytes stay.
+pub(crate) async fn assert_republish_race(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    publish_race(format, router, SecondPublish::Replaces, publish).await;
+}
+
+/// The first publish stops right after its first row insert, with its
+/// transaction open. The second runs on a server of its own, and once it waits
+/// for a lock, or has finished, the first goes on and commits.
+async fn publish_race(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    second_ends: SecondPublish,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    let _one_race = serial_lock_session(PUBLISH_RACE_TEST_LOCK_KEY).await;
+    let Some(servers) = RacingServers::start(format, router).await else {
+        return;
+    };
+    let (first, first_bodies) = publish(&servers.repo_key, "first");
+    let (second, second_bodies) = publish(&servers.repo_key, "second");
+
+    // The trigger that stops the first publish waits for a lock this session
+    // holds. Ending the session lets it go on.
+    let gate_key = servers.repo_id.as_u64_pair().1 as i64;
+    let mut gate = serial_lock_session(gate_key).await;
+    let stop_here = format!("PERFORM pg_advisory_xact_lock({gate_key});");
+    let trigger = servers
+        .on_insert_of(&first_bodies[0], "AFTER", &stop_here)
+        .await;
+    let raced = async {
+        let first = servers.publish(0, first);
+        if !servers.waits_or_finishes(0, &first, true).await? {
+            let (status, body) = servers.finish(0, first).await?;
+            let body = String::from_utf8_lossy(&body).into_owned();
+            return Err(format!(
+                "the first publish answered {status} ({body}) without a row insert to stop at"
+            ));
+        }
+        let second = servers.publish(1, second);
+        servers.waits_or_finishes(1, &second, false).await?;
+        drop(gate.take());
+        Ok([
+            servers.finish(0, first).await?,
+            servers.finish(1, second).await?,
+        ])
+    }
+    .await;
+    // Everything the test put into the database goes before the first panic.
+    drop(gate.take());
+    drop_test_trigger(&servers.pool, "artifacts", &trigger, &trigger).await;
+    let live = servers.rows(false).await;
+    servers.stop().await;
+
+    let answers = raced.unwrap_or_else(|stuck| panic!("{format}: {stuck}"));
+    let answered = answers
+        .each_ref()
+        .map(|(status, body)| format!("{status} {}", String::from_utf8_lossy(body)));
+    let shas = [first_bodies, second_bodies].map(|bodies| {
+        let mut shas: Vec<String> = bodies
+            .iter()
+            .map(super::proxy_helpers::sha256_hex)
+            .collect();
+        shas.sort();
+        shas
+    });
+    let whose = |sha: &String| match shas.each_ref().map(|shas| shas.contains(sha)) {
+        [true, _] => "the first publish's bytes".to_string(),
+        [_, true] => "the second publish's bytes".to_string(),
+        _ => sha.clone(),
+    };
+    for (path, recorded, stored) in &live {
+        assert_eq!(
+            recorded,
+            stored,
+            "{format}: the stored bytes do not match the row. The row of {path} names {}, \
+             storage holds {}. The publishes answered {answered:?}",
+            whose(recorded),
+            whose(stored),
+        );
+    }
+    let mut live: Vec<String> = live.into_iter().map(|(_, recorded, _)| recorded).collect();
+    live.sort();
+    let [first_shas, second_shas] = shas;
+    let (expected, second_is_right) = match second_ends {
+        SecondPublish::Refused => (first_shas, answers[1].0 == StatusCode::CONFLICT),
+        SecondPublish::Replaces => (second_shas, answers[1].0.is_success()),
+    };
+    assert_eq!(
+        live, expected,
+        "{format}: unexpected live rows. The publishes answered {answered:?}"
+    );
+    assert!(
+        answers[0].0.is_success() && second_is_right,
+        "{format}: unexpected answers {answered:?}"
+    );
+}
+
+/// Trash a published artifact while another publish of its coordinate waits
+/// for the publish lock, and check that the trashed row keeps its object
+/// (#6972): a restore serves it.
+///
+/// The second publish must see no row before it waits, so the first one's row
+/// is moved aside until then. `namespace` is the lock namespace of the format.
+pub(crate) async fn assert_trash_during_publish_keeps_object(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    namespace: &'static str,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    let _one_race = serial_lock_session(PUBLISH_RACE_TEST_LOCK_KEY).await;
+    let Some(servers) = RacingServers::start(format, router).await else {
+        return;
+    };
+    let (first, first_bodies) = publish(&servers.repo_key, "first");
+    let (second, _) = publish(&servers.repo_key, "second");
+    let recorded = super::proxy_helpers::sha256_hex(&first_bodies[0]);
+    let text = |e: sqlx::Error| e.to_string();
+    let raced = async {
+        let answer = servers.finish(0, servers.publish(0, first)).await?;
+        let row: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, storage_key FROM artifacts \
+             WHERE repository_id = $1 AND checksum_sha256 = $2 AND is_deleted = false",
+        )
+        .bind(servers.repo_id)
+        .bind(&recorded)
+        .fetch_optional(&servers.pool)
+        .await
+        .map_err(text)?;
+        let (id, storage_key) =
+            row.ok_or_else(|| format!("the first publish left no row: {answer:?}"))?;
+
+        let mut lock = servers.pool.begin().await.map_err(text)?;
+        super::publish_lock::lock_publish_key(
+            &mut lock,
+            namespace,
+            servers.repo_id,
+            "filesystem",
+            &storage_key,
+        )
+        .await
+        .map_err(text)?;
+        let update = |sql: &'static str| sqlx::query(sql).bind(id).execute(&servers.pool);
+        update("UPDATE artifacts SET path = path || '~', name = name || '~' WHERE id = $1")
+            .await
+            .map_err(text)?;
+        let second = servers.publish(1, second);
+        let waited = servers.waits_or_finishes(1, &second, true).await?;
+        update(
+            "UPDATE artifacts SET path = RTRIM(path, '~'), name = RTRIM(name, '~'), \
+             is_deleted = true WHERE id = $1",
+        )
+        .await
+        .map_err(text)?;
+        lock.rollback().await.map_err(text)?;
+        let answer = servers.finish(1, second).await?;
+        if !waited {
+            return Err(format!("the second publish waited for no lock: {answer:?}"));
+        }
+        Ok(answer)
+    }
+    .await;
+    let rows = servers.rows(true).await;
+    servers.stop().await;
+
+    let (status, body) = raced.unwrap_or_else(|stuck| panic!("{format}: {stuck}"));
+    let answered = format!("{status} {}", String::from_utf8_lossy(&body));
+    let [(_, names, stored)] = &rows[..] else {
+        panic!("{format}: want one row, got {rows:?}; answered {answered}");
+    };
+    assert_eq!(
+        names, stored,
+        "{format}: the row names bytes that are not stored; the second publish answered {answered}"
+    );
+    assert_eq!(names, &recorded, "{format}: {answered}");
+    assert_eq!(status, StatusCode::CONFLICT, "{format}: {answered}");
+}
+
+/// The answers of [`crate::error::AppError::Storage`], for
+/// [`assert_refused_write_answers`].
+pub(crate) const APP_STORAGE_ERRORS: [(StatusCode, bool, &str); 3] = [
+    (StatusCode::INSUFFICIENT_STORAGE, false, "STORAGE_FULL"),
+    (StatusCode::SERVICE_UNAVAILABLE, true, "STORAGE_UNAVAILABLE"),
+    (StatusCode::INTERNAL_SERVER_ERROR, false, "STORAGE_ERROR"),
+];
+
+/// Publish through a format's real router into a store that refuses the write
+/// to the final key: it is full, it is down, or no class covers the reason.
+/// `want` is what the format answered before its publishes went through
+/// `LockedPublish` (#6972): the status, whether it has a `Retry-After`, and
+/// the body as [`error_code_or_text`] gives it.
+pub(crate) async fn assert_refused_write_answers(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+    want: [(StatusCode, bool, &str); 3],
+) {
+    let Some(fx) = Fixture::setup("local", format).await else {
+        return;
+    };
+    let mut answers = Vec::new();
+    for message in [
+        minio_quota_exceeded_error(),
+        minio_unreachable_error(),
+        "S3 request failed: access denied".to_string(),
+    ] {
+        let store = FailingStorage::new(message).staging_uploads();
+        let state = route_repo_to_storage(&fx.pool, &fx.state, fx.repo_id, store).await;
+        let app = router_with_auth(router(), state, make_auth(fx.user_id, &fx.username));
+        let (request, _) = publish(&fx.repo_key, "first");
+        let (status, body, headers) = send_with_headers(app, request).await;
+        let retry_after = headers.contains_key(axum::http::header::RETRY_AFTER);
+        answers.push((status, retry_after, error_code_or_text(&body)));
+    }
+    fx.teardown().await;
+    let want = want.map(|(status, retry_after, said)| (status, retry_after, said.to_string()));
+    assert_eq!(answers, want, "{format}");
+}
+
+/// The `code` of a JSON error body, or the whole of any other.
+pub(crate) fn error_code_or_text(body: &[u8]) -> String {
+    let json: Option<serde_json::Value> = serde_json::from_slice(body).ok();
+    let code = json.and_then(|json| json["code"].as_str().map(str::to_string));
+    code.unwrap_or_else(|| String::from_utf8_lossy(body).into_owned())
+}
+
+/// Publish as each of `publishers` in turn, the last one while the database
+/// refuses its last artifact row. Returns what is left: every row, trashed
+/// ones too, as [`RacingServers::rows`] has them, and every stored file.
+async fn refuse_last_publish(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    publishers: &[&str],
+    publish: &impl Fn(&str, &str) -> RacingPublish,
+) -> Option<(Vec<(String, String, String)>, Vec<PathBuf>)> {
+    let _one_race = serial_lock_session(PUBLISH_RACE_TEST_LOCK_KEY).await;
+    let servers = RacingServers::start(format, router).await?;
+    let (last, earlier) = publishers.split_last().expect("a publisher");
+    let mut answers = Vec::new();
+    for publisher in earlier {
+        let (request, _) = publish(&servers.repo_key, publisher);
+        answers.push(servers.finish(0, servers.publish(0, request)).await);
+    }
+    let (request, bodies) = publish(&servers.repo_key, last);
+    let refuse = "RAISE EXCEPTION 'injected artifacts insert fault';";
+    let trigger = servers
+        .on_insert_of(bodies.last().expect("a body"), "BEFORE", refuse)
+        .await;
+    answers.push(servers.finish(0, servers.publish(0, request)).await);
+    drop_test_trigger(&servers.pool, "artifacts", &trigger, &trigger).await;
+    let left = (servers.rows(true).await, files_below(&servers.storage_dir));
+    servers.stop().await;
+
+    let refused = answers.pop().expect("the last answer");
+    assert!(
+        matches!(&refused, Ok((status, _)) if status.is_server_error()),
+        "{format}: the last publish answered {refused:?}"
+    );
+    for answer in answers {
+        assert!(
+            matches!(&answer, Ok((status, _)) if status.is_success()),
+            "{format}: an earlier publish answered {answer:?}"
+        );
+    }
+    Some(left)
+}
+
+/// A publish through a format's real router that the database refuses leaves
+/// nothing behind: no row, and no object, also none that no row would have
+/// named (#6972).
+pub(crate) async fn assert_failed_publish_leaves_nothing(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    let Some((rows, files)) = refuse_last_publish(format, router, &["first"], &publish).await
+    else {
+        return;
+    };
+    assert!(
+        rows.is_empty() && files.is_empty(),
+        "{format}: a failed publish left rows {rows:?} and files {files:?}"
+    );
+}
+
+/// For a format in which a second publish replaces the first: a second one
+/// that the database refuses leaves the first row with its bytes, or neither
+/// (#6972).
+pub(crate) async fn assert_failed_republish_leaves_no_row_without_bytes(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    // The first publisher's bytes again leave the object as it was, so its row
+    // comes back. Other bytes overwrite it, so the row must not.
+    for (last, left) in [("first", 1), ("second", 0)] {
+        let publishers = ["first", last];
+        let Some((rows, files)) = refuse_last_publish(format, router, &publishers, &publish).await
+        else {
+            return;
+        };
+        let intact = rows.iter().all(|(_, recorded, stored)| recorded == stored);
+        assert!(
+            intact && (rows.len(), files.len()) == (left, left),
+            "{format}: a failed republish of the {last} publisher's bytes left rows {rows:?} \
+             and files {files:?}"
+        );
+    }
+}
+
+fn files_below(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(files_below(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// Two hosted repositories of one format on one cloud backend, the second of
+/// which takes promotions from the first (#6972).
+pub(crate) struct PromotionPair {
+    pub(crate) pool: PgPool,
+    pub(crate) source_id: Uuid,
+    pub(crate) source_key: String,
+    target_id: Uuid,
+    dirs: [PathBuf; 2],
+    user_id: Uuid,
+    app: Router,
+    mem: Arc<MemStorage>,
+}
+
+impl PromotionPair {
+    pub(crate) async fn start(format: &str, router: fn() -> Router<SharedState>) -> Option<Self> {
+        let pool = try_pool().await?;
+        let (user_id, username) = create_user(&pool).await;
+        let (source_id, source_key, source_dir) = create_cloud_repo(&pool, format, user_id).await;
+        let (target_id, _, target_dir) = create_cloud_repo(&pool, format, user_id).await;
+        let (state, mem) = build_state_with_cloud(pool.clone(), "s3");
+        Some(Self {
+            pool,
+            source_id,
+            source_key,
+            target_id,
+            dirs: [source_dir, target_dir],
+            user_id,
+            app: router_with_auth(router(), state, make_auth(user_id, &username)),
+            mem,
+        })
+    }
+
+    pub(crate) async fn send(&self, request: Request<Body>) -> (StatusCode, Bytes) {
+        send(self.app.clone(), request).await
+    }
+
+    /// Copy the source's row into the target as a promotion on a shared
+    /// backend does: the copy names the source's own object.
+    pub(crate) async fn promote(&self) {
+        let copied = sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key) \
+             SELECT $2, path, name, version, size_bytes, checksum_sha256, content_type, \
+             storage_key FROM artifacts WHERE repository_id = $1",
+        )
+        .bind(self.source_id)
+        .bind(self.target_id)
+        .execute(&self.pool)
+        .await
+        .expect("copy the row");
+        assert_eq!(copied.rows_affected(), 1, "the source holds one artifact");
+    }
+
+    /// Trash the source's artifact and, with `copy`, the promoted one.
+    pub(crate) async fn trash(&self, copy: bool) {
+        sqlx::query(
+            "UPDATE artifacts SET is_deleted = true \
+             WHERE repository_id = $1 OR ($3 AND repository_id = $2)",
+        )
+        .bind(self.source_id)
+        .bind(self.target_id)
+        .bind(copy)
+        .execute(&self.pool)
+        .await
+        .expect("trash the rows");
+    }
+
+    /// The SHA-256 each live row of the source records, with the object at its
+    /// key.
+    pub(crate) async fn live(&self) -> Vec<(String, Option<Bytes>)> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT checksum_sha256, storage_key FROM artifacts \
+             WHERE repository_id = $1 AND is_deleted = false",
+        )
+        .bind(self.source_id)
+        .fetch_all(&self.pool)
+        .await
+        .expect("read the source's rows");
+        let objects = self.mem.objects.lock().unwrap();
+        rows.into_iter()
+            .map(|(recorded, key)| (recorded, objects.get(&key).cloned()))
+            .collect()
+    }
+
+    pub(crate) async fn stop(self) {
+        cleanup_member_repo(&self.pool, self.target_id, &self.dirs[1]).await;
+        cleanup(&self.pool, self.source_id, self.user_id).await;
+        let _ = std::fs::remove_dir_all(&self.dirs[0]);
+    }
+}
+
+/// Publish a file, promote it on shared cloud storage, delete it and publish
+/// it again: the promoted copy names the object too, but the key is still the
+/// source's own (#6972).
+pub(crate) async fn assert_republish_after_promotion(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    let Some(pair) = PromotionPair::start(format, router).await else {
+        return;
+    };
+    let (request, bodies) = publish(&pair.source_key, "first");
+    let (parts, body) = request.into_parts();
+    let body = to_bytes(body, usize::MAX).await.expect("request body");
+    let request = || Request::from_parts(parts.clone(), Body::from(body.clone()));
+    let (first, _) = pair.send(request()).await;
+    pair.promote().await;
+    pair.trash(false).await;
+    let (again, answer) = pair.send(request()).await;
+    let live = pair.live().await;
+    pair.stop().await;
+
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(first.is_success(), "{format}: the first publish: {first}");
+    assert_eq!(again, first, "{format}: published again: {answer}");
+    let sha = super::proxy_helpers::sha256_hex(&bodies[0]);
+    assert_eq!(live, [(sha, Some(bodies[0].clone()))], "{format}");
+}
+
+// ---------------------------------------------------------------------------
+// GHSA-2f3m-rx6c-qp6f: republishing a trashed hosted release.
+// ---------------------------------------------------------------------------
+
+/// Every file under `dir` whose bytes equal `needle`.
+pub fn stored_copies(dir: &std::path::Path, needle: &[u8]) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| {
+            let path = e.path();
+            if path.is_dir() {
+                stored_copies(&path, needle)
+            } else {
+                usize::from(std::fs::read(&path).is_ok_and(|b| b == needle))
+            }
+        })
+        .sum()
+}
+
+/// What a republish over a trashed release left behind.
+#[derive(Debug)]
+pub struct TrashedRepublish {
+    /// The status of the swapped republish.
+    pub status: StatusCode,
+    /// Soft-deleted rows left in the repository.
+    pub tombstones: i64,
+    /// Stored files holding the original bytes.
+    pub original_copies: usize,
+    /// Stored files holding the swapped bytes.
+    pub swapped_copies: usize,
+}
+
+impl TrashedRepublish {
+    /// The swap was refused before anything was touched: 409, the tombstone
+    /// is still restorable, and the stored object still holds its own bytes.
+    pub fn assert_refused_untouched(&self) {
+        assert_eq!(self.status, StatusCode::CONFLICT, "{self:?}");
+        assert_eq!(
+            self.tombstones, 1,
+            "the tombstone stays restorable: {self:?}"
+        );
+        assert_eq!(
+            self.original_copies, 1,
+            "the trashed bytes are kept: {self:?}"
+        );
+        assert_eq!(
+            self.swapped_copies, 0,
+            "the swapped bytes are never stored: {self:?}"
+        );
+    }
+}
+
+/// Publish `original` through `router`, trash every artifact in the fixture
+/// repository (a soft delete, as the trash does), then publish `swapped` to
+/// the same coordinate and report what is left. `request` builds the publish
+/// request for a body; `original` and `swapped` are the bytes the format
+/// stores (the bytes compared on disk).
+pub(crate) async fn republish_over_trashed_release(
+    fx: &Fixture,
+    router: fn() -> Router<SharedState>,
+    request: &dyn Fn(&[u8]) -> Request<Body>,
+    original: &[u8],
+    swapped: &[u8],
+) -> TrashedRepublish {
+    republish_after_trash(fx, router, request, (original, swapped), false).await
+}
+
+/// [`republish_over_trashed_release`], with a storage GC pass between the
+/// trash and the republish when `reclaim` is set, so the trash rows are gone
+/// when `swapped` is published (GHSA-2f3m-rx6c-qp6f).
+pub(crate) async fn republish_after_trash(
+    fx: &Fixture,
+    router: fn() -> Router<SharedState>,
+    request: &dyn Fn(&[u8]) -> Request<Body>,
+    (original, swapped): (&[u8], &[u8]),
+    reclaim: bool,
+) -> TrashedRepublish {
+    let (status, body) = send(fx.router_with_auth(router()), request(original)).await;
+    assert!(status.is_success(), "first publish: {status} {body:?}");
+    sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("trash");
+    if reclaim {
+        reclaim_trash(fx).await;
+    }
+
+    let (status, _) = send(fx.router_with_auth(router()), request(swapped)).await;
+    let tombstones: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND is_deleted",
+    )
+    .bind(fx.repo_id)
+    .fetch_one(&fx.pool)
+    .await
+    .expect("count tombstones");
+    TrashedRepublish {
+        status,
+        tombstones,
+        original_copies: stored_copies(&fx.storage_dir, original),
+        swapped_copies: stored_copies(&fx.storage_dir, swapped),
+    }
+}
+
+/// Run storage GC for the fixture repository with no trash retention (the
+/// default), which hard-deletes its trash rows, and check that it did.
+pub(crate) async fn reclaim_trash(fx: &Fixture) {
+    crate::services::storage_gc_service::StorageGcService::new(
+        fx.pool.clone(),
+        fx.state.storage_registry.clone(),
+    )
+    .run_gc_for_repository(fx.repo_id, false)
+    .await
+    .expect("storage gc");
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND is_deleted",
+    )
+    .bind(fx.repo_id)
+    .fetch_one(&fx.pool)
+    .await
+    .expect("count trash rows");
+    assert_eq!(left, 0, "storage GC reclaimed every trash row");
+}
+
+/// Insert a live `artifacts` row `(name, version, path)` in `repo` whose
+/// storage key is its path, with the given digest and size (the caller
+/// stores the bytes). Returns its id.
+pub(crate) async fn seed_live_row(
+    pool: &PgPool,
+    repo: Uuid,
+    (name, version, path): (&str, &str, &str),
+    checksum_sha256: &str,
+    size_bytes: i64,
+    content_type: &str,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO artifacts (repository_id, name, path, version, size_bytes, \
+                                checksum_sha256, content_type, storage_key, is_deleted) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $3, false) RETURNING id",
+    )
+    .bind(repo)
+    .bind(name)
+    .bind(path)
+    .bind(version)
+    .bind(size_bytes)
+    .bind(checksum_sha256)
+    .bind(content_type)
+    .fetch_one(pool)
+    .await
+    .expect("seed live row")
+}
+
+/// Seed a trashed release in `target_repo` at the source artifact's path,
+/// under the SAME storage key a promotion copy writes (on a per-repository
+/// filesystem backend the hosted key is identical in staging and release),
+/// holding `trashed_bytes` in the target's storage. Returns that key.
+pub(crate) async fn seed_trashed_twin(
+    pool: &PgPool,
+    target_repo: Uuid,
+    target_storage: &Arc<dyn crate::storage::StorageBackend>,
+    source_artifact: Uuid,
+    trashed_bytes: &'static [u8],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let key: String = sqlx::query_scalar(
+        "INSERT INTO artifacts (repository_id, name, path, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, is_deleted) \
+         SELECT $1, name, path, version, $3, $4, content_type, storage_key, true \
+         FROM artifacts WHERE id = $2 RETURNING storage_key",
+    )
+    .bind(target_repo)
+    .bind(source_artifact)
+    .bind(trashed_bytes.len() as i64)
+    .bind(hex::encode(Sha256::digest(trashed_bytes)))
+    .fetch_one(pool)
+    .await
+    .expect("seed trashed twin");
+    target_storage
+        .put(&key, Bytes::from_static(trashed_bytes))
+        .await
+        .expect("store trashed bytes");
+    key
+}
+
+/// The bytes `storage` holds at `key`.
+pub(crate) async fn stored_bytes(
+    storage: &Arc<dyn crate::storage::StorageBackend>,
+    key: &str,
+) -> Bytes {
+    storage.get(key).await.expect("read stored object")
 }

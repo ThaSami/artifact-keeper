@@ -6,6 +6,22 @@ that fixes reach the branch by cherry-pick from `main` first (see
 "Release Branch Strategy" in [CLAUDE.md](CLAUDE.md) and the
 release-branch-gate workflow).
 
+## Supported lines and backports
+
+The three newest minor lines are supported (#6951, replacing the 30-day
+window first set in D3 of #6183). When `X.Y.0` ships, `release/X.(Y-3).x`
+reaches end of life.
+
+- **Newest line:** every fix, released from `main`.
+- **The two older lines:** security fixes and S1/S2 bug fixes only, by
+  cherry-pick from `main`. No `feat` commits (#6179).
+- **Every security fix goes to all three lines.** When the advisory is
+  published, its patched versions list one release per supported line. If a
+  fix cannot be backported safely to a line, record why on the tracking issue
+  and say in the advisory that upgrading is the fix for that line.
+- Keep `SECURITY.md` and the site's Support Policy page in step with this
+  section when a minor ships.
+
 Throughout, `X.Y.Z` is the version being released and the git tag is
 `vX.Y.Z` (Docker tags drop the `v`).
 
@@ -214,7 +230,7 @@ names the same commit.
    ```bash
    scripts/release/assemble-changelog.sh --check   # preview the section; changes nothing
    scripts/release/assemble-changelog.sh           # write it
-   git add CHANGELOG.md changes/unreleased
+   git add CHANGELOG.md changes/unreleased .github/release-notes
    ```
 
    It renders every fragment into a new `## [X.Y.Z] - <date>` section
@@ -223,7 +239,18 @@ names the same commit.
    file name), merges in any bullets still written under `## [Unreleased]`
    (PRs opened before fragments existed), carries any other `### ` heading
    there through verbatim, leaves `## [Unreleased]` holding only its pointer
-   line, and deletes the fragments it rendered. Then add the Sponsors and
+   line, and deletes the fragments it rendered. It also writes
+   `.github/release-notes/<version>.changes.json`, the machine-readable
+   upgrade-risk sidecar the website's "Should I Upgrade" page reads: one
+   entry per fragment with its `section`, `lead` sentence, `issues` and the
+   four upgrade-risk fields (`risk`, `migration`, `affects`,
+   `action_required`; see [changes/README.md](changes/README.md),
+   "Upgrade-risk fields", and the schema in
+   `scripts/ci/changelog-fragments.py`). Commit it with the section; it sits
+   beside the curated notes so it is inside the release-prep path set and
+   travels with them to a certified candidate, and the bookkeeping check only
+   reads `*.md` there. Bullets still under `## [Unreleased]` carry no fields
+   and are not in it. Then add the Sponsors and
    Thank You recognition sections to the new section per the "Changelog and
    Release Notes" policy in [CLAUDE.md](CLAUDE.md) (`scripts/release/sponsors.sh`
    prints the Sponsors block from the active GitHub sponsorships, and
@@ -235,7 +262,8 @@ names the same commit.
    If PRs merge after the prep and before the tag, their fragments are not in
    the section; preflight check 5 says so. Fold them in with
    `scripts/release/assemble-changelog.sh --append` in a
-   `docs(changelog):` commit (exempt, see the table above). That commit is
+   `docs(changelog):` commit (exempt, see the table above); `--append`
+   merges their entries into the sidecar too. That commit is
    its own PR, opened after the fragment is on `main`: the CHANGELOG
    placement gate (`check-changelog-placement.sh`) recognises a fold-in by
    the fragment the diff deletes and the section's version having no tag
@@ -346,20 +374,16 @@ names the same commit.
    Publish already built for the commit, pinned by digest. Nothing is
    rebuilt and nothing gets a name.
 
-   The candidate also warms the CLI binary build caches on `main`: its
-   `warm-cli-caches` job dispatches `release-cli-caches.yml` on `main`, which
-   compiles main's tip for the five release targets and saves the
-   `rust-cache` entries the tag run's `build-binaries` restores (#4927); let
-   that run finish before the promote. The key follows `Cargo.lock` and the
-   workspace manifests rather than the commit, with package versions
-   normalised, so a tag with the same dependencies as main's tip logs
-   `full match: true`. One whose dependencies differ logs `full match: false`
-   and recompiles only the difference. That is the normal case for a patch
-   from a `release/X.Y.x` line, whose tag runs the line's own `release.yml`,
-   which restores anything only once that copy carries the
-   `shared-key: cli-<target>` `Cache Cargo` step. `No cache found.` means the
-   caches were evicted (7-day GitHub retention) or the run never finished, and
-   the build will be cold.
+   Beside all that it starts the five release binaries (#6174): its
+   `start-binaries` job dispatches `release-binaries.yml` on the commit's
+   branch, and `release.yml` picks the result up after the tag instead of
+   compiling for up to 92 min (longer when no macOS runner is free, as on
+   v1.13.4). The certification does not wait for that build or depend on it.
+   Whatever is missing at the tag is compiled there. That is also what happens
+   when the branch has moved past the commit (a dispatch builds a branch's
+   tip) or the line does not carry `release-binaries.yml` yet; the job then
+   warns. To start or retry the build by hand while the commit is the tip:
+   `gh workflow run release-binaries.yml --ref <branch>`.
 
    On green it records a **certification**: a signed attestation
    (`actions/attest`, Sigstore via GitHub OIDC) on each image's digest whose
@@ -530,7 +554,8 @@ names the same commit.
    and the certification for the commit, resolves `:X.Y.Z` and asserts it is
    the certified digest, **skips the gate** (it already passed on these exact
    bytes; running it again after the tag exists is the failure mode the
-   candidate removes), builds and signs the binaries, verifies the images on
+   candidate removes), takes the binaries `release-binaries.yml` built for the
+   commit and compiles the missing ones, signs them, verifies the images on
    both registries plus the CHANGELOG entry, creates the GitHub Release, and
    then `promote-floating-tags` dispatches `docker-publish.yml` with
    `promote_version=X.Y.Z -f promote_floating=true`. That run rebuilds
@@ -664,6 +689,27 @@ names the same commit.
 
    `SECURITY.md` carries the same commands written out for a user who does
    not have the repository checked out; keep the two in step.
+
+   **TLS provider canary (1.13.0 and later, #6728).** Before and after the
+   canary soak on Rocky (a full release gate plus 48 hours on the rc), assert
+   that the canary instance runs the provider and group list the release
+   ships. The password is read from the environment and sent on stdin, never
+   on the command line:
+
+   ```bash
+   ADMIN_USER=admin ADMIN_PASS="$(cat /path/to/canary-admin-password)" \
+     scripts/ci/assert-tls-crypto-provider.sh https://<canary-host> aws-lc-rs on \
+     X25519MLKEM768,X25519,secp256r1,secp384r1
+   ```
+
+   Exit 0 is a match, 1 a mismatch or a missing metric, 2 a usage or fetch
+   error (including an unset `ADMIN_PASS`). A 1 after the soak means the
+   instance was rolled back (`AK_TLS_PQ=off` or `AK_TLS_PROVIDER=ring`) or
+   restarted on another image: find out which before tagging.
+
+   The Windows TLS Smoke workflow (`windows-tls-smoke.yml`) is dispatched by
+   `release.yml` for every tag once the Release exists. It is advisory: the
+   release does not wait for it. Check its run in the Actions tab.
 
 ## Cut from a nightly-green commit
 
@@ -1016,14 +1062,14 @@ about what the *promote* runs later at the tag, not about this run. A self-test
 (`scripts/ci/test-resolve-certified-ref.sh`) pins all of this structurally, so
 a future checkout of the certified sha fails CI.
 
-The CLI build cache warm-up (`release-cli-caches.yml`, #4927) is not given the
-certified commit at all. Its caches land in main's scope and the tag run
-restores them into the binaries it signs, and `cargo build` executes the tree's
-build scripts and proc macros in a run that can write any key in that scope,
-whatever its `permissions:` say. So it has no input and no checkout `ref:`: a
-dispatch on `main` builds main's tip, the same code and the same cache scope as
-`ci.yml` on a push to main. A self-test
-(`scripts/ci/test-resolve-certified-ref.sh`) fails CI if that changes.
+The release binaries are built from the commit, so the candidate only
+dispatches them (`start-binaries`). `release-binaries.yml` runs as its own run
+on the commit's branch, with a read-only token, no signing identity and no
+build cache (#6178). `release.yml` accepts its artifacts only from a
+`workflow_dispatch` run of that file, in this repository, whose head sha is
+the tagged commit (`scripts/ci/find-prebuilt-binaries.sh`): the same tree and
+the same workflow copy a build on the tag would have run. The binaries are
+signed and attested by `release.yml`, as before.
 
 **Downstream of the tag is a different story, deliberately.** The promote
 dispatches `release.yml` and `docker-publish.yml` on the tag, which runs the

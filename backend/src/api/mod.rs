@@ -10,6 +10,13 @@ pub mod routes;
 pub mod serve;
 pub mod validation;
 
+#[cfg(ak_test_shard = "services-2")]
+#[cfg(test)]
+mod app_state_builder_tests;
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod route_inventory;
+
 use crate::config::Config;
 use crate::services::artifact_service::ArtifactService;
 use crate::services::dependency_track_service::DependencyTrackService;
@@ -34,7 +41,7 @@ use bytes::Bytes;
 use metrics_exporter_prometheus::PrometheusHandle;
 use sqlx::PgPool;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{RwLock, Semaphore};
@@ -123,8 +130,39 @@ pub async fn invalidate_repo_key(
     repo_miss_cache: &RepoMissCache,
     key: &str,
 ) {
+    REPO_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
     repo_cache.write().await.remove(key);
     repo_miss_cache.write().await.remove(key);
+}
+
+/// Drop every entry of both repository caches: the cache-invalidation
+/// listener may have missed a change.
+pub async fn flush_repo_caches(repo_cache: &RepoCache, repo_miss_cache: &RepoMissCache) {
+    REPO_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    repo_cache.write().await.clear();
+    repo_miss_cache.write().await.clear();
+}
+
+/// Counts the invalidations of the repository caches. Moved before the entries
+/// are removed, so a lookup that stores under a cache's lock either still sees
+/// the old count and is removed after, or sees the new one and does not store.
+static REPO_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The epoch to note before reading a repository row for [`store_repo`] or
+/// the negative cache.
+pub fn repo_cache_epoch() -> u64 {
+    REPO_CACHE_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Cache `entry` under `key` and evict expired entries. A repository cache
+/// invalidated since `epoch` was noted keeps nothing: the row may have been
+/// read before the change, for example while the repository was still public.
+pub async fn store_repo(repo_cache: &RepoCache, key: &str, entry: CachedRepo, epoch: u64) {
+    let mut cache = repo_cache.write().await;
+    cache.retain(|_, (_, at)| at.elapsed().as_secs() < REPO_CACHE_TTL_SECS);
+    if repo_cache_epoch() == epoch {
+        cache.insert(key.to_string(), (entry, Instant::now()));
+    }
 }
 
 /// Thread-safe in-process cache for rendered cargo sparse-index entries.
@@ -262,6 +300,10 @@ pub struct AppState {
     /// extra concurrent login starves the blocking-thread pool and the rest
     /// of the API degrades along with it (#991, #1088).
     pub auth_semaphore: Option<Arc<Semaphore>>,
+    /// The hosted publishes that may have a pooled connection at once
+    /// ([`build_publish_slots`]). A publish waits for a slot without a
+    /// connection, and keeps it until its transaction has ended.
+    pub publish_slots: Arc<Semaphore>,
     /// Runtime guest-access setting (#867): env pin, else the
     /// `system_settings` row, else the default; cached with a short TTL,
     /// refreshed with the written value on write, closed when unreadable. Every consumer of "is anonymous access allowed"
@@ -290,6 +332,14 @@ fn build_auth_semaphore(max: usize) -> Option<Arc<Semaphore>> {
     } else {
         Some(Arc::new(Semaphore::new(max)))
     }
+}
+
+/// Half as many slots as the pool has connections, at least one (#6972). A
+/// publish keeps its connection while its file is stored, so without a cap a
+/// few large uploads would leave none for other requests.
+fn build_publish_slots(db: &PgPool) -> Arc<Semaphore> {
+    let half = db.options().get_max_connections() as usize / 2;
+    Arc::new(Semaphore::new(half.max(1)))
 }
 
 /// The runtime guest-access handle every `AppState` constructor installs
@@ -331,6 +381,7 @@ impl AppState {
         let npm_attestation_cache = NpmAttestationCache::from_config(&config);
         let guest_access_policy = build_guest_access_policy(&db, &config);
         let transfer_meter = build_quota_state(&db, &config);
+        let publish_slots = build_publish_slots(&db);
         Self {
             config,
             db,
@@ -360,13 +411,17 @@ impl AppState {
             signed_release_cache_index: Arc::new(RwLock::new(HashMap::new())),
             rpm_repodata_cache: Arc::new(RpmRepodataCache::new()),
             auth_semaphore,
+            publish_slots,
             guest_access_policy,
             transfer_meter,
             shutdown_token: tokio_util::sync::CancellationToken::new(),
         }
     }
 
-    /// Create state with WASM plugin support
+    /// Create state with WASM plugin support: [`Self::new`] plus the plugin
+    /// registry and runtime. There is one builder (#6740), so a component
+    /// added to `new` cannot be missing or built differently on the plugin
+    /// path, which is the one production uses when plugins are enabled.
     pub fn with_wasm_plugins(
         config: Config,
         db: PgPool,
@@ -375,51 +430,10 @@ impl AppState {
         plugin_registry: Arc<PluginRegistry>,
         wasm_plugin_service: Arc<WasmPluginService>,
     ) -> Self {
-        let permission_service = Arc::new(PermissionService::new(db.clone()));
-        let auth_semaphore = build_auth_semaphore(config.auth_max_concurrency);
-        crate::services::auth_service::install_global_auth_semaphore(auth_semaphore.clone());
-        if config.auth_max_concurrency == 0 {
-            tracing::warn!(
-                "AUTH_MAX_CONCURRENCY=0: bcrypt-bound auth runs without a process-wide cap"
-            );
-        }
-        let npm_packument_cache = NpmPackumentCache::from_config(&config);
-        let npm_attestation_cache = NpmAttestationCache::from_config(&config);
-        let guest_access_policy = build_guest_access_policy(&db, &config);
-        let transfer_meter = build_quota_state(&db, &config);
-        Self {
-            config,
-            db,
-            probe_pool: None,
-            storage,
-            storage_registry,
-            plugin_registry: Some(plugin_registry),
-            wasm_plugin_service: Some(wasm_plugin_service),
-            scanner_service: None,
-            quality_check_service: None,
-            search_service: None,
-            dependency_track: None,
-            permission_service,
-            proxy_service: None,
-            age_gate_service: None,
-            smtp_service: None,
-            metrics_handle: None,
-            setup_required: Arc::new(AtomicBool::new(false)),
-            event_bus: Arc::new(EventBus::new(1024)),
-            repo_cache: Arc::new(RwLock::new(HashMap::new())),
-            repo_miss_cache: Arc::new(RwLock::new(HashMap::new())),
-            index_cache: Arc::new(RwLock::new(HashMap::new())),
-            npm_packument_cache,
-            npm_attestation_cache,
-            upstream_feed_status: Arc::default(),
-            signed_release_cache: Arc::new(RwLock::new(HashMap::new())),
-            signed_release_cache_index: Arc::new(RwLock::new(HashMap::new())),
-            rpm_repodata_cache: Arc::new(RpmRepodataCache::new()),
-            auth_semaphore,
-            guest_access_policy,
-            transfer_meter,
-            shutdown_token: tokio_util::sync::CancellationToken::new(),
-        }
+        let mut state = Self::new(config, db, storage, storage_registry);
+        state.plugin_registry = Some(plugin_registry);
+        state.wasm_plugin_service = Some(wasm_plugin_service);
+        state
     }
 
     /// The pool health and readiness probes query: the dedicated probe pool
@@ -1280,6 +1294,17 @@ mod tests {
         }
         // Permit returned to the pool after drop, the next acquire must succeed.
         assert!(sem.clone().try_acquire_owned().is_ok());
+    }
+
+    #[tokio::test]
+    async fn publish_slots_are_half_of_the_pool_6972() {
+        for (connections, slots) in [(1, 1), (2, 1), (5, 2), (50, 25)] {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(connections)
+                .connect_lazy("postgres://fake:fake@127.0.0.1:1/fake")
+                .expect("connect_lazy does not connect");
+            assert_eq!(build_publish_slots(&pool).available_permits(), slots);
+        }
     }
 
     /// #4530: `storage_for_repo_or_500` keeps the 503 of a backend skipped at

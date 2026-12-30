@@ -1,5 +1,6 @@
 use axum::{
     extract::{Extension, State},
+    http::HeaderMap,
     response::sse::{Event, KeepAlive, Sse},
     routing::get,
     Router,
@@ -7,14 +8,28 @@ use axum::{
 use futures::stream::Stream;
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::api::middleware::auth::AuthExtension;
+use crate::api::middleware::auth::{recheck_credential, AuthExtension, AuthOutcome};
 use crate::api::SharedState;
 use crate::error::Result;
+use crate::services::auth_service::AuthService;
 use crate::services::event_bus::DomainEvent;
+
+/// How often an open stream validates the credential that opened it again, so
+/// a revoked, expired or signed-out credential stops receiving events within
+/// this time (GHSA-v8qm-gcx3-v24j). Short in tests, which wait for it.
+#[cfg(not(test))]
+const CREDENTIAL_RECHECK: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const CREDENTIAL_RECHECK: Duration = Duration::from_secs(2);
+
+/// How long a stream outlives its last successful check while the check itself
+/// cannot be completed (database down, authentication at capacity).
+const CREDENTIAL_GRACE: Duration = CREDENTIAL_RECHECK.saturating_mul(3);
 
 pub fn router() -> Router<SharedState> {
     Router::new().route("/stream", get(event_stream))
@@ -32,6 +47,12 @@ pub fn router() -> Router<SharedState> {
 /// readers (the MCP serve decision). Events about no repository (users,
 /// groups, permissions, service accounts, quality gates) are administrator
 /// data, except a `user.*` event about the caller itself.
+///
+/// The credential is validated again every 30 seconds with the rules of a new
+/// request, and the stream ends when it no longer admits the caller; the
+/// owner's administrator flag and the token's scopes are read again at the
+/// same time. A stream opened with a single-use `?ticket=` ends at the first
+/// check. Reconnect with a valid credential to continue.
 #[utoipa::path(
     get,
     path = "/stream",
@@ -45,15 +66,43 @@ pub fn router() -> Router<SharedState> {
 async fn event_stream(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
+    headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
     let mut rx = state.event_bus.subscribe();
+    let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
     let mut audience = Audience::new(state.clone(), auth);
+    let mut last_valid = Instant::now();
+    let mut recheck = tokio::time::interval_at(
+        tokio::time::Instant::now() + CREDENTIAL_RECHECK,
+        CREDENTIAL_RECHECK,
+    );
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let stream = async_stream::stream! {
         yield Ok(Event::default().event("connected").data(r#"{"status":"ok"}"#));
 
         loop {
-            match rx.recv().await {
+            // `biased`: a due check runs ahead of the events that are waiting,
+            // so a client that stopped reading gets none of them on a dead
+            // credential.
+            let received = tokio::select! {
+                biased;
+                _ = recheck.tick() => None,
+                received = rx.recv() => Some(received),
+            };
+            let Some(received) = received else {
+                match recheck_credential(&auth_service, &headers).await {
+                    AuthOutcome::Resolved(auth) => {
+                        audience.renew(auth);
+                        last_valid = Instant::now();
+                    }
+                    AuthOutcome::Overloaded | AuthOutcome::RateLimited(_)
+                        if last_valid.elapsed() < CREDENTIAL_GRACE => {}
+                    _ => break,
+                }
+                continue;
+            };
+            match received {
                 Ok(domain_event) => {
                     if let Some(domain_event) = audience.admit(domain_event).await {
                         let data = serde_json::to_string(&domain_event).unwrap_or_default();
@@ -99,10 +148,28 @@ impl Audience {
         }
     }
 
+    /// Continue as `auth`, the principal the same credential resolves to now.
+    /// Repository decisions made for the previous one are dropped.
+    fn renew(&mut self, auth: AuthExtension) {
+        self.auth = auth;
+        self.repos.clear();
+    }
+
     /// The event as this subscriber may see it, or `None`. Fails closed: an
     /// event whose repository or artifact cannot be resolved is dropped.
+    ///
+    /// Only an admin whose credential has no repository restriction receives
+    /// every event. A repository-restricted admin token is filtered like any
+    /// other subscriber, so it sees only repositories its scope allows
+    /// (`require_visible` checks the scope before the admin arm): token scope
+    /// binds ahead of admin (#3901).
     pub(crate) async fn admit(&mut self, mut event: DomainEvent) -> Option<DomainEvent> {
-        if self.auth.is_admin {
+        if self.auth.is_admin
+            && matches!(
+                self.auth.access_scope(),
+                crate::models::access_scope::AccessScope::Admin
+            )
+        {
             return Some(event);
         }
         let artifact = if event.event_type.starts_with("artifact.") {
@@ -377,6 +444,44 @@ mod tests {
                 Some((t, v["actor"].clone()))
             })
             .collect()
+    }
+
+    /// A repository-restricted admin token receives only the events of
+    /// repositories inside its scope, not every event as an unrestricted
+    /// admin does: token scope binds ahead of admin (#3901).
+    #[tokio::test]
+    async fn scoped_admin_token_sees_only_events_in_scope() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (hidden_id, _hidden_key, hidden_dir) =
+            tdh::create_repo(&fx.pool, "local", "generic").await;
+        let scoped_admin = AuthExtension {
+            is_api_token: true,
+            scopes: Some(vec!["admin".to_string()]),
+            allowed_repo_ids: crate::models::access_scope::AccessScope::Restricted(vec![
+                fx.repo_id,
+            ]),
+            ..admin()
+        };
+        let events = vec![
+            DomainEvent::now_for_repo("repository.updated", fx.repo_id, fx.repo_id, None),
+            DomainEvent::now_for_repo("artifact.uploaded", Uuid::new_v4(), hidden_id, None),
+            DomainEvent::now_for_repo("repository.deleted", hidden_id, hidden_id, None),
+            DomainEvent::now("group.updated", Uuid::new_v4(), None),
+        ];
+        let seen = received_as(fx.state.clone(), scoped_admin, events).await;
+
+        tdh::cleanup_member_repo(&fx.pool, hidden_id, &hidden_dir).await;
+        fx.teardown().await;
+
+        let types: Vec<&str> = seen.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            types,
+            vec!["repository.updated"],
+            "a scoped admin token sees its in-scope repository only"
+        );
     }
 
     /// A signed-in non-admin receives only the events of repositories it may

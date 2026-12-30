@@ -583,6 +583,11 @@ mod tests {
              file), so emitting here would double-deliver (#3939)",
         ),
         (
+            "publish_lock.rs",
+            "defines the locked publish that handlers insert through; they \
+             register the package themselves, as with `insert_artifact` (#6972)",
+        ),
+        (
             "test_db_helpers.rs",
             "test-only fixtures that seed rows; not a publish path",
         ),
@@ -599,6 +604,17 @@ mod tests {
              upload route cannot produce, to pin the conda cursor render; not a \
              publish path",
         ),
+        (
+            "deleted_hold_tests.rs",
+            "test-only module (handlers/oci_v2): seeds one held row that no push \
+             writes, a generic file in an OCI repository; not a publish path",
+        ),
+        (
+            "trashed_release_identity_tests.rs",
+            "test-only module: seeds the deleted row a concurrent transaction \
+             commits while a chunked upload waits for the path; not a publish \
+             path",
+        ),
     ];
 
     /// What counts as an `artifact.uploaded` producer reference in a handler:
@@ -613,16 +629,22 @@ mod tests {
 
     /// True when `src` writes the `artifacts` table: a raw
     /// `INSERT INTO artifacts` (not `artifacts_*` / `artifact_metadata`) or a
-    /// call through the shared `insert_artifact` helper.
+    /// call of a shared helper that does.
     fn writes_artifacts(src: &str) -> bool {
         const INSERT: &str = "INSERT INTO artifacts";
+        const HELPERS: &[&str] = &[
+            "insert_artifact(",
+            "publish_artifact(",
+            "insert_published(",
+            "insert_published_unheld(",
+        ];
         let raw = src.match_indices(INSERT).any(|(at, _)| {
             !src[at + INSERT.len()..]
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
         });
-        raw || src.contains("insert_artifact(")
+        raw || HELPERS.iter().any(|call| src.contains(call))
     }
 
     /// Map each `api/handlers` file that writes `artifacts` in production code
@@ -708,6 +730,9 @@ mod tests {
         ));
         assert!(writes_artifacts("INSERT INTO artifacts\n"));
         assert!(writes_artifacts("proxy_helpers::insert_artifact(&db, art)"));
+        assert!(writes_artifacts("proxy_helpers::publish_artifact(&state)"));
+        assert!(writes_artifacts("publish.insert_published(art).await?"));
+        assert!(writes_artifacts("publish.insert_published_unheld(art)"));
         assert!(!writes_artifacts(
             "INSERT INTO artifact_metadata (artifact_id)"
         ));

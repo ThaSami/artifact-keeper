@@ -25,13 +25,14 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::hex::{
     is_valid_hex_package_name, package_name_from_tarball_filename, HexHandler,
 };
 use crate::formats::hex_registry;
-use crate::models::repository::{Repository, RepositoryType};
+use crate::models::repository::{Repository, RepositoryFormat, RepositoryType};
 use crate::services::curation_service::version_compare;
 use crate::services::signing_service::SigningService;
 
@@ -333,6 +334,11 @@ async fn package_info(
     Path((repo_key, name)): Path<(String, String)>,
 ) -> Result<Response, Response> {
     let repo = resolve_hex_repo(&state.db, &repo_key).await?;
+    // The name is joined into the upstream path and keys the proxy cache.
+    proxy_helpers::reject_ambiguous_client_segments(
+        repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual,
+        &[&name],
+    )?;
 
     // Remote: the registry resource is upstream's already-signed protobuf —
     // pass it through regardless of local cache state. This used to be gated
@@ -394,6 +400,21 @@ async fn package_info(
     .fetch_all(&state.db)
     .await
     .map_err(super::db_err)?;
+
+    // The releases that are not on hold; `artifacts` above still says
+    // whether the repository holds the package at all.
+    let refused =
+        crate::services::quarantine_service::held_listing_ids(&state.db, &[repo.id], Some(&name))
+            .await
+            .map_err(IntoResponse::into_response)?;
+    let known = !artifacts.is_empty();
+    let artifacts: Vec<_> = artifacts
+        .into_iter()
+        .filter(|a| !refused.contains(&a.id))
+        .collect();
+    if known && artifacts.is_empty() {
+        return Err((StatusCode::NOT_FOUND, "Package not found").into_response());
+    }
 
     if artifacts.is_empty() {
         // Virtual: check every member's `artifacts` table (local or remote
@@ -597,6 +618,12 @@ async fn download_tarball(
     let repo = resolve_hex_repo(&state.db, &repo_key).await?;
 
     let filename = tarball_file.trim_start_matches('/');
+    // As for the package info. On a Virtual the guard below also takes the
+    // package name from this file name.
+    proxy_helpers::reject_ambiguous_client_segments(
+        repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual,
+        &[filename],
+    )?;
 
     let local_hit =
         match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename)
@@ -908,6 +935,10 @@ async fn publish_package(
         )
             .into_response());
     }
+    // The version comes from the same file and becomes part of the storage key.
+    let release_path = build_hex_artifact_path(&pkg_name, &pkg_version);
+    crate::services::upload_service::validate_artifact_path(&release_path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
     // Record the facts the signed registry has to advertise for this release:
     // the tarball's inner checksum and its declared requirements. Both are
@@ -939,13 +970,8 @@ async fn publish_package(
 
     let artifact_path = build_hex_artifact_path(&pkg_name, &pkg_version);
 
-    proxy_helpers::ensure_unique_artifact_path(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        "Package version already exists",
-    )
-    .await?;
+    let taken = "Package version already exists";
+    proxy_helpers::reject_if_path_taken(&state.db, repo.id, &artifact_path, taken).await?;
 
     let storage_key = build_hex_storage_key(
         crate::storage::StorageKeyScheme::from_env(),
@@ -954,13 +980,16 @@ async fn publish_package(
         &pkg_name,
         &pkg_version,
     );
-    proxy_helpers::put_artifact_bytes(&state, &repo, &storage_key, body.clone()).await?;
 
     let size_bytes = body.len() as i64;
 
-    // Insert artifact record
-    let artifact_id = proxy_helpers::insert_artifact(
-        &state.db,
+    // Store the tarball and its artifact record
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        PublishRules::new(TrashedRow::Released(&RepositoryFormat::Hex), || {
+            (StatusCode::CONFLICT, taken).into_response()
+        }),
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
             path: &artifact_path,
@@ -972,6 +1001,7 @@ async fn publish_package(
             storage_key: &storage_key,
             uploaded_by: user_id,
         },
+        proxy_helpers::PublishBody::Bytes(body),
     )
     .await?;
 
@@ -987,7 +1017,7 @@ async fn publish_package(
     .await;
 
     // Catalog row + the one artifact.uploaded webhook event this publish fires
-    // (#3659, #3939). Not inside `insert_artifact`: its other callers already
+    // (#3659, #3939). Not inside `publish_artifact`: its other callers already
     // register, so emitting there would double-deliver.
     crate::services::package_service::register_published_package(
         &state.db,
@@ -1130,21 +1160,27 @@ async fn list_names(
 ) -> Result<Response, Response> {
     let repo = resolve_hex_repo(&state.db, &repo_key).await?;
 
-    let name_rows = sqlx::query!(
+    let refused =
+        crate::services::quarantine_service::held_listing_ids(&state.db, &[repo.id], None)
+            .await
+            .map_err(IntoResponse::into_response)?;
+    let name_rows: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
         r#"
-        SELECT name, MAX(created_at) AS "updated_at!"
+        SELECT name, MAX(created_at)
         FROM artifacts
         WHERE repository_id = $1
           AND is_deleted = false
+          AND id <> ALL($2)
         GROUP BY name
         ORDER BY name
         "#,
-        repo.id
     )
+    .bind(repo.id)
+    .bind(&refused)
     .fetch_all(&state.db)
     .await
     .map_err(super::db_err)?;
-    let names: Vec<String> = name_rows.iter().map(|r| r.name.clone()).collect();
+    let names: Vec<String> = name_rows.iter().map(|(name, _)| name.clone()).collect();
 
     // Hosted: emit the real registry resource — gzipped, signed protobuf.
     // A `mix` client gunzips the body before anything else, so the plain JSON
@@ -1155,11 +1191,7 @@ async fn list_names(
         // can echo back verbatim. The JSON arm below is left as-is: it is the
         // remote/virtual path and is not consumed by the `mix` client, so it
         // does not carry the name-matching constraint.
-        let rows: Vec<(String, DateTime<Utc>)> = name_rows
-            .iter()
-            .map(|r| (r.name.clone(), r.updated_at))
-            .collect();
-        let packages = canonical_hex_names(&rows);
+        let packages = canonical_hex_names(&name_rows);
         let payload = hex_registry::encode_names_payload(&repo_key, &packages);
         return signed_registry_response(&state, repo.id, payload).await;
     }
@@ -1294,16 +1326,22 @@ async fn list_versions(
 ) -> Result<Response, Response> {
     let repo = resolve_hex_repo(&state.db, &repo_key).await?;
 
-    let artifacts = sqlx::query!(
+    let refused =
+        crate::services::quarantine_service::held_listing_ids(&state.db, &[repo.id], None)
+            .await
+            .map_err(IntoResponse::into_response)?;
+    let artifacts: Vec<(String, Option<String>, DateTime<Utc>)> = sqlx::query_as(
         r#"
         SELECT name, version, created_at
         FROM artifacts
         WHERE repository_id = $1
           AND is_deleted = false
+          AND id <> ALL($2)
         ORDER BY name, created_at DESC
         "#,
-        repo.id
     )
+    .bind(repo.id)
+    .bind(&refused)
     .fetch_all(&state.db)
     .await
     .map_err(super::db_err)?;
@@ -1312,10 +1350,11 @@ async fn list_versions(
     let mut packages: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
 
-    for artifact in &artifacts {
-        let name = artifact.name.clone();
-        let version = artifact.version.clone().unwrap_or_default();
-        packages.entry(name).or_default().push(version);
+    for (name, version, _) in &artifacts {
+        packages
+            .entry(name.clone())
+            .or_default()
+            .push(version.clone().unwrap_or_default());
     }
 
     // Hosted: emit the real registry resource — gzipped, signed protobuf.
@@ -1323,11 +1362,11 @@ async fn list_versions(
     if is_hosted(&repo.repo_type) {
         let rows: Vec<(String, String, DateTime<Utc>)> = artifacts
             .iter()
-            .map(|a| {
+            .map(|(name, version, created_at)| {
                 (
-                    a.name.clone(),
-                    a.version.clone().unwrap_or_default(),
-                    a.created_at,
+                    name.clone(),
+                    version.clone().unwrap_or_default(),
+                    *created_at,
                 )
             })
             .collect();
@@ -1483,6 +1522,17 @@ async fn fetch_package_info_from_member(
         return Ok(None);
     }
 
+    // A member that has the package answers for it even when all of its
+    // releases are on hold: no other member is asked instead.
+    let refused =
+        crate::services::quarantine_service::held_listing_ids(&state.db, &[member.id], Some(name))
+            .await
+            .map_err(IntoResponse::into_response)?;
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|r| !refused.contains(&r.get::<uuid::Uuid, _>("id")))
+        .collect();
+
     let artifact_ids: Vec<uuid::Uuid> = rows
         .iter()
         .filter_map(|r| r.try_get::<uuid::Uuid, _>("id").ok())
@@ -1558,7 +1608,7 @@ async fn query_local_member_names(
 ) -> Result<Vec<String>, Response> {
     let mut all_names = Vec::new();
     for member in members {
-        let names = sqlx::query_scalar!(
+        let names: Vec<String> = sqlx::query_scalar(
             r#"
         SELECT DISTINCT name
         FROM artifacts
@@ -1566,8 +1616,8 @@ async fn query_local_member_names(
           AND is_deleted = false
         ORDER BY name
         "#,
-            member.id
         )
+        .bind(member.id)
         .fetch_all(db)
         .await
         .map_err(crate::api::handlers::db_err)?;
@@ -1580,7 +1630,7 @@ async fn query_local_member_names(
 /// grouped by package name.
 ///
 /// Includes Remote members because their proxy cache populates `artifacts`
-/// rows on pull-through (#973).
+/// rows on pull-through (#973), and versions on hold (see `HeldRows`).
 async fn query_local_member_versions(
     db: &PgPool,
     members: &[Repository],
@@ -1588,7 +1638,7 @@ async fn query_local_member_versions(
     let mut packages: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
     for member in members {
-        let artifacts = sqlx::query!(
+        let artifacts: Vec<(String, Option<String>)> = sqlx::query_as(
             r#"
         SELECT name, version
         FROM artifacts
@@ -1596,15 +1646,16 @@ async fn query_local_member_versions(
           AND is_deleted = false
         ORDER BY name, created_at DESC
         "#,
-            member.id
         )
+        .bind(member.id)
         .fetch_all(db)
         .await
         .map_err(crate::api::handlers::db_err)?;
-        for a in &artifacts {
-            let name = a.name.clone();
-            let version = a.version.clone().unwrap_or_default();
-            packages.entry(name).or_default().push(version);
+        for (name, version) in artifacts {
+            packages
+                .entry(name)
+                .or_default()
+                .push(version.unwrap_or_default());
         }
     }
     Ok(packages)
@@ -3429,6 +3480,43 @@ mod tests {
         tdh::send(f.router_with_auth(super::router()), req).await
     }
 
+    /// GHSA-2f3m-rx6c-qp6f: a trashed release is not republished with other
+    /// bytes, and the refused publish leaves the trashed object untouched.
+    #[tokio::test]
+    async fn republish_of_trashed_release_with_different_bytes_is_refused() {
+        let Some(f) = tdh::Fixture::setup("local", "hex").await else {
+            return;
+        };
+        let tarball = |contents: &[u8]| {
+            build_tar(&[
+                ("CHECKSUM", REAL_CHECKSUM.as_bytes()),
+                (
+                    "metadata.config",
+                    b"{<<\"name\">>, <<\"trashed_hex\">>}.\n{<<\"version\">>, <<\"1.0.0\">>}.\n",
+                ),
+                ("contents.tar.gz", contents),
+            ])
+        };
+        let (original, swapped) = (tarball(b"original"), tarball(b"swapped!"));
+        let key = f.repo_key.clone();
+        let outcome = tdh::republish_over_trashed_release(
+            &f,
+            super::router,
+            &|body| {
+                tdh::post(
+                    format!("/{key}/publish"),
+                    "application/octet-stream",
+                    bytes::Bytes::copy_from_slice(body),
+                )
+            },
+            &original,
+            &swapped,
+        )
+        .await;
+        f.teardown().await;
+        outcome.assert_refused_untouched();
+    }
+
     /// #5662: the same package version publishes into two Hex repositories on
     /// a shared cloud namespace (on main the second answered 409).
     #[tokio::test]
@@ -3453,6 +3541,27 @@ mod tests {
             },
             download: &|key| tdh::get(format!("/{key}/tarballs/shared5662-1.0.0.tar")),
             expected: &tar_data,
+        })
+        .await;
+    }
+
+    /// #6972: two racing uploads of one release must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_publishes_of_one_release_6972() {
+        tdh::assert_publish_race("hex", super::router, |key, publisher| {
+            let metadata = "{<<\"name\">>, <<\"race\">>}.\n{<<\"version\">>, <<\"1.0.0\">>}.\n";
+            let release = bytes::Bytes::from(build_tar(&[
+                ("CHECKSUM", REAL_CHECKSUM.as_bytes()),
+                ("metadata.config", metadata.as_bytes()),
+                ("contents.tar.gz", publisher.as_bytes()),
+            ]));
+            let request = tdh::post(
+                format!("/{key}/publish"),
+                "application/octet-stream",
+                release.clone(),
+            );
+            (request, vec![release])
         })
         .await;
     }
@@ -4688,5 +4797,88 @@ mod db_cov_tests {
             let _ = tdh::send(app, tdh::get(uri)).await;
         }
         fx.teardown().await;
+    }
+
+    /// A hosted registry is signed by an RSA-4096 key, and its resources
+    /// verify with SHA-512 against the key `/public_key` serves (#6814)
+    #[tokio::test]
+    async fn test_hosted_registry_is_signed_by_a_4096_bit_key_6814() {
+        use crate::formats::hex_registry::pb::signed::Signed;
+        use prost::Message;
+        use rsa::pkcs8::DecodePublicKey;
+        use rsa::signature::Verifier;
+        use rsa::traits::PublicKeyParts;
+
+        let Some(fx) = tdh::Fixture::setup("local", "hex").await else {
+            return;
+        };
+        let k = fx.repo_key.clone();
+        let (status, names) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::get(format!("/{k}/names")),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let (status, pem) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::get(format!("/{k}/public_key")),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        fx.teardown().await;
+
+        let public = rsa::RsaPublicKey::from_public_key_pem(std::str::from_utf8(&pem).unwrap())
+            .expect("served public key");
+        assert_eq!(public.n().bits(), 4096);
+
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&names[..]), &mut raw)
+            .expect("gunzip /names");
+        let signed = Signed::decode(&raw[..]).expect("Signed envelope");
+        let signature = signed.signature.expect("signature");
+        rsa::pkcs1v15::VerifyingKey::<sha2::Sha512>::new(public)
+            .verify(
+                &signed.payload,
+                &rsa::pkcs1v15::Signature::try_from(signature.as_slice()).unwrap(),
+            )
+            .expect("/names verifies against /public_key");
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream re-dates the registry resources on every release, so
+    /// on main one young release held them. The young tarball stays held
+    #[tokio::test]
+    async fn age_policy_serves_hex_listings_and_holds_the_young_tarball_7237() {
+        tdh::assert_age_policy_statuses(
+            "hex",
+            super::router,
+            vec![
+                file("names", b"signed names", true),
+                file("versions", b"signed versions", true),
+                file("packages/jason", b"signed package", true),
+                file("tarballs/jason-1.4.0.tar", b"young tarball", true),
+            ],
+            &[
+                ("names", StatusCode::OK),
+                ("versions", StatusCode::OK),
+                ("packages/jason", StatusCode::OK),
+                ("tarballs/jason-1.4.0.tar", StatusCode::CONFLICT),
+            ],
+        )
+        .await;
     }
 }

@@ -98,6 +98,43 @@ async fn upload(f: &tdh::Fixture, path: &str, content: &'static str) {
     );
 }
 
+/// A package served by its full path is compared with its row, as on the
+/// `packages/` route.
+#[tokio::test]
+async fn full_path_download_refuses_a_changed_package() {
+    const CHANGED: &[u8] = b"the replaced package";
+    let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
+        return;
+    };
+    depth(&f, 1, StatusCode::OK).await;
+    upload(&f, &format!("intact/{RPM}"), "an intact package").await;
+    let changed = format!("changed/{RPM}");
+    // At a depth above 0 a row is only accepted under its content-addressed key.
+    let recorded = hex::encode(Sha256::digest(b"the recorded package"));
+    tdh::seed_artifact_with_checksum(
+        &f.state,
+        &f.pool,
+        &f.repo_info("local", None),
+        &format!("{}/{}/{recorded}", &recorded[..2], &recorded[2..4]),
+        &changed,
+        "pkg",
+        "1.2.3",
+        "application/x-rpm",
+        Bytes::from_static(CHANGED),
+        f.user_id,
+        &recorded,
+    )
+    .await;
+    let base = format!("/rpm/{}", f.repo_key);
+    let intact = get(&f, &format!("{base}/intact/{RPM}")).await;
+    let refused = get(&f, &format!("{base}/{changed}")).await;
+    f.teardown().await;
+
+    assert_eq!(intact.0, StatusCode::OK, "control: an intact package");
+    assert_eq!(&intact.1[..], b"an intact package");
+    tdh::assert_integrity_refusal(refused.0, &refused.1, CHANGED);
+}
+
 #[tokio::test]
 async fn roots_isolate_identical_nevra_bytes_and_all_metadata_4216() {
     let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
@@ -541,7 +578,7 @@ async fn create_contract_permissions_and_unsupported_settings_are_atomic_4216() 
         return;
     };
     for (format, kind, expected) in [
-        ("rpm", "hosted", StatusCode::OK),
+        ("rpm", "hosted", StatusCode::CREATED),
         ("generic", "local", StatusCode::UNPROCESSABLE_ENTITY),
     ] {
         let key = format!("depth-{}", uuid::Uuid::new_v4().simple());
@@ -554,7 +591,7 @@ async fn create_contract_permissions_and_unsupported_settings_are_atomic_4216() 
                 .fetch_optional(&f.pool)
                 .await
                 .unwrap();
-        if expected == StatusCode::OK {
+        if expected == StatusCode::CREATED {
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["repodata_depth"], 2);
             assert_eq!(body["repodata_depth_editable"], true);

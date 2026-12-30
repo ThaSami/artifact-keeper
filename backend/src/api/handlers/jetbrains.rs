@@ -21,9 +21,10 @@ use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishIdentity, PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
-use crate::models::repository::RepositoryType;
+use crate::models::repository::{RepositoryFormat, RepositoryType};
 
 // ---------------------------------------------------------------------------
 // Router
@@ -265,6 +266,9 @@ async fn download_plugin(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
+    let stream =
+        proxy_helpers::verify_opened_row(&state.db, &repo, artifact.id, ctx.is_head, stream)
+            .await?;
 
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
@@ -420,11 +424,6 @@ async fn upload_plugin(
     crate::services::upload_service::validate_artifact_path(&artifact_path)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
-    // The digest the staging pass already computed over the staged bytes —
-    // the same bytes `put_staged_body` uploads, so the stored checksum
-    // cannot describe anything other than the stored object (#3848).
-    let computed_sha256 = digests.sha256.clone();
-
     // Check for duplicate
     let existing = sqlx::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
@@ -435,15 +434,22 @@ async fn upload_plugin(
     .await
     .map_err(crate::api::handlers::db_err)?;
 
+    let taken = || (StatusCode::CONFLICT, "Plugin version already exists").into_response();
     if existing.is_some() {
-        return Err((StatusCode::CONFLICT, "Plugin version already exists").into_response());
+        return Err(taken());
     }
+    // GHSA-2f3m-rx6c-qp6f: the path keeps the name's case while downloads
+    // match it case-insensitively, so a case variant of a live or trashed
+    // version is the same release at another path.
+    super::refuse_version_at_other_path(
+        &state.db,
+        repo.id,
+        (&plugin_name, &plugin_version, &artifact_path),
+        super::VersionIdentity::Exact,
+        taken,
+    )
+    .await?;
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
-
-    // Store the file — from local scratch or by copying the object the
-    // repository's backend already staged (#4990). `put_staged_body` performs
-    // the cross-repo write guard and quota preflight itself.
     // Repo-scoped on a shared cloud namespace (#5662), so two repositories
     // holding the same plugin version do not collide on one key; reads go
     // through the row's storage_key, so legacy flat-key rows keep serving.
@@ -454,55 +460,42 @@ async fn upload_plugin(
         &format!("{}/{}/{}", plugin_name, plugin_version, filename),
     );
     let size_bytes = staged.size_bytes();
-    proxy_helpers::put_staged_body(
-        &state,
-        &repo,
-        super::publish_quota::PublishAt::StorageKey(&storage_key),
-        &storage_key,
-        staged,
-        &digests,
-    )
-    .await?;
 
     let metadata = serde_json::json!({
         "plugin_id": plugin_name,
         "filename": filename,
     });
 
-    // Insert artifact record
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        size_bytes,
+    // Store the file, from local scratch or by copying the object the
+    // repository's backend already staged (#4990), and its artifact record.
+    // The digest is the one the staging pass computed over the staged bytes, so
+    // the stored checksum cannot describe anything other than the stored object
+    // (#3848).
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        PublishRules::new(TrashedRow::Released(&RepositoryFormat::Jetbrains), taken).unique(
+            PublishIdentity {
+                name: &plugin_name,
+                version: &plugin_version,
+                release: Some(super::VersionIdentity::Exact),
+            },
+        ),
+        proxy_helpers::NewArtifact {
+            repository_id: repo.id,
+            path: &artifact_path,
+            name: &plugin_name,
+            version: &plugin_version,
+            size_bytes,
+            checksum_sha256: &digests.sha256,
+            content_type: "application/octet-stream",
+            storage_key: &storage_key,
+            uploaded_by: user_id,
+        },
+        proxy_helpers::PublishBody::Staged(staged),
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        plugin_name,
-        plugin_version,
-        size_bytes,
-        computed_sha256,
-        "application/octet-stream",
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(crate::api::handlers::db_err)?;
-    tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -536,7 +529,7 @@ async fn upload_plugin(
         &plugin_name,
         &plugin_version,
         size_bytes,
-        &computed_sha256,
+        &digests.sha256,
         None,
     )
     .await;
@@ -1596,6 +1589,24 @@ mod tests {
                 ))
             },
             expected: &zip,
+        })
+        .await;
+    }
+
+    /// #6972: two racing uploads of one plugin version must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_uploads_of_one_plugin_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        tdh::assert_publish_race("jetbrains", super::router, |key, publisher| {
+            let zip = bytes::Bytes::from([&binary_plugin_zip(), publisher.as_bytes()].concat());
+            let request = tdh::post(
+                format!("/{key}/plugin/uploadPlugin"),
+                "multipart/form-data; boundary=JBBND6972",
+                multipart_body("JBBND6972", &zip, "com.example.race", "1.0.0"),
+            );
+            (request, vec![zip])
         })
         .await;
     }

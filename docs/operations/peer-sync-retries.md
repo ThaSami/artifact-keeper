@@ -8,6 +8,7 @@ what failed.
 |---|---|---|
 | The peer answered with an error (5xx, 401, a timeout or reset after the request was sent) | one attempt of `SYNC_TASK_MAX_RETRIES` (default 3); the task is failed after the last and re-driven later (#6457) | backoff, `consecutive_failures`, demotion to `degraded` |
 | The peer refused this one artifact (checksum mismatch, immutable path taken, quota) | failed for good at once | `transfer_failures_total` only |
+| The peer cannot remove a rejected artifact yet (it runs an older release, its API key may not delete, or the artifact is released and the key is not an administrator's) | failed at once and re-driven later; after 30 re-drives a released artifact is given up | `transfer_failures_total` only |
 | No connection was made (refused, connect timeout, name resolution, TLS handshake) | no attempt (#6134), within `SYNC_TASK_UNREACHABLE_MAX_SECS` | backoff, `consecutive_failures`, demotion to `degraded` |
 
 A failed task with attempts left is retried once its peer is `online` (or
@@ -28,7 +29,14 @@ attempts per task per wait. A delivery resets the wait. An item rejection is
 never re-driven. A delete is re-driven only while its path is still gone on
 this instance and no push of that path to the peer has completed since the
 delete was queued, so a path re-published in the meantime is never removed
-from the peer.
+from the peer. The same push check runs again just before a re-driven delete
+is sent: a re-driven delete superseded by such a push completes without
+contacting the peer. A delete queued again (a new trash, a purge, or a sync
+policy dropping the peer from the artifact's scope) starts over as a
+first-time delete and is always sent.
+
+A peer that answers `401` no longer accepts this instance's API key. Re-drives
+keep failing until it does: re-register the peer with a valid key.
 
 Unreachable attempts are bounded in time, not in count. The first unreachable
 failure of a task stamps `sync_tasks.unreachable_since`. A delivery, an
@@ -67,5 +75,5 @@ instance cannot connect to a peer that is otherwise healthy.
 | `SYNC_TASK_MAX_RETRIES` | `3` | answered failed attempts before a task is failed for good |
 | `SYNC_TASK_RETRY_BACKOFF_BASE_SECS`, `SYNC_TASK_RETRY_BACKOFF_MAX_SECS` | `300`, `300` | peer backoff after a failed transfer |
 | `SYNC_TASK_UNREACHABLE_MAX_SECS` | `86400` | how long a task may keep failing to reach its peer |
-| `SYNC_TASK_REDRIVE_BASE_SECS` | `3600` | wait before the first re-drive of a task whose attempts ran out on answered errors (minimum `60`) |
-| `SYNC_TASK_REDRIVE_MAX_SECS` | `86400` | longest wait between re-drives of one task (at least the base) |
+| `SYNC_TASK_REDRIVE_BASE_SECS` | `3600` | wait before the first re-drive of a task whose attempts ran out on answered errors (`60` to `2592000`, 30 days) |
+| `SYNC_TASK_REDRIVE_MAX_SECS` | `86400` | longest wait between re-drives of one task (the base to `2592000`, 30 days) |

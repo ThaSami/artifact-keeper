@@ -24,7 +24,7 @@ use crate::services::proxy_scan_service::CacheScanGate;
 pub(crate) use crate::services::proxy_service::CachedBody;
 pub use crate::services::proxy_service::StreamingFetchResult;
 use crate::services::proxy_service::{
-    DeferredCommitSlot, DirectUpstreamBody, FreshCacheEntry, ProxyService,
+    DeferredCommitSlot, DirectUpstreamBody, FreshCacheEntry, ProxyService, StreamingFillMode,
 };
 use crate::services::virtual_member_breaker::MemberBreaker;
 // Re-export the per-format buffered-metadata byte ceilings (#1608 Phase 4b /
@@ -695,7 +695,7 @@ fn redact_proxy_path_for_diagnostics(path: &str) -> String {
 ///   warrant operator attention, except an upstream refusal of an anonymous
 ///   request, which is a miss already logged at `info` (see
 ///   [`proxy_fetch_failure_level`], #4526).
-fn map_proxy_error(repo_key: &str, path: &str, e: crate::error::AppError) -> Response {
+pub(crate) fn map_proxy_error(repo_key: &str, path: &str, e: crate::error::AppError) -> Response {
     map_proxy_error_classified(repo_key, path, e, false)
 }
 
@@ -2347,11 +2347,71 @@ pub async fn proxy_fetch_streaming_with_disposition_and_format(
     format: RepositoryFormat,
     is_head: bool,
 ) -> Result<Response, Response> {
+    proxy_fetch_streaming_with_disposition_and_format_inner(
+        proxy_service,
+        repo_id,
+        repo_key,
+        upstream_url,
+        path,
+        default_content_type,
+        content_disposition_filename,
+        format,
+        is_head,
+        StreamingFillMode::DetachOnDrop,
+    )
+    .await
+}
+
+/// The same helper for a caller that imposes its own deadline: a dropped body
+/// stops the upstream fill instead of draining it in the shared pool (#6488).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn proxy_fetch_streaming_with_disposition_and_format_with_mode(
+    proxy_service: &ProxyService,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    path: &str,
+    default_content_type: &str,
+    content_disposition_filename: Option<&str>,
+    format: RepositoryFormat,
+    is_head: bool,
+    mode: StreamingFillMode,
+) -> Result<Response, Response> {
+    proxy_fetch_streaming_with_disposition_and_format_inner(
+        proxy_service,
+        repo_id,
+        repo_key,
+        upstream_url,
+        path,
+        default_content_type,
+        content_disposition_filename,
+        format,
+        is_head,
+        mode,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proxy_fetch_streaming_with_disposition_and_format_inner(
+    proxy_service: &ProxyService,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    path: &str,
+    default_content_type: &str,
+    content_disposition_filename: Option<&str>,
+    format: RepositoryFormat,
+    is_head: bool,
+    mode: StreamingFillMode,
+) -> Result<Response, Response> {
     let repo = build_remote_repo_with_format(repo_id, repo_key, upstream_url, format);
     let fetched = if is_head {
         proxy_service.head_artifact_streaming(&repo, path).await
     } else {
-        proxy_service.fetch_artifact_streaming(&repo, path).await
+        proxy_service
+            .fetch_artifact_streaming_with_cache_path_with_mode(&repo, path, path, mode)
+            .await
     };
     streaming_fetch_response(
         fetched,
@@ -2546,6 +2606,13 @@ pub(crate) fn build_streaming_response_with_disposition(
     }
     if let Some(ref etag) = result.etag {
         builder = builder.header("etag", etag);
+    }
+    // Upstream's modification date, verbatim, next to the validator it belongs
+    // to. A value that is no valid header value is dropped, not an error.
+    if let Some(ref last_modified) = result.last_modified {
+        if let Ok(value) = axum::http::HeaderValue::from_str(last_modified) {
+            builder = builder.header("last-modified", value);
+        }
     }
     // The proxy no longer decodes upstream bodies (see
     // `http_client::base_client_builder`), so a content-coded body must be
@@ -3627,6 +3694,37 @@ pub async fn proxy_check_cache_streaming(
     }
 }
 
+/// The refusal a Remote's cached entry at `cache_path` answers while it is
+/// inside a hold (`409`, or `403` once rejected), read from the cache alone,
+/// or `None` when the entry is not held. What a virtual walk answers for a
+/// held member it does not ask its upstream (an open download breaker, a
+/// missed deadline): the hold is terminal (see [`MemberCacheClass::Held`]),
+/// so a lower member's copy is never served in its place.
+pub(crate) async fn proxy_cache_hold_refusal(
+    proxy_service: &ProxyService,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    cache_path: &str,
+    format: RepositoryFormat,
+) -> Option<Response> {
+    let repo = build_remote_repo_with_format(repo_id, repo_key, upstream_url, format);
+    match proxy_service
+        .streaming_cached_artifact_by_path(&repo, cache_path)
+        .await
+    {
+        Err(e) if is_quarantine_block(&e) => Some(map_proxy_error(repo_key, cache_path, e)),
+        _ => None,
+    }
+}
+
+/// Whether a member's fetch `Response` is a hold's refusal (`409`, or `403`
+/// once rejected): terminal for a virtual walk, like
+/// [`MemberCacheClass::Held`].
+pub(crate) fn is_member_hold_response(resp: &Response) -> bool {
+    matches!(resp.status(), StatusCode::CONFLICT | StatusCode::FORBIDDEN)
+}
+
 /// Fetch from upstream directly, bypassing the proxy cache.
 ///
 /// Use this instead of [`proxy_fetch`] when the caller needs the raw upstream
@@ -3895,6 +3993,14 @@ pub(crate) enum MemberCacheClass {
     DefiniteMiss,
     /// A proxy-cache miss that requires an upstream round-trip to resolve.
     NeedsUpstream,
+    /// The member's cache holds the artifact under a hold (a quarantine or
+    /// Package Age Policy block, #1770). Terminal like a definite hit: Pass 1
+    /// stops here and no lower member is a candidate. The member itself is
+    /// the last Pass-2 candidate, so its own answer (the 409/403) surfaces,
+    /// never a lower member's copy. That answer is read from the member's
+    /// own cache, so Pass 2 asks it without its download breaker or the
+    /// deadline: an outage of the member still answers the hold.
+    Held,
 }
 
 /// Final outcome of resolving a single virtual member, after Pass 1 and (where
@@ -3959,18 +4065,24 @@ impl<T, E> MemberResolveOutcome<T, E> {
 /// definite hit already wins over them by priority — so a warm cache hit on a
 /// high-priority member never triggers upstream traffic on the members behind
 /// it (the regression this two-phase split exists to avoid).
+///
+/// A [`MemberCacheClass::Held`] member ends the list the way a definite hit
+/// does, but is itself the last candidate: its hold surfaces through Pass 2,
+/// and no member below it is ever asked.
 pub(crate) fn upstream_candidate_indices(classes: &[MemberCacheClass]) -> Vec<usize> {
-    let cutoff = classes
-        .iter()
-        .position(|c| *c == MemberCacheClass::DefiniteHit)
-        .unwrap_or(classes.len());
-    classes
-        .iter()
-        .take(cutoff)
-        .enumerate()
-        .filter(|(_, c)| **c == MemberCacheClass::NeedsUpstream)
-        .map(|(i, _)| i)
-        .collect()
+    let mut candidates = Vec::new();
+    for (i, class) in classes.iter().enumerate() {
+        match class {
+            MemberCacheClass::DefiniteHit => break,
+            MemberCacheClass::Held => {
+                candidates.push(i);
+                break;
+            }
+            MemberCacheClass::NeedsUpstream => candidates.push(i),
+            MemberCacheClass::DefiniteMiss => {}
+        }
+    }
+    candidates
 }
 
 /// Upper bound on concurrent upstream fetches a virtual-repository
@@ -4277,10 +4389,14 @@ where
             }
             hit => hit,
         };
-        let is_definite_hit = class == MemberCacheClass::DefiniteHit;
+        // A hold is terminal like a hit: nothing below it is probed.
+        let stops = matches!(
+            class,
+            MemberCacheClass::DefiniteHit | MemberCacheClass::Held
+        );
         classes.push(class);
         pass1_hits.push(hit);
-        if is_definite_hit {
+        if stops {
             break;
         }
     }
@@ -4303,8 +4419,19 @@ where
     };
 
     let upstream = &upstream;
+    let classes = &classes;
     // #5810: each member's upstream answer, bounded by the download deadline.
-    let bounded = move |member: &'a Repository| {
+    let bounded = move |i: usize| {
+        let member = &members[i];
+        // A held member's answer is its own cache's refusal, read without
+        // contacting the upstream: neither its breaker nor the deadline
+        // applies, so an outage of the member still answers the hold (409 /
+        // 403), not unavailable, and the refusal neither takes a half-open
+        // probe slot nor closes the breaker.
+        if matches!(classes[i], MemberCacheClass::Held) {
+            let fetch = Box::pin(upstream(member));
+            return futures::future::Either::Right(futures::future::Either::Left(fetch));
+        }
         // An open breaker passes the member over without dialling it; the
         // admission is held across the fetch so an abandoned probe frees
         // its slot when dropped.
@@ -4331,7 +4458,7 @@ where
         // future is held inline by `bounded`, the Pass-2 `FuturesUnordered`
         // task and this walk's own state.
         let fetch = Box::pin(upstream(member));
-        futures::future::Either::Right(async move {
+        futures::future::Either::Right(futures::future::Either::Right(async move {
             let _admission = admission;
             let Some(deadline) = walk.deadline else {
                 return fetch.await;
@@ -4351,7 +4478,7 @@ where
                     MemberResolveOutcome::Unavailable
                 }
             }
-        })
+        }))
     };
 
     // Pass 2, step 1 — confirm the HIGHEST-priority candidate on its own. If it
@@ -4360,7 +4487,7 @@ where
     // cold-positive fan-out for the common "top member has it" case (#2069): a
     // first request for an artifact the top remote member holds costs exactly
     // one upstream request, not one per member.
-    let first_outcome = bounded(&members[first]).await;
+    let first_outcome = bounded(first).await;
     // #5810: in strict mode an unavailable top candidate is the answer.
     if !first_outcome.passes()
         || (walk.strict && matches!(first_outcome, MemberResolveOutcome::Unavailable))
@@ -4390,8 +4517,7 @@ where
         .iter()
         .enumerate()
         .map(|(rank, &i)| {
-            let member = &members[i];
-            let fetch = bounded(member);
+            let fetch = bounded(i);
             async move { (rank, fetch.await) }
         })
         .collect();
@@ -4440,10 +4566,12 @@ where
 /// * `Err(quarantine)` — a *fresh but held* cached entry surfaces from the probe
 ///   as a Package-Age-Policy block (#1770: `Conflict`/`Authorization`). It MUST
 ///   NOT be dropped (that would mask the 409/403 and serve a lower-priority
-///   member or 404). It is classified [`MemberCacheClass::NeedsUpstream`] so
-///   Pass 2 re-resolves it via `fetch_artifact_streaming` — which re-detects the
-///   held cache entry and surfaces the block through `classify_stream_upstream`
-///   WITHOUT contacting upstream (the held entry is a cache hit).
+///   member or 404). It is classified [`MemberCacheClass::Held`]: terminal for
+///   the walk, so no lower member is asked, and the member's own Pass-2 fetch
+///   (`fetch_artifact_streaming`) re-detects the held cache entry and surfaces
+///   the block through `classify_stream_upstream` WITHOUT contacting upstream
+///   (the held entry is a cache hit). That fetch reads the member's own cache,
+///   so it is asked whatever its download breaker says and with no deadline.
 /// * `Err(other)` — a negative-cached 404 or an unusable cache key: a definite
 ///   miss we must NOT re-fetch. A transient error (#5504: e.g. the database
 ///   read behind the member's origin policy failing) is a definite non-winner
@@ -4462,8 +4590,9 @@ pub(crate) fn classify_cache_probe<T, E>(
             Some(MemberResolveOutcome::Hit(hit)),
         ),
         Ok(None) => (MemberCacheClass::NeedsUpstream, None),
-        // A quarantine block must surface (#1770): re-resolve in Pass 2.
-        Err(e) if is_quarantine_block(&e) => (MemberCacheClass::NeedsUpstream, None),
+        // A quarantine block must surface (#1770): terminal for the walk,
+        // re-resolved in Pass 2.
+        Err(e) if is_quarantine_block(&e) => (MemberCacheClass::Held, None),
         Err(e) => (MemberCacheClass::DefiniteMiss, member_failure_outcome(&e)),
     }
 }
@@ -4531,8 +4660,9 @@ pub(crate) fn classify_stream_upstream(
 /// ready-to-serve [`Response`] from a cache hit so it can be returned without
 /// touching upstream. A rare header-build failure degrades to
 /// [`MemberCacheClass::NeedsUpstream`] rather than failing the whole virtual. A
-/// quarantine block (#1770) from the probe is classified `NeedsUpstream` so
-/// Pass 2 re-resolves and surfaces the 409/403 (see [`classify_cache_probe`]);
+/// quarantine block (#1770) from the probe is classified `Held`, terminal for
+/// the walk, and Pass 2 re-resolves and surfaces the 409/403 (see
+/// [`classify_cache_probe`]);
 /// a negative-cached 404 / unusable key is a definite miss.
 pub(crate) fn classify_streaming_cache_probe(
     probe: Result<Option<StreamingFetchResult>, crate::error::AppError>,
@@ -4555,8 +4685,9 @@ pub(crate) fn classify_streaming_cache_probe(
             Err(_) => (MemberCacheClass::NeedsUpstream, None),
         },
         Ok(None) => (MemberCacheClass::NeedsUpstream, None),
-        // A quarantine block must surface (#1770): re-resolve in Pass 2.
-        Err(e) if is_quarantine_block(&e) => (MemberCacheClass::NeedsUpstream, None),
+        // A quarantine block must surface (#1770): terminal for the walk,
+        // re-resolved in Pass 2.
+        Err(e) if is_quarantine_block(&e) => (MemberCacheClass::Held, None),
         Err(e) => (MemberCacheClass::DefiniteMiss, member_failure_outcome(&e)),
     }
 }
@@ -4792,6 +4923,7 @@ where
         local_fetch,
         refusals.then_some(db),
         None,
+        None,
     )
     .await
     .and_then(|(download, _origin)| download.into_stream())
@@ -4910,6 +5042,7 @@ where
         local_fetch,
         None,
         None,
+        None,
     )
     .await
     .and_then(|(download, _origin)| download.into_stream())
@@ -4984,6 +5117,7 @@ where
         local_fetch,
         None,
         Some(state),
+        None,
     )
     .await
     .map(|(download, _origin)| download)
@@ -5019,14 +5153,27 @@ where
         local_fetch,
         Some(db),
         None,
+        None,
     )
     .await
     .and_then(|(download, _origin)| download.into_stream())
 }
 
+/// The digest a Remote member's fill must match to be committed to the proxy
+/// cache, with its algorithm. A body that does not match is still streamed.
+pub(crate) type MemberCommitDigest = (
+    crate::services::proxy_service::CommitDigestAlgorithm,
+    crate::services::proxy_service::DeferredCommitDigest,
+);
+
+/// Yields a Remote member's [`MemberCommitDigest`]; `None` commits unverified.
+pub(crate) type MemberCommitDigestFn<'a> =
+    &'a (dyn Fn(&Repository) -> Option<MemberCommitDigest> + Send + Sync);
+
 /// [`resolve_virtual_download_from_members`], also reporting which member won
 /// (#4963), for a caller that states something about the served bytes that
-/// only that member can vouch for.
+/// only that member can vouch for. `member_digest` gates each Remote member's
+/// cache fill, as that member's own route does.
 pub(crate) async fn resolve_virtual_download_from_members_with_origin<F, Fut>(
     members: Vec<Repository>,
     fallback: VirtualMemberFallback,
@@ -5034,6 +5181,7 @@ pub(crate) async fn resolve_virtual_download_from_members_with_origin<F, Fut>(
     path: &str,
     ctx: Option<&crate::api::middleware::download_telemetry::DownloadContext>,
     local_fetch: F,
+    member_digest: Option<MemberCommitDigestFn<'_>>,
 ) -> Result<(StreamingFetchResult, VirtualServeOrigin), Response>
 where
     F: Fn(Uuid, StorageLocation) -> Fut,
@@ -5049,6 +5197,7 @@ where
         local_fetch,
         None,
         None,
+        member_digest,
     )
     .await
     .and_then(|(download, origin)| download.into_stream().map(|result| (result, origin)))
@@ -5062,6 +5211,9 @@ where
 /// `redirect`: `Some` (with a `ctx`) lets a Remote member's fresh cache entry
 /// be answered as a presigned redirect ([`resolve_virtual_download_or_redirect`],
 /// #5129); `None` never redirects.
+///
+/// `member_digest`: see [`resolve_virtual_download_from_members_with_origin`].
+/// Not consulted for a member with a `member_fetch_urls` entry.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_virtual_download_winner<F, Fut>(
     members: Vec<Repository>,
@@ -5073,6 +5225,7 @@ async fn resolve_virtual_download_winner<F, Fut>(
     local_fetch: F,
     refusals_db: Option<&PgPool>,
     redirect: Option<&AppState>,
+    member_digest: Option<MemberCommitDigestFn<'_>>,
 ) -> Result<(VirtualDownload, VirtualServeOrigin), Response>
 where
     F: Fn(Uuid, StorageLocation) -> Fut,
@@ -5208,7 +5361,16 @@ where
                                         )
                                         .await
                                 }
-                                None => proxy.fetch_artifact_streaming(member, path).await,
+                                None => match member_digest.and_then(|digest| digest(member)) {
+                                    Some((algorithm, digest)) => {
+                                        proxy
+                                            .fetch_artifact_streaming_with_cache_path_gated_deferred_digest(
+                                                member, path, path, algorithm, digest,
+                                            )
+                                            .await
+                                    }
+                                    None => proxy.fetch_artifact_streaming(member, path).await,
+                                },
                             };
                             // #5810: the member's answer, for its download breaker.
                             proxy
@@ -6624,8 +6786,8 @@ pub(crate) async fn effective_virtual_scan_policy(
     virtual_id: Uuid,
     member_id: Uuid,
 ) -> Result<Option<MemberScanPolicy>, Response> {
-    let rows = read_scan_config_rows(db, virtual_id, &[virtual_id, member_id]).await?;
-    Ok(combined_member_policy(&rows, virtual_id, member_id))
+    let rows = read_chain_scan_configs(db, virtual_id, &[member_id]).await?;
+    Ok(chain_policy(rows.iter().map(|row| row.2.as_ref())))
 }
 
 /// The scan-on-proxy policy a DIRECT Remote pull is served under, or `None`
@@ -6670,6 +6832,12 @@ fn direct_policy_from_rows(
 /// (#4365 item 3, strict form), as a `400` response; a no-op when the
 /// repository does not proxy (`proxied == false`: a hosted repository never
 /// builds an upstream URL).
+///
+/// A `%` is refused as well, valid escape or not. The router has already
+/// decoded the segment once, so an ordinary request has none left; one that
+/// is still there (`x%252etgz` arrives as `x%2etgz`) is decoded by the
+/// upstream, so every check made on the name here would read another name
+/// than the one that is fetched.
 #[allow(clippy::result_large_err)]
 pub(crate) fn reject_ambiguous_client_segments(
     proxied: bool,
@@ -6681,6 +6849,13 @@ pub(crate) fn reject_ambiguous_client_segments(
     for segment in segments {
         crate::services::proxy_service::reject_ambiguous_client_path(segment, false)
             .map_err(IntoResponse::into_response)?;
+        if segment.contains('%') {
+            return Err(AppError::Validation(
+                "Proxied path must not contain a percent-encoded character once decoded"
+                    .to_string(),
+            )
+            .into_response());
+        }
     }
     Ok(())
 }
@@ -7300,6 +7475,10 @@ pub async fn try_authorize_virtual_members(
 ) -> Result<Vec<Repository>, Response> {
     use crate::api::handlers::repositories::{member_grant_visibility, member_passes_token_scope};
 
+    // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts walks the
+    // members an anonymous caller walks (public ones), not its grants' nor
+    // the `internal` ones.
+    let auth = crate::api::middleware::auth::read_principal(auth);
     if members.is_empty() {
         return Ok(members);
     }
@@ -8034,6 +8213,7 @@ async fn open_local_stream(
         // streaming resolver can record the download exactly once (#2260).
         artifact_id: Some(artifact.id),
         etag: None,
+        last_modified: None,
         stale_since: None,
     })
 }
@@ -8186,32 +8366,94 @@ pub async fn local_fetch_or_redirect_by_suffix(
     local_fetch_or_redirect(db, state, repo_id, location, &path, ctx).await
 }
 
-/// [`local_fetch_or_redirect_by_suffix`] for a virtual walk, declining
-/// proxy-cache rows when `defer_proxy_cache_rows` (see
-/// [`local_fetch_or_redirect_with`]).
-pub async fn local_fetch_or_redirect_by_suffix_for_walk(
-    db: &PgPool,
-    state: &AppState,
-    repo_id: Uuid,
-    location: &StorageLocation,
-    path_suffix: &str,
+/// A Remote member's row at `path` for the PyPI virtual walk, while the stricter-of-two
+/// policy (#3023, virtual or member) scans that member.
+///
+/// A row of the member's own goes through the stored-row gate under that
+/// policy, as on the member's direct route: `403` for a finding, `423` when
+/// fail-closed has no verdict, otherwise served with `X-AK-Scan`. A
+/// proxy-cache row is declined (the non-terminal 404), so the member's scanned
+/// Remote path answers for it (#6416). The download gate runs first for both.
+pub(crate) async fn gated_member_row<K: crate::api::handlers::proxy_scan_archive::ArchiveKind>(
+    state: &crate::api::SharedState,
+    member: &RepoInfo,
+    path: &str,
+    filename: &str,
+    member_scan: MemberScanPolicy,
+    kind: K,
     ctx: &crate::api::middleware::download_telemetry::DownloadContext,
-    defer_proxy_cache_rows: bool,
 ) -> Result<Response, Response> {
-    let path = resolve_local_artifact_by_suffix(db, repo_id, path_suffix)
-        .await?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Artifact not found").into_response())?
-        .path;
-    local_fetch_or_redirect_with(
-        db,
+    let (artifact, storage) = local_lookup_artifact(
+        &state.db,
         state,
-        repo_id,
-        location,
-        &path,
-        ctx,
-        defer_proxy_cache_rows,
+        member.id,
+        &member.storage_location(),
+        LocalLookup::Path(path),
     )
-    .await
+    .await?;
+    let policy = stored_row_policy(member, member_scan)
+        .filter(|_| !ProxyService::is_proxy_cache_key(&artifact.storage_key))
+        .ok_or_else(proxy_cache_row_declined)?;
+    let StoredRowBody { body, scan } = match storage.get_stream(&artifact.storage_key).await {
+        Ok(opened) => {
+            gate_row_under_policy(
+                state,
+                &*storage,
+                &policy,
+                &StoredRow {
+                    repo: member,
+                    filename,
+                    artifact_id: artifact.id,
+                    storage_key: &artifact.storage_key,
+                    size_bytes: artifact.size_bytes,
+                    is_head: ctx.is_head,
+                },
+                &kind,
+                Some(opened),
+            )
+            .await?
+        }
+        // The row's object is missing: read again under the hydration lease, as
+        // `local_fetch_or_redirect` does, so a transient gap ends in the
+        // retryable 507 and not in this member's miss.
+        Err(crate::error::AppError::NotFound(_)) => {
+            let bytes =
+                coordinated_retry_get(&state.db, artifact.id, &artifact.storage_key, &*storage)
+                    .await?;
+            let scan = gate_stored_bytes(state, &policy, member, filename, &bytes, &kind).await?;
+            StoredRowBody {
+                body: futures::stream::once(async move { Ok(bytes) }).boxed(),
+                scan: Some(scan),
+            }
+        }
+        Err(e) => return Err(stored_row_storage_error(e)),
+    };
+    let body = crate::storage::verify::verify_row_serve(
+        body,
+        &artifact.checksum_sha256,
+        &artifact.path,
+        artifact.size_bytes,
+        ctx.is_head,
+        || artifact.path.clone(),
+    )
+    .await?;
+    crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
+    let response = stream_fetch_result(
+        StreamingFetchResult {
+            commit_sha: None,
+            content_encoding: None,
+            body,
+            content_type: Some(artifact.content_type.clone()),
+            content_length: Some(artifact.size_bytes as u64),
+            artifact_id: Some(artifact.id),
+            etag: None,
+            last_modified: None,
+            stale_since: None,
+        },
+        &artifact.content_type,
+        None,
+    )?;
+    Ok(StoredRowBody::stamp(scan, response))
 }
 
 /// Build the reversed-+-escaped LIKE prefix for a path-suffix query
@@ -8228,7 +8470,7 @@ pub async fn local_fetch_or_redirect_by_suffix_for_walk(
 /// the reversed string so Postgres recognises it as an escape; doing
 /// it the other way puts the `\` on the wrong side and the special
 /// char would still be treated as a wildcard.
-fn reverse_suffix_for_like(path_suffix: &str) -> String {
+pub(super) fn reverse_suffix_for_like(path_suffix: &str) -> String {
     let mut with_slash = String::with_capacity(path_suffix.len() + 1);
     with_slash.push('/');
     with_slash.push_str(path_suffix);
@@ -8430,11 +8672,11 @@ impl<'r> ServedRowRef<'r> {
 ///
 /// * `Ok(Some(row))`: serve the row. It is not a proxy-cache row (no extra
 ///   read), or its cache sidecar vouches for it: fresh, outside its hold,
-///   allowed by the origin policy and the stored verdict, and recording the
-///   size the route advertises (the cache may have been refilled since the row
-///   was written).
+///   allowed by the origin policy and the stored verdict, and, for a route that
+///   advertises the row's size, recording that size and the row's digest (the
+///   cache may have been refilled since the row was written).
 /// * `Ok(None)`: a proxy-cache row nothing vouches for (stale, no sidecar, a
-///   key naming another Remote, a refill of another size, or no reusable clean
+///   key naming another Remote, a refill with other bytes, or no reusable clean
 ///   verdict under fail-closed scanning). The route answers as though it had
 ///   no row, so a Remote's route resolves the file through its proxy path,
 ///   which revalidates or refetches it under every gate.
@@ -8456,12 +8698,85 @@ pub(crate) async fn vouched_row<R>(
         }
         (r.storage_key.to_string(), r.size_bytes)
     };
-    match proxy_cache_row_gate(&state.db, state, repo_id, &storage_key).await {
-        Ok(gated) if size_bytes.is_none_or(|size| size == gated.size_bytes) => Ok(Some(row)),
-        Ok(_) => Ok(None),
+    let Some(object) = vouched_cache_object(state, repo_id, &storage_key).await? else {
+        return Ok(None);
+    };
+    let Some(size) = size_bytes else {
+        return Ok(Some(row));
+    };
+    let same = size == object.size_bytes
+        && cache_rows_record(&state.db, repo_id, &storage_key, &object.checksum_sha256).await?;
+    Ok(same.then_some(row))
+}
+
+/// The body a proxy-cache sidecar records for its entry.
+pub(crate) struct CachedObject {
+    checksum_sha256: String,
+    size_bytes: i64,
+}
+
+/// [`vouched_row`] for a route that reads the whole object to extract
+/// something from it and advertises neither the row's size nor its digest.
+/// With a proxy-cache row comes the body its sidecar records, which
+/// [`verify_extracted_object`] checks the bytes against: a refilled entry is
+/// good content the older row does not describe.
+pub(crate) async fn vouched_row_object<R>(
+    state: &AppState,
+    repo_id: Uuid,
+    row: R,
+    storage_key: impl FnOnce(&R) -> &str,
+) -> Result<Option<(R, Option<CachedObject>)>, Response> {
+    let key = storage_key(&row).to_string();
+    if !ProxyService::is_proxy_cache_key(&key) {
+        return Ok(Some((row, None)));
+    }
+    let object = vouched_cache_object(state, repo_id, &key).await?;
+    Ok(object.map(|object| (row, Some(object))))
+}
+
+/// [`proxy_cache_row_gate`] with its non-terminal 404 as `None`.
+async fn vouched_cache_object(
+    state: &AppState,
+    repo_id: Uuid,
+    storage_key: &str,
+) -> Result<Option<CachedObject>, Response> {
+    match proxy_cache_row_gate(&state.db, state, repo_id, storage_key).await {
+        Ok(gated) => Ok(Some(CachedObject {
+            size_bytes: gated.size_bytes,
+            checksum_sha256: gated.checksum_sha256,
+        })),
         Err(resp) if resp.status() == StatusCode::NOT_FOUND => Ok(None),
         Err(resp) => Err(resp),
     }
+}
+
+/// Whether the live rows of `repo_id` keyed on the cache entry `storage_key`
+/// record the digest its sidecar does. A row or a sidecar without a content
+/// digest has nothing to compare and passes.
+async fn cache_rows_record(
+    db: &PgPool,
+    repo_id: Uuid,
+    storage_key: &str,
+    sidecar_sha256: &str,
+) -> Result<bool, Response> {
+    use crate::storage::verify::{checksum_is_content_digest, parse_sha256_hex};
+    let Some(cached) = parse_sha256_hex(sidecar_sha256) else {
+        return Ok(true);
+    };
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT checksum_sha256, path FROM artifacts \
+         WHERE repository_id = $1 AND storage_key = $2 AND is_deleted = false",
+    )
+    .bind(repo_id)
+    .bind(storage_key)
+    .fetch_all(db)
+    .await
+    .map_err(map_db_err)?;
+    Ok(rows
+        .iter()
+        .filter(|(_, path)| checksum_is_content_digest("protobuf", path))
+        .filter_map(|(recorded, _)| parse_sha256_hex(recorded))
+        .all(|recorded| recorded == cached))
 }
 
 /// Look up a local artifact by path and return a presigned redirect if the
@@ -8477,23 +8792,6 @@ pub async fn local_fetch_or_redirect(
     location: &StorageLocation,
     artifact_path: &str,
     ctx: &crate::api::middleware::download_telemetry::DownloadContext,
-) -> Result<Response, Response> {
-    local_fetch_or_redirect_with(db, state, repo_id, location, artifact_path, ctx, false).await
-}
-
-/// [`local_fetch_or_redirect`], declining every proxy-cache row (the
-/// non-terminal 404) when `defer_proxy_cache_rows`: for a virtual walk whose
-/// stricter-of-two scan policy (#3023) is on, so the member's Remote path,
-/// which scans under that policy, answers instead (#6416).
-#[allow(clippy::too_many_arguments)]
-async fn local_fetch_or_redirect_with(
-    db: &PgPool,
-    state: &AppState,
-    repo_id: Uuid,
-    location: &StorageLocation,
-    artifact_path: &str,
-    ctx: &crate::api::middleware::download_telemetry::DownloadContext,
-    defer_proxy_cache_rows: bool,
 ) -> Result<Response, Response> {
     let (mut artifact, storage) = local_lookup_artifact(
         db,
@@ -8521,9 +8819,6 @@ async fn local_fetch_or_redirect_with(
     // #6416: a proxy-cache row is served in no form (redirect, stream or HEAD)
     // before its cache sidecar has been checked.
     let cache_row = if ProxyService::is_proxy_cache_key(&artifact.storage_key) {
-        if defer_proxy_cache_rows {
-            return Err(proxy_cache_row_declined());
-        }
         let row = proxy_cache_row_gate(db, state, repo_id, &artifact.storage_key).await?;
         // The stored object is the one the sidecar vouches for: the cache may
         // have been refilled since the row was written, so it is served (and
@@ -9200,11 +9495,11 @@ pub async fn fetch_virtual_member_priorities(
 /// Returns false on the benign "no non-Remote members" case so virtual repos
 /// that contain only upstream proxies behave exactly as before.
 #[allow(clippy::result_large_err)]
-pub async fn virtual_non_remote_owns_path(
+pub async fn virtual_non_remote_owned_path(
     db: &PgPool,
     virtual_repo_id: Uuid,
-    path: &str,
-) -> Result<bool, Response> {
+    candidates: &[String],
+) -> Result<Option<String>, Response> {
     let members = fetch_virtual_members(db, virtual_repo_id).await?;
     let non_remote_ids: Vec<Uuid> = members
         .iter()
@@ -9213,29 +9508,53 @@ pub async fn virtual_non_remote_owns_path(
         .collect();
 
     if non_remote_ids.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
 
-    let exists = sqlx::query(
-        "SELECT 1 FROM artifacts \
+    let held: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT path FROM artifacts \
                               WHERE repository_id = ANY($1) \
                                 AND is_deleted = false \
-                                AND path = $2 \
-                              LIMIT 1",
+                                AND path = ANY($2)",
     )
     .bind(&non_remote_ids)
-    .bind(path)
-    .fetch_optional(db)
+    .bind(candidates)
+    .fetch_all(db)
     .await
     .map_err(|e| shadowing_guard_db_err(virtual_repo_id, "generic", e))?;
 
-    Ok(exists.is_some())
+    Ok(candidates.iter().find(|c| held.contains(c)).cloned())
+}
+
+/// The name and version of each row these non-Remote `members` hold at `path`.
+pub(crate) async fn hosted_member_rows(
+    db: &PgPool,
+    members: &[Repository],
+    path: &str,
+) -> Result<Vec<(String, Option<String>)>, Response> {
+    let hosted: Vec<Uuid> = members
+        .iter()
+        .filter(|m| m.repo_type != RepositoryType::Remote)
+        .map(|m| m.id)
+        .collect();
+    if hosted.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT name, version FROM artifacts WHERE repository_id = ANY($1) \
+         AND is_deleted = false AND path = $2",
+    )
+    .bind(&hosted)
+    .bind(path)
+    .fetch_all(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()).into_response())
 }
 
 /// Resolve the local `artifacts` row a virtual-repo content serve delivered,
 /// so the caller can attribute the download to it (#2394 / #2365).
 ///
-/// Only meaningful after [`virtual_non_remote_owns_path`] returned `true`:
+/// Only meaningful after [`virtual_non_remote_owned_path`] returned a path:
 /// the caller then suppresses the proxy, Remote members classify as `Skip`,
 /// and [`resolve_virtual_download`] finalizes in strict resolution order — so
 /// the winning bytes belong to the FIRST non-Remote member, in the order
@@ -9349,7 +9668,7 @@ pub(crate) fn maven_gav_like_pattern(group_id: &str, artifact_id: &str, version:
 /// `path LIKE` against `artifacts.path`. Every segment is escaped to
 /// neutralise `%` / `_` / `\` so a crafted artifactId or version cannot
 /// widen the match. Uses the `(repository_id, path)` btree
-/// (`idx_artifacts_repo_path`).
+/// (`artifacts_repository_id_path_key`).
 ///
 /// Fails closed on DB error (matches `virtual_non_remote_owns_name`).
 #[allow(clippy::result_large_err)]
@@ -9900,7 +10219,8 @@ pub async fn find_artifact_by_name_version(
 }
 
 /// Look up the most recent artifact whose name matches `name`
-/// case-insensitively in `repository_id`. Returns `Ok(None)` on miss.
+/// case-insensitively in `repository_id`. Returns `Ok(None)` on miss. `held`
+/// says whether a row on hold is passed over.
 ///
 /// Replaces the duplicated `LEFT JOIN artifact_metadata ... WHERE
 /// LOWER(name) = LOWER($2) ORDER BY created_at DESC LIMIT 1` query that
@@ -9910,8 +10230,13 @@ pub async fn find_artifact_by_name_lowercase(
     db: &PgPool,
     repository_id: Uuid,
     name: &str,
+    held: crate::services::quarantine_service::HeldRows,
 ) -> Result<Option<ArtifactWithMetadata>, Response> {
     use sqlx::Row;
+    let refused = held
+        .left_out(db, &[repository_id], Some(name))
+        .await
+        .map_err(IntoResponse::into_response)?;
     let row = sqlx::query(
         "SELECT a.id, a.name, a.version, a.path, a.size_bytes, a.checksum_sha256, \
                 am.metadata \
@@ -9920,11 +10245,13 @@ pub async fn find_artifact_by_name_lowercase(
          WHERE a.repository_id = $1 \
            AND a.is_deleted = false \
            AND LOWER(a.name) = LOWER($2) \
+           AND a.id <> ALL($3) \
          ORDER BY a.created_at DESC \
          LIMIT 1",
     )
     .bind(repository_id)
     .bind(name)
+    .bind(&refused)
     .fetch_optional(db)
     .await
     .map_err(|e| internal_error("Database", e))?;
@@ -9941,7 +10268,8 @@ pub async fn find_artifact_by_name_lowercase(
 }
 
 /// List every non-deleted artifact whose name matches `name`
-/// case-insensitively in `repository_id`, newest first.
+/// case-insensitively in `repository_id`, newest first. `held` says whether
+/// the rows on hold are among them.
 ///
 /// The `id` tiebreaker makes the order total: rows written in one transaction
 /// share `created_at`, and a caller that pages over this list (the Galaxy
@@ -9955,8 +10283,13 @@ pub async fn list_artifacts_by_name_lowercase(
     db: &PgPool,
     repository_id: Uuid,
     name: &str,
+    held: crate::services::quarantine_service::HeldRows,
 ) -> Result<Vec<ArtifactWithMetadata>, Response> {
     use sqlx::Row;
+    let refused = held
+        .left_out(db, &[repository_id], Some(name))
+        .await
+        .map_err(IntoResponse::into_response)?;
     let rows = sqlx::query(
         "SELECT a.id, a.name, a.version, a.path, a.size_bytes, a.checksum_sha256, \
                 am.metadata \
@@ -9965,10 +10298,12 @@ pub async fn list_artifacts_by_name_lowercase(
          WHERE a.repository_id = $1 \
            AND a.is_deleted = false \
            AND LOWER(a.name) = LOWER($2) \
+           AND a.id <> ALL($3) \
          ORDER BY a.created_at DESC, a.id DESC",
     )
     .bind(repository_id)
     .bind(name)
+    .bind(&refused)
     .fetch_all(db)
     .await
     .map_err(|e| internal_error("Database", e))?;
@@ -10440,9 +10775,8 @@ pub fn multipart_error_response(e: multer::Error) -> Response {
 /// envelope, this loop counts one part); its size-limit error is surfaced as
 /// the same 413 rather than as a read failure (#4023).
 ///
-/// This is the shared content-addressed staging primitive: pypi feeds it an axum
-/// multipart [`Field`](axum::extract::multipart::Field) (via
-/// [`stage_upload_field_content_addressed`]); nuget feeds it a `multer` field
+/// This is the shared content-addressed staging primitive: the multipart upload
+/// routes feed it a part through `transfer_encoding::file_part_bytes`; nuget feeds it a `multer` field
 /// (streaming multipart) or the raw request-body data stream. Hand the returned
 /// [`StagedUpload`] to [`open_staged_upload_stream`] and the
 /// [`ContentDigests`](crate::services::artifact_service::ContentDigests) to
@@ -10509,23 +10843,6 @@ where
 
     staged.size_bytes = written as i64;
     Ok((staged, hasher.finalize()))
-}
-
-/// Content-addressed variant of [`stage_upload_field`]: spool one axum multipart
-/// field to scratch while computing SHA-256 / SHA-1 / MD5. Thin wrapper over
-/// [`stage_stream_content_addressed`] (axum's `Field` is itself a byte stream).
-#[allow(clippy::result_large_err)]
-pub async fn stage_upload_field_content_addressed(
-    state: &crate::api::SharedState,
-    field: axum::extract::multipart::Field<'_>,
-) -> Result<
-    (
-        StagedUpload,
-        crate::services::artifact_service::ContentDigests,
-    ),
-    Response,
-> {
-    stage_stream_content_addressed(state, field).await
 }
 
 /// Re-open a [`StagedUpload`] scratch file as a `'static` byte stream ready to
@@ -10845,8 +11162,9 @@ pub struct NewArtifact<'a> {
 
 /// Insert a hosted publish's row into `artifacts` and return the new id.
 ///
-/// Replaces the duplicated nine-column INSERT macro that every multipart
-/// upload handler otherwise repeats verbatim. The INSERT runs in the
+/// Only for an object whose key contains the hash of its bytes: two publishes
+/// of any other key must not overlap, so they go through [`publish_artifact`],
+/// which holds the key's publish lock (#6972). The INSERT runs in the
 /// transaction that decides the repository / project storage-quota admission
 /// for the row (#4422), so a publish that would exceed a quota answers the
 /// generic route's `507` and leaves no row. Other database errors map to a
@@ -10859,16 +11177,19 @@ pub async fn insert_artifact(db: &PgPool, art: NewArtifact<'_>) -> Result<Uuid, 
         super::publish_quota::begin_admitted_publish(db, repository_id, art.path, art.size_bytes)
             .await?;
     let id = insert_artifact_row(&mut tx, art).await?;
+
+    // Apply the upload-time quarantine hold here, as the locked publish does
+    // for its rows. Scoped to hosted repositories so proxy/remote cache
+    // inserts, which carry their own sidecar quarantine state, are not
+    // double-held. In the row's own transaction (GHSA-7jgx-44vm-93pr): the
+    // row never commits without its hold, and a hold that cannot be written
+    // fails the insert.
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repository_id, id)
+        .await
+        .map_err(IntoResponse::into_response)?;
     tx.commit()
         .await
         .map_err(|e| internal_error("Database", e))?;
-
-    // Apply the upload-time quarantine hold at the shared chokepoint used by the
-    // helper-based format handlers (helm, hex, cran, ansible, puppet, rubygems,
-    // rpm, huggingface). Scoped to hosted repositories so proxy/remote cache
-    // inserts — which carry their own sidecar quarantine state — are not
-    // double-held. Best-effort: never fails the insert.
-    crate::services::quarantine_service::apply_upload_hold_hosted(db, repository_id, id).await;
 
     Ok(id)
 }
@@ -10883,45 +11204,131 @@ pub async fn insert_artifact(db: &PgPool, art: NewArtifact<'_>) -> Result<Uuid, 
 /// what keeps a half-written upload retryable instead of wedging the coordinate
 /// behind a 409 (#2635).
 ///
-/// The caller owns two follow-ups that deliberately do **not** belong inside the
-/// transaction:
-///   * `quarantine_service::apply_upload_hold_hosted` — it reads the artifact
-///     row through the pool, so it must run *after* the commit makes the row
-///     visible.
-///   * `record_artifact_metadata` — already best-effort/post-commit by contract.
+/// The caller applies the upload hold to each row it inserts with
+/// `quarantine_service::apply_upload_hold_hosted` on the same transaction,
+/// before the commit (GHSA-7jgx-44vm-93pr), and owns
+/// `record_artifact_metadata`, which is best-effort/post-commit by contract.
 #[allow(clippy::result_large_err)]
 pub async fn insert_artifact_row(
     conn: &mut sqlx::PgConnection,
     art: NewArtifact<'_>,
 ) -> Result<Uuid, Response> {
-    sqlx::query_scalar(
-        "INSERT INTO artifacts ( \
+    let sql = "INSERT INTO artifacts ( \
              repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key, uploaded_by \
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-         RETURNING id",
-    )
-    .bind(art.repository_id)
-    .bind(art.path)
-    .bind(art.name)
-    .bind(art.version)
-    .bind(art.size_bytes)
-    .bind(art.checksum_sha256)
-    .bind(art.content_type)
-    .bind(art.storage_key)
-    .bind(art.uploaded_by)
-    .fetch_one(conn)
-    .await
-    .map_err(|e| internal_error("Database", e))
+         RETURNING id";
+    bind_new_artifact(sql, &art)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| internal_error("Database", e))
+}
+
+/// The row insert of a publish that holds the publish lock
+/// ([`LockedPublish`](super::publish_lock::LockedPublish)), `None` when a row
+/// sits at the path already: a writer that takes no lock got there first.
+pub(crate) async fn insert_artifact_row_unless_taken(
+    conn: &mut sqlx::PgConnection,
+    art: &NewArtifact<'_>,
+) -> sqlx::Result<Option<Uuid>> {
+    let sql = "INSERT INTO artifacts ( \
+             repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, uploaded_by \
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         ON CONFLICT (repository_id, path) DO NOTHING \
+         RETURNING id";
+    bind_new_artifact(sql, art).fetch_optional(conn).await
+}
+
+/// `sql` with the nine columns of `art` bound in the order they are declared.
+fn bind_new_artifact<'q>(
+    sql: &'static str,
+    art: &NewArtifact<'q>,
+) -> sqlx::query::QueryScalar<'q, sqlx::Postgres, Uuid, sqlx::postgres::PgArguments> {
+    sqlx::query_scalar(sql)
+        .bind(art.repository_id)
+        .bind(art.path)
+        .bind(art.name)
+        .bind(art.version)
+        .bind(art.size_bytes)
+        .bind(art.checksum_sha256)
+        .bind(art.content_type)
+        .bind(art.storage_key)
+        .bind(art.uploaded_by)
+}
+
+/// The bytes of a [`publish_artifact`]: in memory, or staged as they arrived.
+pub(crate) enum PublishBody {
+    Bytes(Bytes),
+    Staged(super::repositories::GenericStagedBody),
+}
+
+/// Publish one object and the row that names it, under the object's publish
+/// lock (#6972): quota and ownership checks, the write, the row with its
+/// upload hold, the commit, and the cleanup when any of it fails.
+///
+/// The decision about a row already at the path is `rules`'. A handler that
+/// looks for a duplicate before it stages the body does so only to refuse
+/// cheaply ([`reject_if_path_taken`]). What follows a committed publish (scan,
+/// metadata, catalog, peers) stays with the handler.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn publish_artifact(
+    state: &crate::api::SharedState,
+    repo: impl Into<super::publish_lock::PublishRepo>,
+    rules: super::publish_lock::PublishRules<'_>,
+    art: NewArtifact<'_>,
+    body: PublishBody,
+) -> Result<Uuid, Response> {
+    use super::publish_lock::{LockedPublish, PublishTarget};
+    let write = match &body {
+        PublishBody::Bytes(bytes) => super::repositories::StagedWrite::Bytes(bytes.clone()),
+        PublishBody::Staged(staged) => staged.prepare_write().await?,
+    };
+    let mut publish =
+        LockedPublish::begin(state, repo, rules, &[PublishTarget::from(&art)]).await?;
+    let outcome = async {
+        publish.put(art.storage_key, write).await?;
+        publish.insert_published(art).await
+    }
+    .await;
+    let published = publish.finish(outcome).await;
+    if let PublishBody::Staged(staged) = body {
+        staged.discard().await;
+    }
+    published
 }
 
 /// Reject if `(repository_id, path)` already exists, otherwise sweep any
 /// soft-deleted row at that path so a subsequent INSERT can proceed.
 ///
+/// The sweep is [`super::cleanup_soft_deleted_artifact_checked`]: a trashed
+/// release comes back with its own bytes only (GHSA-2f3m-rx6c-qp6f). Before,
+/// the tombstone was purged unconditionally, so a re-upload of a trashed
+/// version with other bytes destroyed the restorable row and, on the
+/// path-derived keys these handlers write, overwrote the trashed object.
+/// Call it before the object is written, with the sha256 of the bytes about
+/// to be stored.
+///
 /// `conflict_message` is the human-readable error returned on a 409
 /// (e.g. "Module version already exists").
 #[allow(clippy::result_large_err)]
 pub async fn ensure_unique_artifact_path(
+    db: &PgPool,
+    format: crate::models::repository::RepositoryFormat,
+    repo_id: Uuid,
+    artifact_path: &str,
+    checksum_sha256: &str,
+    conflict_message: &str,
+) -> Result<(), Response> {
+    reject_if_path_taken(db, repo_id, artifact_path, conflict_message).await?;
+    super::purge_tombstone_for_republish(db, format, repo_id, artifact_path, checksum_sha256).await
+}
+
+/// Reject if a live row sits at `(repository_id, path)`. Read-only and
+/// unlocked, so it decides nothing: it spares a duplicate upload the staging
+/// and the write, and the publish asks again under its lock (#6972).
+#[allow(clippy::result_large_err)]
+pub(crate) async fn reject_if_path_taken(
     db: &PgPool,
     repo_id: Uuid,
     artifact_path: &str,
@@ -10939,8 +11346,6 @@ pub async fn ensure_unique_artifact_path(
     if existing.is_some() {
         return Err((StatusCode::CONFLICT, conflict_message.to_string()).into_response());
     }
-
-    super::cleanup_soft_deleted_artifact(db, repo_id, artifact_path).await;
     Ok(())
 }
 
@@ -11020,27 +11425,86 @@ pub async fn serve_local_artifact(
 /// the row's recorded SHA-256 (#4323, #4989): a mismatch is the `502`
 /// [`crate::storage::verify::integrity_failure_response`]. The bytes are
 /// already in memory, so a HEAD costs no extra read here.
-async fn verify_served_row(
+pub(crate) async fn verify_served_row(
     db: &PgPool,
     repo: &RepoInfo,
     artifact_id: Uuid,
     content: &Bytes,
 ) -> Result<(), Response> {
-    if !crate::storage::verify::serve_verification_enabled() {
-        return Ok(());
-    }
-    let row: Option<(String, String, i64)> =
-        sqlx::query_as("SELECT checksum_sha256, path, size_bytes FROM artifacts WHERE id = $1")
-            .bind(artifact_id)
-            .fetch_optional(db)
-            .await
-            .map_err(map_db_err)?;
-    let Some((checksum, path, size_bytes)) = row else {
+    let Some((checksum, path, size_bytes)) = recorded_object(db, artifact_id).await? else {
         return Ok(());
     };
     crate::storage::verify::verify_stored_bytes(content, &checksum, &path, size_bytes, || {
         format!("{}/{path}", repo.key)
     })
+}
+
+/// [`verify_served_row`] for bytes read under [`vouched_row_object`]: a
+/// proxy-cache object is checked against what its sidecar records, any other
+/// against its row.
+pub(crate) async fn verify_extracted_object(
+    db: &PgPool,
+    repo: &RepoInfo,
+    artifact_id: Uuid,
+    cached: Option<&CachedObject>,
+    content: &Bytes,
+) -> Result<(), Response> {
+    match cached {
+        Some(object)
+            if crate::storage::verify::parse_sha256_hex(&object.checksum_sha256).is_some() =>
+        {
+            crate::storage::verify::verify_stored_bytes(
+                content,
+                &object.checksum_sha256,
+                "",
+                object.size_bytes,
+                || format!("{}/{artifact_id}", repo.key),
+            )
+        }
+        _ => verify_served_row(db, repo, artifact_id, content).await,
+    }
+}
+
+/// Streaming sibling of [`verify_served_row`], for a format route that has
+/// opened the stored object of `artifact_id`: the route sends the returned
+/// stream instead of `body`. An object of at most
+/// [`crate::storage::verify::VERIFY_BEFORE_HEADERS_MAX_BYTES`] is read and
+/// checked now, so a mismatch is the `502`; a larger one is checked while it
+/// streams, and a mismatch ends the response before its last chunk. A HEAD
+/// sends no body, so it verifies nothing.
+pub(crate) async fn verify_opened_row(
+    db: &PgPool,
+    repo: &RepoInfo,
+    artifact_id: Uuid,
+    is_head: bool,
+    body: futures::stream::BoxStream<'static, crate::error::Result<Bytes>>,
+) -> Result<futures::stream::BoxStream<'static, crate::error::Result<Bytes>>, Response> {
+    if is_head {
+        return Ok(body);
+    }
+    let Some((checksum, path, size_bytes)) = recorded_object(db, artifact_id).await? else {
+        return Ok(body);
+    };
+    crate::storage::verify::verify_stored_body(body, &checksum, &path, size_bytes, || {
+        format!("{}/{path}", repo.key)
+    })
+    .await
+}
+
+/// The SHA-256, path and size the row `artifact_id` records for its stored
+/// object, or `None` when serve-time verification is off or the row is gone.
+async fn recorded_object(
+    db: &PgPool,
+    artifact_id: Uuid,
+) -> Result<Option<(String, String, i64)>, Response> {
+    if !crate::storage::verify::serve_verification_enabled() {
+        return Ok(None);
+    }
+    sqlx::query_as("SELECT checksum_sha256, path, size_bytes FROM artifacts WHERE id = $1")
+        .bind(artifact_id)
+        .fetch_optional(db)
+        .await
+        .map_err(map_db_err)
 }
 
 /// [`serve_local_artifact`] for a package route of a format that enforces
@@ -11096,8 +11560,13 @@ pub(crate) struct StoredRow<'a> {
     /// The file name the format's proxied gate names the file after; names
     /// the scan target and the block/lock bodies.
     pub filename: &'a str,
+    /// The row's id: the stored bytes are verified against the SHA-256 it
+    /// records.
+    pub artifact_id: Uuid,
     pub storage_key: &'a str,
     pub size_bytes: i64,
+    /// A HEAD sends no body, so an ungated row is not read to verify it.
+    pub is_head: bool,
 }
 
 /// The body of a [`StoredRow`], and how the scan gate passed it.
@@ -11110,11 +11579,19 @@ pub(crate) struct StoredRowBody {
 }
 
 impl StoredRowBody {
-    /// Stamp `X-AK-Scan` on `resp` when the row went through the gate.
+    /// Stamp `X-AK-Scan` on `resp` when the row went through the gate. One served
+    /// before its verdict is `no-store`, as a proxied file is: the next pull of
+    /// it may be refused.
     pub(crate) fn stamp(scan: Option<&'static str>, mut resp: Response) -> Response {
         if let Some(value) = scan {
             resp.headers_mut()
                 .insert("X-AK-Scan", axum::http::HeaderValue::from_static(value));
+            if value == "pending" {
+                resp.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-store"),
+                );
+            }
         }
         resp
     }
@@ -11135,8 +11612,9 @@ impl StoredRowBody {
 /// and the verdict reuse rule are the proxied path's. A row over the scan cap
 /// is inconclusive: `423` under `fail_closed`, streamed `pending` otherwise.
 ///
-/// Every other repository, and a Remote that does not scan, streams the row
-/// as before. The caller keeps its quarantine check and download recording.
+/// Every other repository, and a Remote that does not scan, streams the row.
+/// Either way the bytes are verified against the row ([`verify_opened_row`]).
+/// The caller keeps its quarantine check and download recording.
 pub(crate) async fn open_stored_row<K: crate::api::handlers::proxy_scan_archive::ArchiveKind>(
     state: &crate::api::SharedState,
     storage: &dyn crate::storage::StorageBackend,
@@ -11148,6 +11626,8 @@ pub(crate) async fn open_stored_row<K: crate::api::handlers::proxy_scan_archive:
             .get_stream(row.storage_key)
             .await
             .map_err(stored_row_storage_error)?;
+        let body =
+            verify_opened_row(&state.db, row.repo, row.artifact_id, row.is_head, body).await?;
         return Ok(StoredRowBody { body, scan: None });
     };
     gate_row_under_policy(state, storage, &policy, row, &kind, None).await
@@ -11156,7 +11636,7 @@ pub(crate) async fn open_stored_row<K: crate::api::handlers::proxy_scan_archive:
 /// [`open_stored_row`] for a format route that has already opened the row's
 /// stream itself, because it answers a storage error its own way (a Remote
 /// re-fetching a missing blob from upstream, a hosted repository retrying a
-/// missing blob) (#5076). `body` is that stream: returned untouched when the
+/// missing blob) (#5076). `body` is that stream: only verified when the
 /// repository does not gate its rows, otherwise replaced by the gated bytes
 /// (or kept, `pending`, for a row over the scan cap under `fail_open`).
 pub(crate) async fn gate_opened_stored_row<
@@ -11169,6 +11649,8 @@ pub(crate) async fn gate_opened_stored_row<
     body: futures::stream::BoxStream<'static, crate::error::Result<Bytes>>,
 ) -> Result<StoredRowBody, Response> {
     let Some(policy) = stored_row_scan_policy(state, row.repo).await? else {
+        let body =
+            verify_opened_row(&state.db, row.repo, row.artifact_id, row.is_head, body).await?;
         return Ok(StoredRowBody { body, scan: None });
     };
     gate_row_under_policy(state, storage, &policy, row, &kind, Some(body)).await
@@ -11194,6 +11676,8 @@ async fn gate_row_under_policy<K: crate::api::handlers::proxy_scan_archive::Arch
                 .await
                 .map_err(stored_row_storage_error)?,
         };
+        let body =
+            verify_opened_row(&state.db, row.repo, row.artifact_id, row.is_head, body).await?;
         crate::services::metrics_service::record_proxy_scan_verdict("inconclusive", "served");
         return Ok(StoredRowBody {
             body,
@@ -11205,6 +11689,7 @@ async fn gate_row_under_policy<K: crate::api::handlers::proxy_scan_archive::Arch
         .get(row.storage_key)
         .await
         .map_err(stored_row_storage_error)?;
+    verify_served_row(&state.db, row.repo, row.artifact_id, &bytes).await?;
     let scan = gate_stored_bytes(state, policy, row.repo, row.filename, &bytes, kind).await?;
     Ok(StoredRowBody {
         body: futures::stream::once(async move { Ok(bytes) }).boxed(),
@@ -11262,20 +11747,34 @@ pub(crate) async fn stored_row_scan_policy(
     if repo.repo_type != RepositoryType::Remote {
         return Ok(None);
     }
-    let Some(format) = RepositoryFormat::ALL
+    if stored_row_format(repo).is_none() {
+        return Ok(None);
+    }
+    Ok(remote_scan_policy(&state.db, repo.id)
+        .await?
+        .and_then(|policy| stored_row_policy(repo, policy)))
+}
+
+/// The format a stored row of `repo` is gated as, when that format enforces
+/// scan-on-proxy.
+fn stored_row_format(repo: &RepoInfo) -> Option<RepositoryFormat> {
+    RepositoryFormat::ALL
         .iter()
         .find(|f| f.as_key() == repo.format)
         .filter(|f| crate::formats::format_enforces_scan_on_proxy(f))
-    else {
-        return Ok(None);
-    };
-    Ok(remote_scan_policy(&state.db, repo.id)
-        .await?
-        .map(|(action, severity_gate)| StoredRowPolicy {
-            action,
-            severity_gate,
-            format: format.clone(),
-        }))
+        .cloned()
+}
+
+/// The [`StoredRowPolicy`] of `repo` under a policy the caller resolved.
+fn stored_row_policy(
+    repo: &RepoInfo,
+    (action, severity_gate): MemberScanPolicy,
+) -> Option<StoredRowPolicy> {
+    stored_row_format(repo).map(|format| StoredRowPolicy {
+        action,
+        severity_gate,
+        format,
+    })
 }
 
 /// Whether a stored row of `size_bytes` is too large to buffer for the
@@ -11311,6 +11810,23 @@ fn stored_row_over_cap_locks(
             Ok(())
         }
     }
+}
+
+/// The scan gate for a Remote member's own row that a virtual walk has read
+/// into memory, under the stricter-of-two policy it scans that member with:
+/// the `X-AK-Scan` value, or the gate's `403` / `423`.
+pub(crate) async fn gate_member_row_content<
+    K: crate::api::handlers::proxy_scan_archive::ArchiveKind,
+>(
+    state: &crate::api::SharedState,
+    member: &RepoInfo,
+    member_scan: MemberScanPolicy,
+    filename: &str,
+    content: &Bytes,
+    kind: K,
+) -> Result<&'static str, Response> {
+    let policy = stored_row_policy(member, member_scan).ok_or_else(proxy_cache_row_declined)?;
+    gate_stored_bytes(state, &policy, member, filename, content, &kind).await
 }
 
 /// Run the scan gate over a stored row's bytes (#4514), with the identity
@@ -11894,6 +12410,93 @@ pub async fn evaluate_curation_lookup(
     evaluate_curation(db, target, package, version).await
 }
 
+/// The members of a virtual repository whose OWN curation rules allow
+/// `package`, in their original order (GHSA-hm87-38mh-69vr).
+///
+/// The entry gate of a download reads only the repository named in the URL, so
+/// each Remote member's rules are applied here before the member may serve. A
+/// member that blocks is left out and one that does not still resolves, as on
+/// the PyPI member walk (#2912). When the rules leave no member at all, the
+/// first block is the answer, so the client reads the same refusal the Remote
+/// itself gives. A policy that cannot be read refuses the request as retryable.
+/// Hosted members are never curated ([`evaluate_curation`]).
+pub async fn curation_allowed_members(
+    db: &PgPool,
+    members: Vec<crate::models::repository::Repository>,
+    package: &str,
+    version: Option<&str>,
+) -> Result<Vec<crate::models::repository::Repository>, CurationBlock> {
+    let mut verdicts = Vec::with_capacity(members.len());
+    for member in members {
+        let verdict =
+            evaluate_curation(db, &repo_info_from_member(&member), package, version).await;
+        verdicts.push((member, verdict));
+    }
+    members_left_by_curation(verdicts)
+}
+
+/// The members a walk may still ask, from each one's own curation verdict: the
+/// rule [`curation_allowed_members`] describes, for a caller that evaluates the
+/// members itself.
+pub fn members_left_by_curation(
+    verdicts: Vec<(
+        crate::models::repository::Repository,
+        Result<(), CurationBlock>,
+    )>,
+) -> Result<Vec<crate::models::repository::Repository>, CurationBlock> {
+    let mut allowed = Vec::with_capacity(verdicts.len());
+    let mut first_block = None;
+    for (member, verdict) in verdicts {
+        match verdict {
+            Ok(()) => allowed.push(member),
+            Err(block) if block.unavailable => return Err(block),
+            Err(block) => {
+                tracing::debug!(
+                    member_key = %member.key,
+                    package = %block.package,
+                    "virtual member left out: its curation rules block the package"
+                );
+                first_block.get_or_insert(block);
+            }
+        }
+    }
+    match first_block {
+        Some(block) if allowed.is_empty() => Err(block),
+        _ => Ok(allowed),
+    }
+}
+
+/// The `versions` of `package` a virtual repository's Remote `member` blocks
+/// by its own curation rules, so a merged listing does not offer a version
+/// [`curation_allowed_members`] then refuses. Empty when the member is not
+/// curated; a policy that cannot be read is the retryable 503.
+#[allow(clippy::result_large_err)]
+pub async fn member_curation_blocked_versions(
+    db: &PgPool,
+    member: &crate::models::repository::Repository,
+    package: &str,
+    versions: Vec<String>,
+) -> Result<std::collections::HashSet<String>, Response> {
+    crate::services::curation_service::CurationService::new(db.clone())
+        .blocked_pep503_versions(
+            member.id,
+            &member.curation_default_action,
+            Some(member.format.as_key()),
+            package,
+            versions,
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                member_key = %member.key,
+                package = %package,
+                error = %e,
+                "curation evaluation of a member listing failed; failing closed"
+            );
+            CurationBlock::unavailable(package).into_rest_response()
+        })
+}
+
 /// On-demand curation INGESTION for pypi/npm (#2955 Stage 2).
 ///
 /// Unlike rpm/debian, pypi and npm have no enumerable global upstream index, so
@@ -12356,6 +12959,46 @@ pub(crate) fn scan_on_proxy_route_required_response(filename: &str, handler: &st
         .into_response()
 }
 
+/// A 403 for a path a generic download route cannot decide, on a repository with a
+/// curation rule set, a scope policy or an ownership guard: use the format's own route.
+pub(crate) fn format_route_required_response(filename: &str, handler: &str) -> Response {
+    let body = serde_json::json!({
+        "error": "format_route_required",
+        "file": filename,
+        "handler": handler,
+        "reason": format!(
+            "a download control is active on this repository; this path is served only \
+             through the {handler} format route, which can apply it"
+        ),
+    });
+    (
+        StatusCode::FORBIDDEN,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+/// A 403 for a file of an age-gated repository asked for on a generic download
+/// route, which cannot run the gate: use the format's own route.
+pub(crate) fn age_gate_route_required_response(filename: &str, handler: &str) -> Response {
+    let body = serde_json::json!({
+        "error": "age_gate_route_required",
+        "file": filename,
+        "handler": handler,
+        "reason": format!(
+            "the age gate is enabled for this repository; its {handler} files are \
+             served only through the {handler} format route, which applies it"
+        ),
+    });
+    (
+        StatusCode::FORBIDDEN,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
 /// A 423 Locked for the fail-closed inconclusive branch (over-cap / budget /
 /// scan error): the object could not be scanned inline and fail-closed must
 /// NEVER serve unscanned bytes.
@@ -12532,8 +13175,8 @@ pub(crate) fn proxy_rescan_synthetic_artifact(
 
 /// Why [`proxy_scan_and_record`] could not produce a verdict (#3455).
 ///
-/// Four things make a scan inconclusive (the fourth only on a rescan), and
-/// they collapse to this one discriminated result instead of `Option`'s single
+/// Five things make a scan inconclusive (`RequestPinned` only on a rescan,
+/// `Superseded` never on one), and they collapse to this one discriminated result instead of `Option`'s single
 /// `None` so a caller that cares WHICH one fired -- the rescan endpoint
 /// (#3396) -- can say so. The inline download gate's two call sites map every
 /// arm back onto the SAME fail-open/fail-closed handling they had before this
@@ -12559,6 +13202,12 @@ pub(crate) enum ProxyScanInconclusive {
     /// as severe. A rescan cannot name that coordinate, so retrying cannot
     /// help; a pull through the proxy re-grades it.
     RequestPinned,
+    /// Another scan recorded a verdict for the same bytes while this one ran,
+    /// and this one would serve more than it, or did not read the whole archive
+    /// and found nothing more severe (`concurrent_verdict`). That
+    /// verdict stands, so the work is done: a caller must not scan again,
+    /// since the next scan would replace it like any older row.
+    Superseded,
 }
 
 /// Outcome of racing `scan_fut` against `budget`, before any logging or
@@ -12630,6 +13279,12 @@ pub(crate) fn proxy_scan_mode_budget(mode: &ProxyScanMode) -> std::time::Duratio
 /// [`ProxyScanInconclusive`] reason -- the inline gate callers map every
 /// reason onto the fail-open/closed decision exactly as they mapped `None`
 /// before this change.
+///
+/// The verdict row is shared by every repository and replica. A verdict another
+/// scan recorded for these bytes while this one ran is replaced only by one that
+/// blocks at least as severely (more severely, if only this one did not read the
+/// whole archive), or when it does not block itself (see [`concurrent_verdict`]).
+/// Otherwise it stands and this scan is [`ProxyScanInconclusive::Superseded`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn proxy_scan_and_record(
     state: &crate::api::SharedState,
@@ -12648,9 +13303,10 @@ pub(crate) async fn proxy_scan_and_record(
     .await
 }
 
-/// How long a background scan's writes may take: the verdict row, and then the
-/// inventory and CVE detail. Nothing else bounds them, and the first holds the
-/// scan's place in the table.
+/// How long each of a background scan's steps after the scan may take: the check
+/// of a partly read result against the stored verdict, the verdict row, and then
+/// the inventory and CVE detail. Nothing else bounds them, and the first
+/// two hold the scan's place in the table.
 const PROXY_SCAN_RECORD_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Join the scan of these bytes, or start one in its own task (#5231). The
@@ -12665,9 +13321,9 @@ const PROXY_SCAN_RECORD_BUDGET: std::time::Duration = std::time::Duration::from_
 /// is also when waiting requests are answered. The inventory and CVE detail
 /// follow, holding none of that.
 ///
-/// A verdict recorded for these bytes while the scan ran is newer than this
-/// scan's result, so it stands, and the requests waiting here are answered as
-/// inconclusive for their retry to read it.
+/// A verdict another scan recorded for these bytes while this one ran is
+/// treated as in [`proxy_scan_and_record`]. When it stands, the requests waiting
+/// here are answered as inconclusive for their retry to read it.
 ///
 /// [`InFlightScans`]: crate::api::handlers::proxy_scan_inflight::InFlightScans
 /// [`PROXY_SCAN_BACKGROUND_BUDGET`]: crate::services::scanner_service::PROXY_SCAN_BACKGROUND_BUDGET
@@ -12733,8 +13389,8 @@ fn scan_file_in_flight(
         };
         ticket.report(ScanProgress::Running(tokio::time::Instant::now()));
         let pss = crate::services::proxy_scan_service::ProxyScanService::new(state.db.clone());
-        let observed = match pss.lookup_verdict(&digest, PROXY_SCAN_TYPE).await {
-            Ok(row) => row.map(|row| row.scanned_at),
+        let stored = match pss.lookup_verdict_with_pin(&digest, PROXY_SCAN_TYPE).await {
+            Ok(stored) => stored,
             Err(e) => {
                 tracing::warn!(
                     repo_id = %repo_id, file = %synthetic.name, error = %e,
@@ -12744,6 +13400,7 @@ fn scan_file_in_flight(
                 return;
             }
         };
+        let observed = stored.as_ref().map(|(row, _, _)| row.scanned_at);
         let scanned = run_scan_within(
             &state,
             repo_id,
@@ -12764,40 +13421,52 @@ fn scan_file_in_flight(
                 return;
             }
         };
+        if partial_scan_keeps(
+            &state,
+            repo_id,
+            &synthetic.name,
+            stored.as_ref(),
+            &verdict,
+            expected.as_ref(),
+        )
+        .await
+        {
+            ticket.report(ScanProgress::Done(Err(ProxyScanInconclusive::ScanFailed)));
+            return;
+        }
 
+        let pin = expected
+            .as_ref()
+            .map(crate::services::scanner_service::ExpectedComponent::pin_identity);
+        // One limit for all attempts together.
         let recorded = tokio::time::timeout(
             PROXY_SCAN_RECORD_BUDGET,
-            record_verdict_row(
+            record_compared_verdict(
                 &pss,
                 repo_id,
                 &digest,
                 &synthetic.name,
                 &verdict,
-                expected
-                    .as_ref()
-                    .map(crate::services::scanner_service::ExpectedComponent::pin_identity)
-                    .as_deref(),
-                Some(observed),
+                pin.as_deref(),
+                observed,
+                false,
             ),
         )
-        .await;
-        if matches!(recorded, Ok(false)) {
-            tracing::warn!(
-                repo_id = %repo_id, file = %synthetic.name, digest = %digest,
-                "a verdict was recorded for these bytes while this proxy scan ran; \
-                 leaving it, and discarding this scan's result"
-            );
-            ticket.report(ScanProgress::Done(Err(ProxyScanInconclusive::ScanFailed)));
-            return;
-        }
-        if recorded.is_err() {
+        .await
+        .unwrap_or_else(|_| {
             tracing::warn!(
                 repo_id = %repo_id, file = %synthetic.name, digest = %digest,
                 "writing the proxy scan verdict took too long; treating as inconclusive"
             );
-            ticket.report(ScanProgress::Done(Err(ProxyScanInconclusive::ScanFailed)));
-            return;
-        }
+            Err(ProxyScanInconclusive::ScanFailed)
+        });
+        let written = match recorded {
+            Ok(written) => written,
+            Err(reason) => {
+                ticket.report(ScanProgress::Done(Err(reason)));
+                return;
+            }
+        };
         // Only what the gate's decision reads goes to the requests waiting.
         ticket.report(ScanProgress::Done(Ok(
             crate::services::scanner_service::ProxyScanVerdict {
@@ -12807,6 +13476,9 @@ fn scan_file_in_flight(
             },
         )));
         drop(ticket);
+        if !written {
+            return;
+        }
 
         if tokio::time::timeout(
             PROXY_SCAN_RECORD_BUDGET,
@@ -12895,31 +13567,39 @@ fn queued_scan_wait(state: &crate::api::SharedState) -> std::time::Duration {
 
 /// [`proxy_scan_and_record`] for the on-demand rescan of cached bytes (#3396).
 ///
-/// A rescan has no request coordinate, so it never pins. It records its
-/// verdict exactly as an inline scan would, except where it would overrule a
-/// stored blocking verdict it graded less of (see [`rescan_replacement`]):
+/// A rescan has no request coordinate, so it pins only an operating-system
+/// package, on the release `expected` carries (the one its stored verdict was
+/// graded on, else the one its own metadata names; see
+/// [`rescan_os_package_pin`](crate::api::handlers::proxy_scan_archive::rescan_os_package_pin)).
+/// It records its verdict exactly as an inline scan would, except where it
+/// would overrule a stored blocking verdict it graded less of (see
+/// [`rescan_replacement`]):
 ///
 /// * one graded as a request-pinned coordinate (a `.deb`, `.rpm` or `.apk`
 ///   of a release, a Go, Composer or Conan coordinate, #5628) is replaced
-///   only by a blocking result at least as severe, under the stored pin;
-///   otherwise the rescan is [`ProxyScanInconclusive::RequestPinned`];
+///   by a rescan that graded that same coordinate, and otherwise only by a
+///   blocking result at least as severe, under the stored pin; anything else
+///   is [`ProxyScanInconclusive::RequestPinned`];
 /// * any other one is not replaced by a `clean` result that cataloged fewer
-///   components ([`ProxyScanInconclusive::ScanFailed`]).
+///   components, and none by a less severe result of a scan that did not read
+///   the whole archive ([`ProxyScanInconclusive::ScanFailed`]).
 ///
 /// An inconclusive rescan leaves the stored verdict, inventory and findings
 /// as they are.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn proxy_rescan_and_record(
     state: &crate::api::SharedState,
     repo_id: Uuid,
     digest: &str,
     synthetic: &crate::models::artifact::Artifact,
     bytes: &Bytes,
+    expected: Option<&crate::services::scanner_service::ExpectedComponent>,
     mode: &ProxyScanMode,
     budget: std::time::Duration,
 ) -> std::result::Result<crate::services::scanner_service::ProxyScanVerdict, ProxyScanInconclusive>
 {
     scan_and_record(
-        state, repo_id, digest, synthetic, bytes, None, mode, budget, true,
+        state, repo_id, digest, synthetic, bytes, expected, mode, budget, true,
     )
     .await
 }
@@ -12936,7 +13616,8 @@ pub(crate) struct StoredRescanRow<'a> {
 /// What a rescan may do with the stored verdict for the same digest.
 #[derive(Debug, Clone)]
 pub(crate) enum RescanReplacement {
-    /// Record the rescan's verdict as an unpinned one.
+    /// Record the rescan's verdict under the pin the rescan graded as, which
+    /// is none unless it pinned an operating-system package on its release.
     Replace,
     /// Record the rescan's verdict under the stored pin (#5628): the stored
     /// verdict was graded as a request-pinned coordinate and the rescan finds
@@ -12954,25 +13635,43 @@ pub(crate) enum RescanReplacement {
 ///   ([`ExpectedComponent::pin_identity_is_request_pinned`](crate::services::scanner_service::ExpectedComponent::pin_identity_is_request_pinned),
 ///   #5628). An OS package is graded against the release its request names
 ///   (`rpm|openssl-libs|…|rhel:9`), and a Go, Composer or Conan archive as
-///   the coordinate its request names. The rescan has no request, so it
-///   grades the bytes as no release and no coordinate: a `.rpm` still
-///   catalogs its own header and finds nothing without a release feed. Such
-///   a rescan replaces the verdict only when it is blocking too and at least
-///   as severe, and the stored pin is kept. Anything less (a `clean`, or a
-///   lower severity that an opted-in severity threshold would serve) is
+///   the coordinate its request names. A rescan that graded that same
+///   coordinate (`rescan_pin`: an OS package pinned on its stored release)
+///   graded the same thing, so its verdict replaces the stored one in either
+///   direction. Any other rescan has no request, so it grades the bytes as
+///   no release and no coordinate: a `.rpm` still catalogs its own header
+///   and finds nothing without a release feed. Such a rescan replaces the
+///   verdict only when it is blocking too and at least as severe, and the
+///   stored pin is kept. Anything less (a `clean`, or a lower severity that
+///   an opted-in severity threshold would serve) is
 ///   [`ProxyScanInconclusive::RequestPinned`].
 /// * **Any other blocking verdict** is replaced by a `clean` one only when
-///   the rescan cataloged at least as many components as the stored verdict
-///   was graded on; otherwise [`ProxyScanInconclusive::ScanFailed`]. A rescan
+///   the rescan cataloged at least as many components as the largest catalog
+///   any recorded scan of the digest has reported
+///   ([`ProxyScanService::lookup_verdict_catalog`](crate::services::proxy_scan_service::ProxyScanService::lookup_verdict_catalog));
+///   otherwise [`ProxyScanInconclusive::ScanFailed`]. A rescan
 ///   that reported no catalog counts as having cataloged nothing.
+/// * **No blocking verdict** is replaced by a less severe one from a rescan
+///   that did not read the whole archive, whatever the pins: a full scan volume
+///   would turn a stored `high` into `unread:low`, which a `high` threshold
+///   under `fail_open` serves as pending. Nor by an equally severe one when the
+///   stored scan read everything: `unread:low` over `low` would withhold a
+///   package that a `high` threshold serves. Both are
+///   [`ProxyScanInconclusive::ScanFailed`].
 /// * Every other replacement (no stored row, a stored `clean`, a rescan that
 ///   finds vulnerabilities) is allowed, as before.
 ///
+/// The bar is the high-water mark, not the count the CURRENT verdict was
+/// graded on: a partial rescan that still reports a finding replaces the row
+/// and would otherwise lower the bar for the next one (GHSA-59r3-w7wc-7j42).
+///
 /// Severities rank as the download gate ranks them: a blocking verdict with
-/// no recorded severity counts as the most severe.
+/// no recorded severity counts as the most severe. A stored severity marked as
+/// unread counts as the one it names.
 pub(crate) fn rescan_replacement(
     stored: Option<StoredRescanRow<'_>>,
     new: &crate::services::scanner_service::ProxyScanVerdict,
+    rescan_pin: Option<&str>,
 ) -> RescanReplacement {
     use crate::services::proxy_scan_service::verdict_blocks;
     use crate::services::scanner_service::ExpectedComponent;
@@ -12980,16 +13679,20 @@ pub(crate) fn rescan_replacement(
         return RescanReplacement::Replace;
     };
     let new_blocks = verdict_blocks(new.verdict_token());
+    let outweighs = outweighs(new, stored.max_severity);
+    if new.archive_unread && !outweighs {
+        return RescanReplacement::Refuse(ProxyScanInconclusive::ScanFailed);
+    }
     if let Some(pin) = stored
         .pin_identity
         .filter(|p| ExpectedComponent::pin_identity_is_request_pinned(p))
     {
-        // `Severity` orders Critical first; `None` ranks above all of it.
-        let rank = |s: Option<crate::models::security::Severity>| s.map_or(-1, |s| s as i32);
-        let stored_severity = stored
-            .max_severity
-            .and_then(crate::models::security::Severity::from_str_loose);
-        return if new_blocks && rank(new.max_severity) <= rank(stored_severity) {
+        // Graded as the coordinate the stored verdict was graded as: the
+        // caller records it under that same pin.
+        if rescan_pin == Some(pin) {
+            return RescanReplacement::Replace;
+        }
+        return if new_blocks && outweighs {
             RescanReplacement::ReplaceKeepingPin(pin.to_string())
         } else {
             RescanReplacement::Refuse(ProxyScanInconclusive::RequestPinned)
@@ -13002,6 +13705,149 @@ pub(crate) fn rescan_replacement(
     } else {
         RescanReplacement::Refuse(ProxyScanInconclusive::ScanFailed)
     }
+}
+
+/// Whether a blocking verdict `new` may stand in for a stored blocking one: it is
+/// at least as severe, or more severe when `new` did not read the whole archive
+/// and the stored scan did. No recorded severity counts as the most severe, as at
+/// the download gate, and one marked as unread counts as the one it names.
+fn outweighs(
+    new: &crate::services::scanner_service::ProxyScanVerdict,
+    stored: Option<&str>,
+) -> bool {
+    use crate::models::security::Severity;
+    // `Severity` orders Critical first; `None` ranks above all of it.
+    let rank = |s: Option<Severity>| s.map_or(-1, |s| s as i32);
+    let stored_unread = crate::services::proxy_scan_service::unread_archive_severity(stored);
+    let stored = rank(stored_unread.or_else(|| stored.and_then(Severity::from_str_loose)));
+    let new_severity = rank(new.max_severity);
+    if new.archive_unread && stored_unread.is_none() {
+        new_severity < stored
+    } else {
+        new_severity <= stored
+    }
+}
+
+/// Whether a scan that is no rescan leaves `stored`, the verdict that was there
+/// before it, because it did not read the whole archive and [`outweighs`] says
+/// no: a re-grade after a vulnerability-database update that runs on a full scan
+/// volume would replace a `high` that still blocks with `unread:low`.
+///
+/// Only while the gate still answers from `stored`. After that a `fail_open`
+/// pull is served pending until a new verdict is recorded, so refusing this one
+/// would let a stored `critical` that no longer counts keep out every
+/// `unread:high`. `fail_open` is asked, because it is what that would serve.
+///
+/// Nor when that row was replaced or deleted during the scan: the write is
+/// conditional on it, so it cannot overwrite the new one.
+///
+/// The version probe and the database are asked within a time limit, because a
+/// background scan holds its place in the table meanwhile. No answer in time
+/// keeps `stored`.
+async fn partial_scan_keeps(
+    state: &crate::api::SharedState,
+    repo_id: Uuid,
+    filename: &str,
+    stored: Option<&(
+        crate::services::proxy_scan_service::ProxyScanRow,
+        Option<String>,
+        Option<i32>,
+    )>,
+    new: &crate::services::scanner_service::ProxyScanVerdict,
+    expected: Option<&crate::services::scanner_service::ExpectedComponent>,
+) -> bool {
+    use crate::services::proxy_scan_service::{
+        decide_serve, verdict_blocks, ProxyScanAction, ServeDecision,
+    };
+    let Some((row, pin, _)) = stored.filter(|(row, _, _)| verdict_blocks(&row.verdict)) else {
+        return false;
+    };
+    if !new.archive_unread || outweighs(new, row.max_severity.as_deref()) {
+        return false;
+    }
+    let identity = expected.map_or(ProxyScanIdentity::NotApplicable, |pin| {
+        ProxyScanIdentity::Established(pin.clone())
+    });
+    if !stored_verdict_pertains(pin.as_deref(), &row.verdict, &identity) {
+        return false;
+    }
+    let still_blocks = async {
+        let live = match state.scanner_service.as_deref() {
+            Some(scanner) => {
+                scanner
+                    .cve_scanner_version_for(row.scanner_version.as_deref())
+                    .await
+            }
+            None => None,
+        };
+        if decide_serve(
+            Some(row),
+            live.as_deref(),
+            ProxyScanAction::FailOpen,
+            crate::services::scanner_service::DEDUP_TTL_DAYS as i64,
+            Utc::now(),
+        ) != ServeDecision::BlockCached
+        {
+            return false;
+        }
+        let current = crate::services::proxy_scan_service::ProxyScanService::new(state.db.clone())
+            .lookup_verdict_with_pin(&row.checksum_sha256, PROXY_SCAN_TYPE)
+            .await;
+        match current {
+            Ok(current) => current.is_some_and(|(now, _, _)| now.scanned_at == row.scanned_at),
+            // Unknown: keep it.
+            Err(_) => true,
+        }
+    };
+    let keeps = tokio::time::timeout(PROXY_SCAN_RECORD_BUDGET, still_blocks)
+        .await
+        .unwrap_or(true);
+    if keeps {
+        tracing::warn!(
+            repo_id = %repo_id, file = %filename, digest = %row.checksum_sha256,
+            stored_severity = ?row.max_severity,
+            scan_severity = ?new.max_severity_token(),
+            "this proxy scan did not read the whole archive and found nothing more severe \
+             than the stored blocking verdict; inconclusive, stored verdict unchanged"
+        );
+    }
+    keeps
+}
+
+/// What a scan does with a verdict recorded for the same digest while it ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConcurrentVerdict {
+    /// It says the same, so this scan's result holds without a write.
+    Agrees,
+    /// It does not block, or this scan's blocking result [`outweighs`] it:
+    /// replace it.
+    Replace,
+    /// Leave it. Which of the two scans knew more cannot be told from the row,
+    /// so a result that would serve more than the stored one is not recorded, nor
+    /// one of a partly read archive that found nothing more severe.
+    Keep,
+}
+
+/// Compare a finished scan, graded as `pin`, with a verdict recorded for the
+/// same digest since the scan started.
+fn concurrent_verdict(
+    stored: StoredRescanRow<'_>,
+    new: &crate::services::scanner_service::ProxyScanVerdict,
+    pin: Option<&str>,
+) -> ConcurrentVerdict {
+    use crate::services::proxy_scan_service::verdict_blocks;
+    if stored.verdict == new.verdict_token()
+        && stored.max_severity == new.stored_severity().as_deref()
+        && stored.pin_identity == pin
+    {
+        return ConcurrentVerdict::Agrees;
+    }
+    if !verdict_blocks(stored.verdict)
+        || (verdict_blocks(new.verdict_token()) && outweighs(new, stored.max_severity))
+    {
+        return ConcurrentVerdict::Replace;
+    }
+    ConcurrentVerdict::Keep
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -13018,12 +13864,45 @@ async fn scan_and_record(
 ) -> std::result::Result<crate::services::scanner_service::ProxyScanVerdict, ProxyScanInconclusive>
 {
     let filename = synthetic.name.clone();
+    if state.scanner_service.is_none() {
+        return Err(ProxyScanInconclusive::NoScanner);
+    }
+    let pss = crate::services::proxy_scan_service::ProxyScanService::new(state.db.clone());
+    // The row is written only over the one observed here, before the scan. A
+    // rescan reads it after its scan instead: it writes only over the row its
+    // replacement rule compared with.
+    let mut before = None;
+    if !rescan {
+        before = match pss.lookup_verdict_with_pin(digest, PROXY_SCAN_TYPE).await {
+            Ok(row) => row,
+            Err(e) => {
+                tracing::warn!(
+                    repo_id = %repo_id, file = %filename, error = %e,
+                    "proxy scan: could not read the stored verdict; treating as inconclusive"
+                );
+                return Err(ProxyScanInconclusive::ScanFailed);
+            }
+        };
+    }
     let verdict = run_scan_within(
         state, repo_id, synthetic, bytes, expected, mode, budget, None,
     )
     .await?;
 
-    let pss = crate::services::proxy_scan_service::ProxyScanService::new(state.db.clone());
+    if partial_scan_keeps(
+        state,
+        repo_id,
+        &filename,
+        before.as_ref(),
+        &verdict,
+        expected,
+    )
+    .await
+    {
+        return Err(ProxyScanInconclusive::ScanFailed);
+    }
+    let mut observed = before.map(|(row, _, _)| row.scanned_at);
+
     let mut pin = expected.map(crate::services::scanner_service::ExpectedComponent::pin_identity);
     if rescan {
         // #3396, #5628: see `rescan_replacement`. An unreadable stored row
@@ -13038,13 +13917,15 @@ async fn scan_and_record(
                 return Err(ProxyScanInconclusive::ScanFailed);
             }
         };
-        let stored_row = stored.as_ref().map(|(v, c, p, sev)| StoredRescanRow {
+        observed = stored.as_ref().and_then(|row| row.4);
+        let stored_row = stored.as_ref().map(|(v, c, p, sev, _)| StoredRescanRow {
             verdict: v,
             components_cataloged: *c,
             pin_identity: p.as_deref(),
             max_severity: sev.as_deref(),
         });
-        match rescan_replacement(stored_row, &verdict) {
+        match rescan_replacement(stored_row, &verdict, pin.as_deref()) {
+            // Under the rescan's own pin, if it had one.
             RescanReplacement::Replace => {}
             RescanReplacement::ReplaceKeepingPin(stored_pin) => pin = Some(stored_pin),
             RescanReplacement::Refuse(reason) => {
@@ -13058,25 +13939,105 @@ async fn scan_and_record(
                     rescan_severity = ?verdict.max_severity_token(),
                     rescan_components = ?verdict.components_cataloged,
                     "proxy rescan cannot overrule the stored blocking verdict (graded as a \
-                     request-pinned coordinate, or on more components); inconclusive, \
-                     stored verdict unchanged"
+                     request-pinned coordinate, on more components, or on the whole \
+                     archive); inconclusive, stored verdict unchanged"
                 );
                 return Err(reason);
             }
         }
     }
-    record_verdict_row(
+    if record_compared_verdict(
         &pss,
         repo_id,
         digest,
         &filename,
         &verdict,
         pin.as_deref(),
-        None,
+        observed,
+        rescan,
     )
-    .await;
-    record_verdict_detail(&pss, repo_id, digest, &filename, &verdict).await;
+    .await?
+    {
+        record_verdict_detail(&pss, repo_id, digest, &filename, &verdict).await;
+    }
     Ok(verdict)
+}
+
+/// Write the row of a finished scan, graded as `pin`, if it is still the one
+/// `observed` names (its `scanned_at`, `None` for no row). When another scan
+/// recorded a verdict since, compare with that one ([`concurrent_verdict`]) and
+/// write only over the row compared with. A `rescan` compared before the call,
+/// so it stops instead.
+///
+/// `Ok` says this scan's verdict holds, and whether it was written: `false` when
+/// the other scan said the same, which then also wrote the detail.
+#[allow(clippy::too_many_arguments)]
+async fn record_compared_verdict(
+    pss: &crate::services::proxy_scan_service::ProxyScanService,
+    repo_id: Uuid,
+    digest: &str,
+    filename: &str,
+    verdict: &crate::services::scanner_service::ProxyScanVerdict,
+    pin: Option<&str>,
+    mut observed: Option<chrono::DateTime<Utc>>,
+    rescan: bool,
+) -> std::result::Result<bool, ProxyScanInconclusive> {
+    // Every pass that does not return found the row changed again since its
+    // read. After a few the scan is inconclusive. A result that does not block
+    // is not worth another scan then, which could replace a stricter verdict;
+    // a blocking one is.
+    let mut superseded =
+        !crate::services::proxy_scan_service::verdict_blocks(verdict.verdict_token());
+    for _ in 0..3 {
+        if record_verdict_row(pss, repo_id, digest, filename, verdict, pin, Some(observed)).await {
+            return Ok(true);
+        }
+        // Another scan recorded a verdict for this digest since the read. A
+        // rescan compared with a row that is gone, so it stops here.
+        if rescan {
+            break;
+        }
+        let stored = match pss.lookup_verdict_catalog(digest, PROXY_SCAN_TYPE).await {
+            Ok(Some(stored)) => stored,
+            // Invalidated since: the next pass writes a new row.
+            Ok(None) => {
+                observed = None;
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    repo_id = %repo_id, file = %filename, error = %e,
+                    "proxy scan: could not read the verdict recorded meanwhile"
+                );
+                break;
+            }
+        };
+        let row = StoredRescanRow {
+            verdict: &stored.0,
+            components_cataloged: stored.1,
+            pin_identity: stored.2.as_deref(),
+            max_severity: stored.3.as_deref(),
+        };
+        match concurrent_verdict(row, verdict, pin) {
+            ConcurrentVerdict::Agrees => return Ok(false),
+            ConcurrentVerdict::Replace => observed = stored.4,
+            ConcurrentVerdict::Keep => {
+                superseded = true;
+                break;
+            }
+        }
+    }
+    tracing::warn!(
+        repo_id = %repo_id, file = %filename, digest = %digest, rescan,
+        verdict = %verdict.verdict_token(),
+        "a verdict was recorded for these bytes while this proxy scan ran; leaving it, and \
+         treating this scan as inconclusive"
+    );
+    Err(if superseded && !rescan {
+        ProxyScanInconclusive::Superseded
+    } else {
+        ProxyScanInconclusive::ScanFailed
+    })
 }
 
 /// Run the scanners over `bytes` within `budget`, under `slot` when the caller
@@ -13169,7 +14130,7 @@ async fn record_verdict_row(
             verdict.high_count,
             verdict.medium_count,
             verdict.low_count,
-            verdict.max_severity_token(),
+            verdict.stored_severity().as_deref(),
             verdict.scanner_version.as_deref(),
             Some(repo_id),
             verdict.components_cataloged,
@@ -13271,6 +14232,11 @@ pub(crate) enum ProxyScanIdentity {
     /// so this is inconclusive — fail-closed withholds, fail-open serves loudly
     /// pending, exactly like any other inconclusive scan.
     Unestablished,
+    /// The file is asked for as another package than its own name says. It is
+    /// handled like [`Self::Unestablished`], and no stored `clean` verdict stands
+    /// for it either: one graded under the file's own name says nothing about the
+    /// package it is asked for as.
+    Misnamed,
     /// This format does not supply a coordinate. Pre-#3003 behavior, unchanged.
     NotApplicable,
 }
@@ -13323,6 +14289,7 @@ pub(crate) fn stored_verdict_pertains(
         }
         ProxyScanIdentity::Established(_) => stored_pin.is_some() || verdict_blocks(verdict),
         ProxyScanIdentity::NotApplicable => true,
+        ProxyScanIdentity::Misnamed => verdict_blocks(verdict),
         ProxyScanIdentity::Unestablished => {
             verdict_blocks(verdict)
                 || stored_pin
@@ -13359,6 +14326,37 @@ pub(crate) fn stored_clean_graded_nothing(
         stored_pin,
         components_cataloged,
     )
+}
+
+/// Whether a stored verdict graded what this request serves: an image, or a
+/// file. Verdicts are stored by digest alone, and an image's manifest can also
+/// be cached as a file, where a scan reads the one JSON document and not the
+/// layers. A blocking verdict stands for both.
+///
+/// No file scan grades an image's manifest
+/// ([`is_image_manifest_body`](crate::services::scanner_service::is_image_manifest_body)),
+/// so a clean verdict for one that is served as a file is the image's.
+/// For an image, a clean verdict counts only when a container repository
+/// recorded it: older versions, and replicas not upgraded yet, graded such
+/// files. When that cannot be read, the image is scanned.
+async fn stored_verdict_is_of_this_kind(
+    pss: &crate::services::proxy_scan_service::ProxyScanService,
+    row: &crate::services::proxy_scan_service::ProxyScanRow,
+    mode: &ProxyScanMode,
+    bytes: &[u8],
+) -> bool {
+    if crate::services::proxy_scan_service::verdict_blocks(&row.verdict) {
+        return true;
+    }
+    match mode {
+        ProxyScanMode::OciImage(_) => pss
+            .recorded_for_container_repository(row)
+            .await
+            .unwrap_or(false),
+        ProxyScanMode::File | ProxyScanMode::FileRequiringCatalog => {
+            !crate::services::scanner_service::is_image_manifest_body(bytes)
+        }
+    }
 }
 
 /// What a served proxy pull's `X-AK-Scan` header reports.
@@ -13425,18 +14423,26 @@ pub(crate) enum ProxyScanServeOutcome {
 /// * `ProxySeverityGate::BlockOnAny` (every repo that has not opted in via
 ///   `block_on_policy_violation`) blocks unconditionally — the historical
 ///   posture, byte-for-byte.
+///
+/// `false` is not always "serve": a partly read archive with only minor
+/// findings is inconclusive
+/// ([`SeverityDecision`](crate::services::proxy_scan_service::SeverityDecision)).
 pub(crate) fn stored_verdict_blocks_under_gate(
     row: Option<&crate::services::proxy_scan_service::ProxyScanRow>,
     severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> bool {
-    let row_max_severity = row.and_then(|r| {
-        r.max_severity
-            .as_deref()
-            .and_then(crate::models::security::Severity::from_str_loose)
-    });
+    stored_verdict_decision(row, severity_gate)
+        == crate::services::proxy_scan_service::SeverityDecision::Blocks
+}
+
+/// [`stored_verdict_blocks_under_gate`] with all three answers.
+pub(crate) fn stored_verdict_decision(
+    row: Option<&crate::services::proxy_scan_service::ProxyScanRow>,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
+) -> crate::services::proxy_scan_service::SeverityDecision {
     match row {
-        None => true,
-        Some(_) => severity_gate.blocks(row_max_severity),
+        None => crate::services::proxy_scan_service::SeverityDecision::Blocks,
+        Some(r) => severity_gate.decide_stored(r.max_severity.as_deref()),
     }
 }
 
@@ -13491,18 +14497,29 @@ pub(crate) async fn stored_vulnerable_verdict_blocks(
     digest: &str,
     severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> bool {
+    stored_vulnerable_verdict_decision(db, digest, severity_gate).await
+        == Some(crate::services::proxy_scan_service::SeverityDecision::Blocks)
+}
+
+/// [`stored_vulnerable_verdict_blocks`] with all three answers; `None` without
+/// a readable `vulnerable` verdict, or under record-only.
+pub(crate) async fn stored_vulnerable_verdict_decision(
+    db: &PgPool,
+    digest: &str,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
+) -> Option<crate::services::proxy_scan_service::SeverityDecision> {
     use crate::services::proxy_scan_service::{verdict_blocks, ProxyScanService};
     if severity_gate.is_record_only() {
-        return false;
+        return None;
     }
     match ProxyScanService::new(db.clone())
         .lookup_verdict(digest, PROXY_SCAN_TYPE)
         .await
     {
         Ok(Some(row)) if verdict_blocks(&row.verdict) => {
-            stored_verdict_blocks_under_gate(Some(&row), severity_gate)
+            Some(stored_verdict_decision(Some(&row), severity_gate))
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -13514,7 +14531,7 @@ pub(crate) async fn stored_vulnerable_verdict_blocks(
 /// subprocess -- including for [`ProxyScanInconclusive::BudgetExceeded`],
 /// which is otherwise only reachable by actually exceeding a 30s+ budget.
 /// Every one of [`ProxyScanInconclusive`]'s reasons (NoScanner / ScanFailed /
-/// BudgetExceeded, and the rescan-only RequestPinned of #5628) is the same
+/// BudgetExceeded / Superseded, and the rescan-only RequestPinned of #5628) is the same
 /// `423 scan_pending` here, and none of them ever serves. `BudgetExceeded` alone is marked
 /// [`ScanPendingRetryable`] (#5273): the scan goes on without this request, so
 /// a retry finds its verdict, and a format route whose client gives up on a
@@ -13537,6 +14554,14 @@ fn scan_inline_serve_decision(
         Ok(verdict) if verdict.is_vulnerable() && severity_gate.is_record_only() => {
             ProxyScanServeOutcome::Serve(ProxyScanServed::Recorded)
         }
+        // Findings below the threshold, in an archive that was not fully read.
+        Ok(verdict) if verdict.archive_unread => {
+            tracing::warn!(
+                repo_id = %repo_id, file = %filename, digest = %digest,
+                "withholding proxy pull: part of the archive could not be scanned (fail-closed)"
+            );
+            ProxyScanServeOutcome::Deny(scan_pending_locked_response(filename))
+        }
         Ok(_) => ProxyScanServeOutcome::Serve(ProxyScanServed::Clean),
         // Inconclusive under fail-closed => 423, never unscanned bytes.
         // Logged because every reason renders as the same 423 "retry shortly",
@@ -13552,6 +14577,7 @@ fn scan_inline_serve_decision(
                 // gate; a retry could not resolve it, so it is not retryable.
                 ProxyScanInconclusive::NoScanner
                 | ProxyScanInconclusive::ScanFailed
+                | ProxyScanInconclusive::Superseded
                 | ProxyScanInconclusive::RequestPinned => scan_pending_locked_response(filename),
             })
         }
@@ -13671,16 +14697,20 @@ pub(crate) fn verdict_from_stored_row(
     if row.verdict == VERDICT_VULNERABLE && !graded {
         return Err(ProxyScanInconclusive::ScanFailed);
     }
+    let unread =
+        crate::services::proxy_scan_service::unread_archive_severity(row.max_severity.as_deref());
     Ok(crate::services::scanner_service::ProxyScanVerdict {
         findings_count: row.findings_count,
         critical_count: row.critical_count,
         high_count: row.high_count,
         medium_count: row.medium_count,
         low_count: row.low_count,
-        max_severity: row
-            .max_severity
-            .as_deref()
-            .and_then(crate::models::security::Severity::from_str_loose),
+        max_severity: unread.or_else(|| {
+            row.max_severity
+                .as_deref()
+                .and_then(crate::models::security::Severity::from_str_loose)
+        }),
+        archive_unread: unread.is_some(),
         scanner_version: row.scanner_version.clone(),
         packages: Vec::new(),
         scan_completeness: None,
@@ -13903,7 +14933,7 @@ async fn start_proxy_regrade(
         ProxyScanIdentity::Established(e) => Some(e.clone()),
         ProxyScanIdentity::NotApplicable => None,
         // A stored verdict never pertains to an unestablished identity.
-        ProxyScanIdentity::Unestablished => return,
+        ProxyScanIdentity::Unestablished | ProxyScanIdentity::Misnamed => return,
     };
     let key = (repo_id, digest.to_string());
     if !RECENT_REGRADES
@@ -14174,7 +15204,10 @@ async fn decide_proxy_scan_serve(
     identity: ProxyScanIdentity,
     mode: ProxyScanMode,
 ) -> ProxyScanServeOutcome {
-    use crate::services::proxy_scan_service::{decide_serve, ProxyScanService, ServeDecision};
+    use crate::services::proxy_scan_service::{
+        decide_inconclusive, decide_serve, InconclusiveOutcome, ProxyScanService, ServeDecision,
+        SeverityDecision,
+    };
 
     let pss = ProxyScanService::new(state.db.clone());
     // #4952: a verdict graded as another coordinate than this request's is
@@ -14188,7 +15221,19 @@ async fn decide_proxy_scan_serve(
         .flatten();
     // A parked fail-closed pull only takes a row written after this one.
     let stored_at = stored.as_ref().map(|(row, _, _)| row.scanned_at);
+    let of_this_kind = match &stored {
+        Some((row, _, _)) => stored_verdict_is_of_this_kind(&pss, row, &mode, bytes).await,
+        None => true,
+    };
     let row = stored.and_then(|(row, pin, cataloged)| {
+        if !of_this_kind {
+            tracing::info!(
+                repo_id = %repo_id, file = %filename, digest = %digest,
+                "stored clean proxy verdict is not known to have graded this kind of \
+                 content (image or file); not reused"
+            );
+            return None;
+        }
         let pertains = stored_verdict_pertains(pin.as_deref(), &row.verdict, &identity);
         if !pertains {
             tracing::info!(
@@ -14262,6 +15307,13 @@ async fn decide_proxy_scan_serve(
         )
         .await;
     }
+    // No scan grades an image's manifest as a file. Parsed only when a scan is
+    // due, not for a pull that a stored verdict decides.
+    let image_as_file = matches!(
+        decision,
+        ServeDecision::ScanInline | ServeDecision::ServePendingScanAsync
+    ) && !matches!(mode, ProxyScanMode::OciImage(_))
+        && crate::services::scanner_service::is_image_manifest_body(bytes);
     match decision {
         ServeDecision::BlockCached => {
             // #3243 stage 3 / #3246: a repo that explicitly opted in via
@@ -14277,13 +15329,34 @@ async fn decide_proxy_scan_serve(
                 );
                 return ProxyScanServeOutcome::Serve(ProxyScanServed::Recorded);
             }
-            if !stored_verdict_blocks_under_gate(row.as_ref(), severity_gate) {
-                tracing::info!(
-                    repo_id = %repo_id, file = %filename, digest = %digest,
-                    "serving proxy pull: cached vulnerable verdict is below this \
-                     repo's configured severity threshold (#3243)"
-                );
-                return ProxyScanServeOutcome::Serve(ProxyScanServed::Clean);
+            match stored_verdict_decision(row.as_ref(), severity_gate) {
+                SeverityDecision::Blocks => {}
+                SeverityDecision::Serves => {
+                    tracing::info!(
+                        repo_id = %repo_id, file = %filename, digest = %digest,
+                        "serving proxy pull: cached vulnerable verdict is below this \
+                         repo's configured severity threshold (#3243)"
+                    );
+                    return ProxyScanServeOutcome::Serve(ProxyScanServed::Clean);
+                }
+                // Not scanned again here: the same bytes would give the same
+                // answer until the verdict expires.
+                SeverityDecision::Inconclusive => {
+                    tracing::warn!(
+                        repo_id = %repo_id, file = %filename, digest = %digest,
+                        fail_closed = action.is_fail_closed(),
+                        "part of this archive could not be scanned, and its known findings are \
+                         below this repo's severity threshold; the scan is inconclusive"
+                    );
+                    return match decide_inconclusive(action) {
+                        InconclusiveOutcome::ServePending => {
+                            ProxyScanServeOutcome::Serve(ProxyScanServed::Pending)
+                        }
+                        InconclusiveOutcome::Locked => {
+                            ProxyScanServeOutcome::Deny(scan_pending_locked_response(filename))
+                        }
+                    };
+                }
             }
             tracing::warn!(repo_id = %repo_id, file = %filename, digest = %digest, "blocking proxy pull: cached vulnerable verdict");
             ProxyScanServeOutcome::Deny(scan_blocked_response(filename))
@@ -14297,7 +15370,7 @@ async fn decide_proxy_scan_serve(
             // result over content the engine cannot grade, and reporting that
             // as clean is precisely the hole this closes.
             let expected = match &identity {
-                ProxyScanIdentity::Unestablished => {
+                ProxyScanIdentity::Unestablished | ProxyScanIdentity::Misnamed => {
                     tracing::warn!(
                         repo_id = %repo_id, file = %filename, digest = %digest,
                         "cannot establish what these bytes are served as; \
@@ -14313,7 +15386,8 @@ async fn decide_proxy_scan_serve(
             // Nothing cached means no worker can ever produce a verdict, so
             // that pull takes the in-process path rather than park and 423.
             let queued = match queued_scan_ref(&mode, cache_path, expected, bytes.len()) {
-                Some(cache_path) if state.config.scan_queue_enabled => {
+                // The worker cannot grade an image's manifest either: no wait.
+                Some(cache_path) if state.config.scan_queue_enabled && !image_as_file => {
                     proxy_cached_object_is_readable(state, repo_id, cache_path, digest).await
                         && enqueue_proxy_file_scan(
                             state,
@@ -14351,6 +15425,16 @@ async fn decide_proxy_scan_serve(
             };
             scan_inline_serve_decision(result, severity_gate, repo_id, filename, digest)
         }
+        // An unestablished identity is counted below, and not scanned either.
+        ServeDecision::ServePendingScanAsync
+            if image_as_file && !matches!(identity, ProxyScanIdentity::Unestablished) =>
+        {
+            tracing::warn!(
+                repo_id = %repo_id, file = %filename, digest = %digest,
+                "served, will not be scanned: an image's manifest is not graded as a file"
+            );
+            ProxyScanServeOutcome::Serve(ProxyScanServed::Pending)
+        }
         ServeDecision::ServePendingScanAsync => {
             // Fail-open: serve immediately (loud: X-AK-Scan pending) and scan
             // asynchronously so the NEXT pull of this SAME digest is blocked
@@ -14376,7 +15460,7 @@ async fn decide_proxy_scan_serve(
                 // Nothing to assess: serve loudly pending (fail-open's
                 // posture) but do not run a scan whose only possible result
                 // would be an unfounded `clean` row for this digest.
-                ProxyScanIdentity::Unestablished => {
+                ProxyScanIdentity::Unestablished | ProxyScanIdentity::Misnamed => {
                     record_unscannable_serve(
                         state,
                         repo_id,
@@ -14952,19 +16036,147 @@ pub(crate) async fn virtual_member_scan_policies(
     if !members.iter().any(scannable) {
         return Ok(vec![None; members.len()]);
     }
-    let mut ids: Vec<Uuid> = members
+    let ids: Vec<Uuid> = members
         .iter()
         .filter(|m| scannable(m))
         .map(|m| m.id)
         .collect();
-    ids.push(virtual_id);
-    let rows = read_scan_config_rows(db, virtual_id, &ids).await?;
+    let rows = read_chain_scan_configs(db, virtual_id, &ids).await?;
     Ok(members
         .iter()
         .map(|member| {
             scannable(member)
-                .then(|| combined_member_policy(&rows, virtual_id, member.id))
+                .then(|| {
+                    chain_policy(
+                        rows.iter()
+                            .filter(|row| row.0 == member.id)
+                            .map(|row| row.2.as_ref()),
+                    )
+                })
                 .flatten()
+        })
+        .collect())
+}
+
+/// The virtuals on the way from the requested virtual `$1` down to each of the
+/// members `$2`, as two recursive CTEs: `down(id)` is `$1` and every virtual
+/// nested under it; `up(member_id, repo_id)` is, for each member, every
+/// virtual that contains it directly or through nesting AND lies under `$1`.
+/// The walk up never leaves `down`: every repository on a path from `$1` to a
+/// member is one of `$1`'s descendants, so a member shared with unrelated
+/// virtuals costs nothing for them. Both use `UNION`, so a membership cycle
+/// ends the walk.
+macro_rules! virtual_chain_cte_sql {
+    () => {
+        r#"
+        WITH RECURSIVE down(id) AS (
+            SELECT $1::uuid
+            UNION
+            SELECT vrm.member_repo_id
+              FROM down
+              JOIN virtual_repo_members vrm ON vrm.virtual_repo_id = down.id
+              JOIN repositories r
+                ON r.id = vrm.member_repo_id AND r.repo_type = 'virtual'
+        ),
+        up(member_id, repo_id) AS (
+            SELECT m.id, vrm.virtual_repo_id
+              FROM unnest($2::uuid[]) AS m(id)
+              JOIN virtual_repo_members vrm ON vrm.member_repo_id = m.id
+             WHERE vrm.virtual_repo_id IN (SELECT id FROM down)
+            UNION
+            SELECT up.member_id, vrm.virtual_repo_id
+              FROM up
+              JOIN virtual_repo_members vrm ON vrm.member_repo_id = up.repo_id
+             WHERE vrm.virtual_repo_id IN (SELECT id FROM down)
+        )"#
+    };
+}
+
+/// `(member, nested virtual)` for every virtual strictly between `virtual_id`
+/// and each of `member_ids`: the requested virtual and the member themselves
+/// are left out. For a gate that reads each owner's policy itself (the OCI
+/// blob re-block) and has to count a nested virtual as an owner too.
+pub(crate) async fn nested_virtuals_between(
+    db: &PgPool,
+    virtual_id: Uuid,
+    member_ids: &[Uuid],
+) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        virtual_chain_cte_sql!(),
+        " SELECT member_id, repo_id FROM up WHERE repo_id <> $1 AND repo_id <> member_id"
+    ))
+    .bind(virtual_id)
+    .bind(member_ids)
+    .fetch_all(db)
+    .await
+}
+
+/// One side of a member's chain: `(member, repository on its chain, that
+/// repository's `scan_configs` row if it has one)`.
+type ChainScanConfig = (Uuid, Uuid, Option<ScanConfigRow>);
+
+/// The `scan_configs` of every repository on the way from `virtual_id` to
+/// each of `member_ids`, in ONE read: the requested virtual, the member, and
+/// every nested virtual between them. A nested virtual is a pane an operator
+/// can point clients at and configure like any other, so its policy must hold
+/// when the same member is reached through a virtual that contains it;
+/// reading only the two ends dropped it.
+///
+/// A member reachable along several paths gets the virtuals of all of them,
+/// which errs toward the stricter policy. A repository without a row comes
+/// back with `None` and reads as the column defaults, exactly as the two ends
+/// always have. An unreadable config is the retryable 503 of
+/// [`scan_config_unreadable`].
+async fn read_chain_scan_configs(
+    db: &PgPool,
+    virtual_id: Uuid,
+    member_ids: &[Uuid],
+) -> Result<Vec<ChainScanConfig>, Response> {
+    type Row = (
+        Uuid,
+        Uuid,
+        Option<bool>,
+        Option<String>,
+        Option<bool>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(concat!(
+        virtual_chain_cte_sql!(),
+        r#",
+        chain(member_id, repo_id) AS (
+            SELECT member_id, repo_id FROM up
+            UNION
+            SELECT m.id, m.id FROM unnest($2::uuid[]) AS m(id)
+            UNION
+            SELECT m.id, $1::uuid FROM unnest($2::uuid[]) AS m(id)
+        )
+        SELECT chain.member_id, chain.repo_id, sc.scan_on_proxy, sc.proxy_scan_action,
+               sc.block_on_policy_violation, sc.severity_threshold
+          FROM chain
+          LEFT JOIN scan_configs sc ON sc.repository_id = chain.repo_id
+        "#
+    ))
+    .bind(virtual_id)
+    .bind(member_ids)
+    .fetch_all(db)
+    .await
+    .map_err(|e| {
+        tracing::warn!(
+            repo_id = %virtual_id, error = %e,
+            "could not read the scan-on-proxy config; failing the pull closed (#4365)"
+        );
+        scan_config_unreadable()
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|(member, repo, enabled, action, block, threshold)| {
+            let config = match (enabled, action, block, threshold) {
+                (Some(enabled), Some(action), Some(block), Some(threshold)) => {
+                    Some((enabled, action, block, threshold))
+                }
+                _ => None,
+            };
+            (member, repo, config)
         })
         .collect())
 }
@@ -15001,30 +16213,29 @@ async fn read_scan_config_rows(
         .collect())
 }
 
-/// The stricter-of-two policy for `member_id` behind `virtual_id`, from rows
-/// already read by [`read_scan_config_rows`]: [`stricter_scan_policy`] plus
-/// [`combined_severity_gate`] (so record-only, #3645, resolves the same way
-/// everywhere). `None` when neither side scans.
-fn combined_member_policy(
-    rows: &[(Uuid, ScanConfigRow)],
-    virtual_id: Uuid,
-    member_id: Uuid,
+/// The policy a member is served under, from the `scan_configs` of every
+/// side of its chain (`None` for a side without a row): the requested
+/// virtual, any nested virtual on the way, and the member itself. Folds
+/// [`stricter_scan_policy`] and the stricter severity gate over all of them,
+/// then applies [`combined_severity_gate`] (so record-only, #3645, resolves
+/// the same way everywhere). For two sides this is exactly the stricter-of-two
+/// of #3023. `None` when no side scans.
+fn chain_policy<'a>(
+    sides: impl Iterator<Item = Option<&'a ScanConfigRow>>,
 ) -> Option<MemberScanPolicy> {
-    let config = |id: Uuid| scan_policy_from_row(rows.iter().find(|r| r.0 == id).map(|r| &r.1));
-    let (virtual_enabled, virtual_action, virtual_gate) = config(virtual_id);
-    let (member_enabled, member_action, member_gate) = config(member_id);
-    let (enabled, action) = stricter_scan_policy(
-        virtual_enabled,
-        virtual_action,
-        member_enabled,
-        member_action,
-    );
-    enabled.then(|| {
-        (
-            action,
-            combined_severity_gate(action, virtual_gate, member_gate),
-        )
-    })
+    use crate::services::proxy_scan_service::ProxySeverityGate;
+    let (enabled, action, gate) = sides.map(scan_policy_from_row).reduce(
+        |(enabled, action, gate), (side_enabled, side_action, side_gate)| {
+            let (enabled, action) =
+                stricter_scan_policy(enabled, action, side_enabled, side_action);
+            (
+                enabled,
+                action,
+                ProxySeverityGate::stricter(gate, side_gate),
+            )
+        },
+    )?;
+    enabled.then(|| (action, combined_severity_gate(action, gate, gate)))
 }
 
 /// A Virtual download walk with scan-on-proxy (#4100), over an
@@ -16072,8 +17283,11 @@ mod scanned_proxy_file_tests {
         let row = StoredRow {
             repo: &repo,
             filename: "v1.0.0.zip",
+            // No such row: nothing is recorded to verify the bytes against.
+            artifact_id: Uuid::new_v4(),
             storage_key: &key,
             size_bytes: bytes.len() as i64,
+            is_head: false,
         };
         /// A format whose files grade on their contents (Pub, CocoaPods and
         /// Swift answer the same for a well-formed archive).
@@ -16469,6 +17683,55 @@ mod scanned_proxy_file_tests {
         );
     }
 
+    /// Nor does it queue one for an image's manifest served as a file, which no
+    /// file scan grades. The control is the same JSON without the image.
+    #[tokio::test]
+    async fn fail_open_queues_no_scan_for_an_image_manifest_served_as_a_file() {
+        let Some((fx, mut state, _proxy, _upstream)) = rig(None).await else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "this CI regression requires Postgres; refusing to skip it"
+            );
+            return;
+        };
+        Arc::get_mut(&mut state)
+            .expect("state not shared yet")
+            .config
+            .scan_queue_enabled = true;
+        let mut seen = Vec::new();
+        for config in [
+            r#"{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:cfg"}"#,
+            r#"{"name":"app"}"#,
+        ] {
+            let body = Bytes::from(format!(
+                r#"{{"schemaVersion":2,"config":{config},"layers":[],"t":"{}"}}"#,
+                Uuid::new_v4()
+            ));
+            let digest = format!("scanq-manifest-{}", Uuid::new_v4());
+            let outcome = gate_proxy_scan_serve(
+                &state,
+                fx.repo_id,
+                "m.json",
+                &digest,
+                Some("files/m.json"),
+                FakeFormat::synthetic_artifact(fx.repo_id, "m.json", &digest, body.len() as i64),
+                &body,
+                ProxyScanAction::FailOpen,
+                ProxySeverityGate::BlockOnAny,
+                ProxyScanIdentity::NotApplicable,
+                ProxyScanMode::File,
+            )
+            .await;
+            let pending = matches!(
+                outcome,
+                ProxyScanServeOutcome::Serve(ProxyScanServed::Pending)
+            );
+            seen.push((pending, queued_jobs(&fx).await));
+        }
+        fx.teardown().await;
+        assert_eq!(seen, [(true, 0), (true, 1)]);
+    }
+
     /// An upstream miss is passed through as-is (a virtual member walk falls
     /// through to the next member on it) and never reaches the format hooks.
     #[tokio::test]
@@ -16804,6 +18067,7 @@ mod scanned_proxy_file_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::quarantine_service::HeldRows;
     use axum::http::StatusCode;
 
     use crate::services::proxy_scan_service::ProxyScanRow;
@@ -16925,7 +18189,93 @@ mod tests {
         stored: Option<StoredRescanRow<'_>>,
         new: &crate::services::scanner_service::ProxyScanVerdict,
     ) -> String {
-        format!("{:?}", rescan_replacement(stored, new))
+        format!("{:?}", rescan_replacement(stored, new, None))
+    }
+
+    /// [`decide`] for a rescan that graded the bytes as `rescan_pin`.
+    fn decide_pinned(
+        stored: Option<StoredRescanRow<'_>>,
+        new: &crate::services::scanner_service::ProxyScanVerdict,
+        rescan_pin: &str,
+    ) -> String {
+        format!("{:?}", rescan_replacement(stored, new, Some(rescan_pin)))
+    }
+
+    /// GHSA-59r3-w7wc-7j42, the property the Lean model proves
+    /// (`cleared_only_by_a_rescan_as_thorough_as_any_before`): over any
+    /// sequence of rescans, a blocking verdict stops blocking only on a rescan
+    /// that cataloged at least as many components as every scan before it.
+    ///
+    /// The stored row is modelled as the upsert leaves it: the verdict is
+    /// replaced, the bar is the running maximum.
+    mod rescan_sequence_props {
+        use super::super::{rescan_replacement, RescanReplacement, StoredRescanRow};
+        use crate::services::scanner_service::{aggregate_proxy_verdict, ProxyScanVerdict};
+        use proptest::prelude::*;
+
+        fn rescan(vulnerable: bool, cataloged: Option<i32>) -> ProxyScanVerdict {
+            let findings = if vulnerable {
+                vec![crate::models::security::RawFinding {
+                    severity: crate::models::security::Severity::High,
+                    title: "CVE test".to_string(),
+                    description: None,
+                    cve_id: Some("CVE-2026-0001".to_string()),
+                    affected_component: Some("x".to_string()),
+                    affected_version: Some("1.0".to_string()),
+                    fixed_version: None,
+                    source: Some("grype".to_string()),
+                    source_url: None,
+                    finding_class: crate::models::security::FindingClass::Vulnerability,
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut v = aggregate_proxy_verdict(&findings, Some("grype-test".to_string()));
+            v.components_cataloged = cataloged;
+            v
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4000))]
+
+            #[test]
+            fn a_blocking_verdict_is_cleared_only_by_a_rescan_as_thorough_as_any_before(
+                first in 0i32..40,
+                rescans in proptest::collection::vec(
+                    (any::<bool>(), proptest::option::of(0i32..40)),
+                    0..8,
+                ),
+            ) {
+                let mut verdict = "vulnerable";
+                let mut bar: Option<i32> = Some(first);
+                let mut most_seen = first;
+                for (vulnerable, cataloged) in rescans {
+                    let new = rescan(vulnerable, cataloged);
+                    let stored = StoredRescanRow {
+                        verdict,
+                        components_cataloged: bar,
+                        pin_identity: None,
+                        max_severity: Some("high"),
+                    };
+                    if matches!(
+                        rescan_replacement(Some(stored), &new, None),
+                        RescanReplacement::Refuse(_)
+                    ) {
+                        continue; // inconclusive: the stored row is untouched
+                    }
+                    let seen = cataloged.unwrap_or(0);
+                    if verdict == "vulnerable" && !vulnerable {
+                        prop_assert!(
+                            seen >= most_seen,
+                            "cleared by a rescan that cataloged {seen}, after one that cataloged {most_seen}"
+                        );
+                    }
+                    verdict = new.verdict_token();
+                    bar = Some(bar.unwrap_or(0).max(seen));
+                    most_seen = most_seen.max(seen);
+                }
+            }
+        }
     }
 
     /// A rescan replaces a stored `vulnerable` verdict with `clean` only when
@@ -16958,6 +18308,77 @@ mod tests {
         // A rescan that finds vulnerabilities is recorded whatever it saw.
         assert_eq!(decide(vuln(Some(5)), &vulnerable), "Replace");
         assert_eq!(decide(stored_clean(), &vulnerable), "Replace");
+    }
+
+    /// A rescan that did not read the whole archive (a full scan volume) never
+    /// lowers the severity of a blocking verdict, whatever that was pinned to,
+    /// and replaces one from a scan that did only when it is more severe.
+    #[test]
+    fn a_partly_read_rescan_never_lowers_a_blocking_verdict() {
+        use crate::models::security::Severity::{Critical, High, Low};
+        use crate::services::scanner_service::{ComponentEcosystem, ExpectedComponent};
+        let rescan = |severity, unread: bool| {
+            let mut new = rescan_verdict(Some(severity), Some(9));
+            new.archive_unread = unread;
+            new
+        };
+        let go = ExpectedComponent::new(ComponentEcosystem::Go, "golang.org/x/net", "v0.1.0")
+            .pin_identity();
+        let kept = "Refuse(ScanFailed)";
+        let keeps_pin = format!("ReplaceKeepingPin({go:?})");
+        let mut wrong = Vec::new();
+        for (stored, new, unread, unpinned, pinned) in [
+            (Some("high"), Low, true, kept, kept),
+            (Some("unread:high"), Low, true, kept, kept),
+            // No recorded severity is the most severe.
+            (None, Critical, true, kept, kept),
+            // Equally severe: a scan that read everything knew more.
+            (Some("low"), Low, true, kept, kept),
+            (Some("high"), High, true, kept, kept),
+            (
+                Some("unread:high"),
+                High,
+                true,
+                "Replace",
+                keeps_pin.as_str(),
+            ),
+            // More severe.
+            (Some("high"), Critical, true, "Replace", keeps_pin.as_str()),
+            (
+                Some("unread:low"),
+                High,
+                true,
+                "Replace",
+                keeps_pin.as_str(),
+            ),
+            // Control: a rescan that read everything, under the rules above.
+            (Some("high"), Low, false, "Replace", "Refuse(RequestPinned)"),
+            (
+                Some("unread:low"),
+                Low,
+                false,
+                "Replace",
+                keeps_pin.as_str(),
+            ),
+        ] {
+            let new = rescan(new, unread);
+            for (pin, wanted) in [(None, unpinned), (Some(go.as_str()), pinned)] {
+                let got = decide(Some(stored_row("vulnerable", Some(1), pin, stored)), &new);
+                if got != wanted {
+                    wrong.push(format!(
+                        "{stored:?} by {:?}, {pin:?}: {got}",
+                        new.stored_severity()
+                    ));
+                }
+            }
+            // A rescan that graded the same coordinate replaces it otherwise.
+            let row = stored_row("vulnerable", Some(1), Some(&go), stored);
+            let got = decide_pinned(Some(row), &new, &go);
+            if (got == kept) != (unpinned == kept) {
+                wrong.push(format!("{stored:?} under the same pin: {got}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// #5628: a `vulnerable` verdict graded as a request-pinned coordinate (an
@@ -17097,6 +18518,71 @@ mod tests {
         );
     }
 
+    /// GHSA-x3mh-8r9w-7f29: a rescan that pinned an operating-system package
+    /// on the release its stored verdict was graded on graded the same
+    /// coordinate, so it replaces that verdict in either direction. A rescan
+    /// pinned as anything else is held to the #5628 rule, like an unpinned one.
+    #[test]
+    fn rescan_pinned_as_the_stored_coordinate_replaces_its_verdict() {
+        use crate::models::security::Severity;
+        let deb12 = "debian|openssl|3.0.11-1~deb12u2|debian:12";
+        let deb11 = "debian|openssl|3.0.11-1~deb12u2|debian:11";
+        let sev = Some("critical");
+        let critical = |pin| Some(stored_row("vulnerable", Some(1), Some(pin), sev));
+        for new in [
+            rescan_verdict(None, Some(1)),
+            rescan_verdict(None, None),
+            rescan_verdict(Some(Severity::Low), Some(1)),
+            rescan_verdict(Some(Severity::Critical), Some(1)),
+        ] {
+            assert_eq!(decide_pinned(critical(deb12), &new, deb12), "Replace");
+        }
+        // Graded on another release: not the stored coordinate.
+        assert_eq!(
+            decide_pinned(critical(deb12), &rescan_verdict(None, Some(1)), deb11),
+            "Refuse(RequestPinned)"
+        );
+        assert_eq!(
+            decide_pinned(
+                critical(deb12),
+                &rescan_verdict(Some(Severity::Low), Some(1)),
+                deb11
+            ),
+            "Refuse(RequestPinned)"
+        );
+        assert_eq!(
+            decide_pinned(
+                critical(deb12),
+                &rescan_verdict(Some(Severity::Critical), Some(1)),
+                deb11
+            ),
+            format!("ReplaceKeepingPin({deb12:?})")
+        );
+        // A stored blocking verdict with no pin keeps the catalog-size rule.
+        let unpinned = |cataloged| Some(stored_row("vulnerable", cataloged, None, Some("high")));
+        assert_eq!(
+            decide_pinned(unpinned(Some(1)), &rescan_verdict(None, Some(1)), deb12),
+            "Replace"
+        );
+        assert_eq!(
+            decide_pinned(unpinned(Some(3)), &rescan_verdict(None, Some(1)), deb12),
+            "Refuse(ScanFailed)"
+        );
+        // Nothing stored, or a stored clean: recorded.
+        assert_eq!(
+            decide_pinned(None, &rescan_verdict(None, Some(1)), deb12),
+            "Replace"
+        );
+        assert_eq!(
+            decide_pinned(
+                Some(stored_row("clean", Some(1), Some(deb11), None)),
+                &rescan_verdict(None, Some(1)),
+                deb12
+            ),
+            "Replace"
+        );
+    }
+
     /// The recorder must be bounded and must DEGRADE, not queue: an over-cap
     /// call returns immediately with no permit (so the serve is unaffected and
     /// only the statistic is lost), and permits come back when the recordings
@@ -17145,6 +18631,7 @@ mod tests {
             content_length,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             content_encoding: content_encoding.map(str::to_string),
             commit_sha: None,
             stale_since: None,
@@ -17580,6 +19067,466 @@ mod tests {
         assert!(matches!(result, Err(ProxyScanInconclusive::NoScanner)));
     }
 
+    /// CVE-authoritative scanner that records another scan's verdict for the
+    /// same digest while it runs, as a scan on another replica does, and then
+    /// reports a finding of `finds`, or none.
+    struct OvertakenScanner {
+        pool: PgPool,
+        meanwhile: Option<(&'static str, Option<&'static str>)>,
+        finds: Option<crate::models::security::Severity>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::services::scanner_service::Scanner for OvertakenScanner {
+        fn name(&self) -> &str {
+            "overtaken-test-scanner"
+        }
+
+        fn scan_type(&self) -> &str {
+            "grype"
+        }
+
+        fn is_cve_authoritative(&self) -> bool {
+            true
+        }
+
+        async fn scan(
+            &self,
+            _artifact: &crate::models::artifact::Artifact,
+            _metadata: Option<&crate::models::artifact::ArtifactMetadata>,
+            content: &Bytes,
+        ) -> crate::error::Result<crate::services::scanner_service::ScanOutput> {
+            if let Some((verdict, severity)) = self.meanwhile {
+                store_verdict(&self.pool, &sha256_hex(content), verdict, severity).await;
+            }
+            let finding = |severity| crate::models::security::RawFinding {
+                severity,
+                title: "overtaken".to_string(),
+                description: None,
+                cve_id: Some("CVE-2026-0001".to_string()),
+                affected_component: Some("pkg".to_string()),
+                affected_version: Some("1.0".to_string()),
+                fixed_version: None,
+                source: None,
+                source_url: None,
+                finding_class: crate::models::security::FindingClass::Vulnerability,
+            };
+            Ok(crate::services::scanner_service::ScanOutput {
+                findings: self.finds.map(finding).into_iter().collect(),
+                ..Default::default()
+            })
+        }
+    }
+
+    async fn store_verdict(pool: &PgPool, digest: &str, verdict: &str, severity: Option<&str>) {
+        crate::services::proxy_scan_service::ProxyScanService::new(pool.clone())
+            .record_verdict_with_catalog(
+                digest,
+                PROXY_SCAN_TYPE,
+                verdict,
+                0,
+                0,
+                0,
+                0,
+                0,
+                severity,
+                Some("other-replica"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("store a verdict");
+    }
+
+    /// A scan does not overwrite a verdict another scan recorded for the same
+    /// bytes while it ran, unless it blocks at least as severely. Two scans
+    /// that agree both count. With no scan in between, the stored verdict is
+    /// replaced as before.
+    #[tokio::test]
+    async fn a_scan_does_not_serve_over_a_verdict_recorded_while_it_ran() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::security::Severity;
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let storage_path = fx.storage_dir.to_string_lossy().into_owned();
+        let blocks = |severity| ("vulnerable", Some(severity));
+        // (stored before the scan, recorded while it ran, this scan's finding,
+        //  conclusive, stored afterwards)
+        let cases = [
+            (
+                None,
+                Some(blocks("critical")),
+                None,
+                false,
+                blocks("critical"),
+            ),
+            (
+                Some(("clean", None)),
+                Some(blocks("critical")),
+                None,
+                false,
+                blocks("critical"),
+            ),
+            (
+                None,
+                Some(blocks("critical")),
+                Some(Severity::Low),
+                false,
+                blocks("critical"),
+            ),
+            (
+                None,
+                Some(("clean", None)),
+                Some(Severity::High),
+                true,
+                blocks("high"),
+            ),
+            (None, Some(("clean", None)), None, true, ("clean", None)),
+            (Some(blocks("critical")), None, None, true, ("clean", None)),
+        ];
+        let mut got = Vec::new();
+        for (before, meanwhile, finds, _, _) in &cases {
+            let bytes = Bytes::from(format!("overtaken-{}", Uuid::new_v4()));
+            let digest = sha256_hex(&bytes);
+            if let Some((verdict, severity)) = before {
+                store_verdict(&fx.pool, &digest, verdict, *severity).await;
+            }
+            let state = tdh::build_scan_state_with_leaf_scanners(
+                &fx,
+                &storage_path,
+                vec![std::sync::Arc::new(OvertakenScanner {
+                    pool: fx.pool.clone(),
+                    meanwhile: *meanwhile,
+                    finds: *finds,
+                })],
+            );
+            let synthetic = proxy_rescan_synthetic_artifact(
+                fx.repo_id,
+                "pkg-1.0.tar.gz",
+                &digest,
+                bytes.len() as i64,
+                None,
+            );
+            let result = proxy_scan_and_record(
+                &state,
+                fx.repo_id,
+                &digest,
+                &synthetic,
+                &bytes,
+                None,
+                &ProxyScanMode::File,
+                std::time::Duration::from_secs(30),
+            )
+            .await;
+            let stored: (String, Option<String>) = sqlx::query_as(
+                "SELECT verdict, max_severity FROM proxy_scan_results WHERE checksum_sha256 = $1",
+            )
+            .bind(&digest)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("stored verdict");
+            for table in ["proxy_scan_findings", "proxy_scan_results"] {
+                let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE checksum_sha256 = $1"
+                )))
+                .bind(&digest)
+                .execute(&fx.pool)
+                .await;
+            }
+            got.push((result.is_ok(), stored));
+        }
+        fx.teardown().await;
+
+        for (case, (conclusive, (verdict, severity))) in cases.iter().zip(&got) {
+            assert_eq!(*conclusive, case.3, "{case:?}");
+            assert_eq!((verdict.as_str(), severity.as_deref()), case.4, "{case:?}");
+        }
+    }
+
+    /// The same for a single file scanned in this process, which is how files
+    /// are scanned with the scan queue off (the default), and what the request
+    /// that waited for the scan is answered.
+    #[tokio::test]
+    async fn a_file_scan_does_not_lose_to_a_weaker_verdict_recorded_while_it_ran() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::security::Severity;
+        use crate::services::proxy_scan_service::{ProxyScanAction, ProxySeverityGate};
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let storage_path = fx.storage_dir.to_string_lossy().into_owned();
+        let clean = ("clean", None);
+        let blocks = |severity| ("vulnerable", Some(severity));
+        // (recorded while the scan ran, this scan's finding, action, answer,
+        //  stored afterwards)
+        let cases = [
+            (
+                Some(clean),
+                Some(Severity::Critical),
+                ProxyScanAction::FailClosed,
+                "403",
+                blocks("critical"),
+            ),
+            (
+                Some(clean),
+                Some(Severity::Critical),
+                ProxyScanAction::FailOpen,
+                "pending",
+                blocks("critical"),
+            ),
+            (
+                Some(blocks("low")),
+                Some(Severity::Critical),
+                ProxyScanAction::FailClosed,
+                "403",
+                blocks("critical"),
+            ),
+            (
+                Some(blocks("unread:low")),
+                Some(Severity::Critical),
+                ProxyScanAction::FailClosed,
+                "403",
+                blocks("critical"),
+            ),
+            (
+                Some(blocks("unread:high")),
+                Some(Severity::Low),
+                ProxyScanAction::FailClosed,
+                "423",
+                blocks("unread:high"),
+            ),
+            // Both scans say the same: no refusal.
+            (
+                Some(clean),
+                None,
+                ProxyScanAction::FailClosed,
+                "clean",
+                clean,
+            ),
+            // The stricter verdict stands, and this request is not served.
+            (
+                Some(blocks("critical")),
+                None,
+                ProxyScanAction::FailClosed,
+                "423",
+                blocks("critical"),
+            ),
+            (
+                Some(blocks("critical")),
+                Some(Severity::Low),
+                ProxyScanAction::FailClosed,
+                "423",
+                blocks("critical"),
+            ),
+        ];
+        let mut got = Vec::new();
+        for (meanwhile, finds, action, _, expected) in &cases {
+            let bytes = Bytes::from(format!("overtaken-file-{}", Uuid::new_v4()));
+            let digest = sha256_hex(&bytes);
+            let state = tdh::build_scan_state_with_leaf_scanners(
+                &fx,
+                &storage_path,
+                vec![std::sync::Arc::new(OvertakenScanner {
+                    pool: fx.pool.clone(),
+                    meanwhile: *meanwhile,
+                    finds: *finds,
+                })],
+            );
+            assert!(!state.config.scan_queue_enabled);
+            let synthetic = proxy_rescan_synthetic_artifact(
+                fx.repo_id,
+                "pkg-1.0.tar.gz",
+                &digest,
+                bytes.len() as i64,
+                None,
+            );
+            let answer = match gate_proxy_scan_serve(
+                &state,
+                fx.repo_id,
+                "pkg-1.0.tar.gz",
+                &digest,
+                Some("simple/pkg/pkg-1.0.tar.gz"),
+                synthetic,
+                &bytes,
+                *action,
+                ProxySeverityGate::BlockOnAny,
+                ProxyScanIdentity::NotApplicable,
+                ProxyScanMode::File,
+            )
+            .await
+            {
+                ProxyScanServeOutcome::Serve(served) => served.header_value().to_string(),
+                ProxyScanServeOutcome::Deny(resp) => resp.status().as_u16().to_string(),
+            };
+            // Under fail-open nothing waits for the scan, so give it time.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let stored = loop {
+                let stored: Option<(String, Option<String>)> = sqlx::query_as(
+                    "SELECT verdict, max_severity FROM proxy_scan_results \
+                     WHERE checksum_sha256 = $1",
+                )
+                .bind(&digest)
+                .fetch_optional(&fx.pool)
+                .await
+                .expect("stored verdict");
+                let landed = stored
+                    .as_ref()
+                    .is_some_and(|(v, s)| (v.as_str(), s.as_deref()) == *expected);
+                if landed || tokio::time::Instant::now() >= deadline {
+                    break stored;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            };
+            for table in ["proxy_scan_findings", "proxy_scan_results"] {
+                let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE checksum_sha256 = $1"
+                )))
+                .bind(&digest)
+                .execute(&fx.pool)
+                .await;
+            }
+            got.push((answer, stored));
+        }
+        fx.teardown().await;
+
+        for (case, (answer, stored)) in cases.iter().zip(&got) {
+            let stored = stored.as_ref().map(|(v, s)| (v.as_str(), s.as_deref()));
+            assert_eq!(answer, case.3, "{case:?}");
+            assert_eq!(stored, Some(case.4), "{case:?}");
+        }
+    }
+
+    /// A queued scan that lost to a stricter verdict is finished. Were the job
+    /// retried, the next attempt would find that verdict before its own scan and
+    /// replace it like any older row.
+    #[tokio::test]
+    async fn a_queued_scan_that_lost_to_a_stricter_verdict_is_done() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let storage_path = fx.storage_dir.to_string_lossy().into_owned();
+        let state = tdh::build_scan_state_with_leaf_scanners(
+            &fx,
+            &storage_path,
+            vec![std::sync::Arc::new(OvertakenScanner {
+                pool: fx.pool.clone(),
+                meanwhile: Some(("vulnerable", Some("critical"))),
+                finds: None,
+            })],
+        );
+        let bytes = Bytes::from(format!("overtaken-job-{}", Uuid::new_v4()));
+        let digest = sha256_hex(&bytes);
+        let (path, key) = (
+            "simple/pkg/pkg-1.0.tar.gz",
+            format!("overtaken-job/{digest}"),
+        );
+        state
+            .storage
+            .put(&key, bytes.clone())
+            .await
+            .expect("cached bytes");
+        sqlx::query(
+            "INSERT INTO proxy_cache_artifacts \
+                 (repository_id, path, storage_key, metadata_key, size_bytes, checksum_sha256) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(fx.repo_id)
+        .bind(path)
+        .bind(&key)
+        .bind(format!("{key}.meta"))
+        .bind(bytes.len() as i64)
+        .bind(&digest)
+        .execute(&fx.pool)
+        .await
+        .expect("cached entry");
+
+        let job = in_memory_proxy_file_job(fx.repo_id, path, &digest, bytes.len() as i64, None);
+        let result = crate::services::scan_worker::scan_proxy_file_in_process(&state, &job).await;
+        let stored: (String, Option<String>) = sqlx::query_as(
+            "SELECT verdict, max_severity FROM proxy_scan_results WHERE checksum_sha256 = $1",
+        )
+        .bind(&digest)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("stored verdict");
+        let _ = sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+            .bind(&digest)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(
+            stored,
+            ("vulnerable".to_string(), Some("critical".to_string()))
+        );
+        assert_eq!(result, Ok(()), "the job must not be retried");
+    }
+
+    /// Which of two concurrent verdicts is stored: a blocking one is replaced
+    /// only by one at least as severe, and one that does not block by any.
+    #[test]
+    fn a_concurrent_verdict_is_replaced_only_when_nothing_more_is_served() {
+        use crate::models::security::Severity;
+        let critical = |pin| stored_row("vulnerable", None, pin, Some("critical"));
+        let clean = |pin| stored_row("clean", None, pin, None);
+        let error = stored_row("error", None, None, None);
+        for (stored, new, expected) in [
+            (critical(None), None, ConcurrentVerdict::Keep),
+            (critical(None), Some(Severity::Low), ConcurrentVerdict::Keep),
+            (
+                critical(None),
+                Some(Severity::Critical),
+                ConcurrentVerdict::Agrees,
+            ),
+            (
+                critical(Some("other")),
+                Some(Severity::Critical),
+                ConcurrentVerdict::Replace,
+            ),
+            (clean(None), None, ConcurrentVerdict::Agrees),
+            // Two clean scans of the bytes under two names: no refusal.
+            (clean(Some("other")), None, ConcurrentVerdict::Replace),
+            (clean(None), Some(Severity::Low), ConcurrentVerdict::Replace),
+            (error, None, ConcurrentVerdict::Replace),
+        ] {
+            assert_eq!(
+                concurrent_verdict(stored, &rescan_verdict(new, None), None),
+                expected,
+                "{stored:?} against {new:?}"
+            );
+        }
+    }
+
+    /// The same for a scan that did not read the whole archive: its mark is part
+    /// of what is stored, and its severity counts as the one it names.
+    #[test]
+    fn a_concurrent_verdict_of_a_partly_read_archive_is_compared_by_its_severity() {
+        use crate::models::security::Severity;
+        let row = |severity| stored_row("vulnerable", None, None, Some(severity));
+        for (stored, new, unread, expected) in [
+            ("unread:low", Severity::Critical, false, "Replace"),
+            ("unread:low", Severity::Low, false, "Replace"),
+            ("unread:low", Severity::Low, true, "Agrees"),
+            // Equally severe: the scan that read everything knew more.
+            ("low", Severity::Low, true, "Keep"),
+            ("low", Severity::High, true, "Replace"),
+            ("unread:low", Severity::High, true, "Replace"),
+            ("unread:high", Severity::Low, false, "Keep"),
+            ("high", Severity::Low, true, "Keep"),
+        ] {
+            let mut verdict = rescan_verdict(Some(new), None);
+            verdict.archive_unread = unread;
+            assert_eq!(
+                format!("{:?}", concurrent_verdict(row(stored), &verdict, None)),
+                expected,
+                "{stored} against {new:?}, unread {unread}"
+            );
+        }
+    }
+
     /// Leaf scanner whose single finding names the bytes it was handed, so a
     /// finding recorded under the wrong digest is visible (#3868).
     struct ContentEchoScanner;
@@ -17974,6 +19921,12 @@ mod tests {
             "clean",
             &ProxyScanIdentity::Unestablished
         ));
+        // A file asked for as another package reuses no clean verdict at all.
+        for stored in [Some("python|pyyaml|5.3.1"), None] {
+            let misnamed = ProxyScanIdentity::Misnamed;
+            assert!(!stored_verdict_pertains(stored, "clean", &misnamed));
+            assert!(stored_verdict_pertains(stored, "vulnerable", &misnamed));
+        }
         assert!(stored_verdict_pertains(
             Some(a),
             "clean",
@@ -18270,6 +20223,7 @@ mod tests {
             (ProxyScanInconclusive::NoScanner, "NoScanner"),
             (ProxyScanInconclusive::ScanFailed, "ScanFailed"),
             (ProxyScanInconclusive::BudgetExceeded, "BudgetExceeded"),
+            (ProxyScanInconclusive::Superseded, "Superseded"),
         ] {
             let capture = LogCapture::default();
             let outcome = {
@@ -18300,6 +20254,7 @@ mod tests {
         for (why, retryable) in [
             (ProxyScanInconclusive::NoScanner, false),
             (ProxyScanInconclusive::ScanFailed, false),
+            (ProxyScanInconclusive::Superseded, false),
             (ProxyScanInconclusive::BudgetExceeded, true),
         ] {
             let ProxyScanServeOutcome::Deny(resp) = scan_inline_serve_decision(
@@ -18438,6 +20393,80 @@ mod tests {
             high
         ));
         assert!(stored_verdict_blocks_under_gate(None, high));
+    }
+
+    /// A finding in a partly read archive, decided live, from the stored row
+    /// and from a queue worker's row: the same answer each time, by the
+    /// threshold of the repository that asks.
+    #[test]
+    fn unread_archive_finding_is_decided_by_the_askers_threshold() {
+        use crate::models::security::Severity;
+        use crate::services::proxy_scan_service::{
+            ProxyScanRow, ProxySeverityGate, SeverityDecision,
+        };
+        for (found, gate, wanted) in [
+            (
+                Severity::Low,
+                ProxySeverityGate::Threshold(Severity::High),
+                SeverityDecision::Inconclusive,
+            ),
+            (
+                Severity::High,
+                ProxySeverityGate::Threshold(Severity::High),
+                SeverityDecision::Blocks,
+            ),
+            (
+                Severity::Low,
+                ProxySeverityGate::BlockOnAny,
+                SeverityDecision::Blocks,
+            ),
+            (
+                Severity::Low,
+                ProxySeverityGate::RecordOnly,
+                SeverityDecision::Serves,
+            ),
+        ] {
+            let mut verdict = rescan_verdict(Some(found), Some(1));
+            verdict.archive_unread = true;
+            let row = ProxyScanRow {
+                checksum_sha256: "deadbeef".to_string(),
+                scan_type: "grype".to_string(),
+                verdict: verdict.verdict_token().to_string(),
+                findings_count: verdict.findings_count,
+                critical_count: verdict.critical_count,
+                high_count: verdict.high_count,
+                medium_count: verdict.medium_count,
+                low_count: verdict.low_count,
+                max_severity: verdict.stored_severity(),
+                scanner_version: verdict.scanner_version.clone(),
+                scanned_at: Utc::now(),
+            };
+            assert_eq!(stored_verdict_decision(Some(&row), gate), wanted);
+
+            let from_worker = verdict_from_stored_row(&row).expect("a graded row converts");
+            assert_eq!(
+                (from_worker.max_severity, from_worker.archive_unread),
+                (Some(found), true)
+            );
+            for verdict in [verdict, from_worker] {
+                let status = match scan_inline_serve_decision(
+                    Ok(verdict),
+                    gate,
+                    Uuid::new_v4(),
+                    "pkg-1.0.tgz",
+                    "deadbeef",
+                ) {
+                    ProxyScanServeOutcome::Deny(resp) => resp.status(),
+                    ProxyScanServeOutcome::Serve(_) => StatusCode::OK,
+                };
+                let expected = match wanted {
+                    SeverityDecision::Blocks => StatusCode::FORBIDDEN,
+                    SeverityDecision::Inconclusive => StatusCode::LOCKED,
+                    SeverityDecision::Serves => StatusCode::OK,
+                };
+                assert_eq!(status, expected, "{found:?} under {gate:?}");
+            }
+        }
     }
 
     // ── Curation fails closed on an unreadable policy ────────────────
@@ -19241,6 +21270,22 @@ mod tests {
     }
 
     #[test]
+    fn upstream_candidates_end_at_a_held_member_and_include_it() {
+        use MemberCacheClass::*;
+        // A held member is the last candidate: its own Pass-2 answer
+        // surfaces the hold, and nothing below it is ever asked.
+        let classes = [
+            NeedsUpstream,
+            DefiniteMiss,
+            Held,
+            NeedsUpstream,
+            DefiniteHit,
+        ];
+        assert_eq!(upstream_candidate_indices(&classes), vec![0, 2]);
+        assert_eq!(upstream_candidate_indices(&[Held, DefiniteHit]), vec![0]);
+    }
+
+    #[test]
     fn upstream_candidates_empty_when_all_definite_miss() {
         use MemberCacheClass::*;
         let classes = [DefiniteMiss, DefiniteMiss];
@@ -19776,6 +21821,250 @@ mod tests {
             0,
             "neither the open member nor the lower one is dialled"
         );
+    }
+
+    /// One default (non-strict) walk over `[held, low]` for
+    /// [`held_cache_entry_is_terminal_behind_an_open_breaker_formal`]: `held`
+    /// is a Remote whose fresh cache entry is inside a hold, `low` holds the
+    /// same coordinate. `hang` makes `held`'s Pass-2 fetch answer an hour
+    /// late, far past the download deadline.
+    /// Returns the outcome and how many times `low` was probed.
+    async fn held_then_low_walk(
+        members: &[Repository],
+        breaker: &MemberBreaker,
+        hang: bool,
+    ) -> (Option<MemberResolveOutcome<String, String>>, usize) {
+        let low_probes = std::sync::atomic::AtomicUsize::new(0);
+        let low_probes = &low_probes;
+        let out = resolve_members_two_phase::<String, String, _, _, _, _>(
+            members,
+            |m| async move {
+                if m.key == "held" {
+                    // `streaming_cached_artifact_by_path` on a fresh entry
+                    // inside its hold: `check_quarantine_until` answers 409.
+                    classify_cache_probe::<String, String>(Err(crate::error::AppError::Conflict(
+                        "held".into(),
+                    )))
+                } else {
+                    low_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (
+                        MemberCacheClass::DefiniteHit,
+                        Some(MemberResolveOutcome::Hit(m.key.clone())),
+                    )
+                }
+            },
+            // Pass 2 re-detects the hold, as `fetch_artifact_streaming` does.
+            |m| {
+                let key = m.key.clone();
+                async move {
+                    if hang {
+                        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                    }
+                    MemberResolveOutcome::Quarantine(key)
+                }
+            },
+            MemberWalk {
+                breaker: Some(breaker),
+                ..fallback_5810(VirtualMemberFallback::Available)
+            },
+        )
+        .await;
+        (out, low_probes.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Formal model `formal/ArtifactKeeper/Proxy/MemberWalk.lean`,
+    /// `held_remote_entry_is_terminal_with_breaker_open`: a Remote member whose
+    /// cache holds the artifact under a quarantine hold probes as `Conflict`,
+    /// which is terminal for the walk. The hold surfaces whether the member's
+    /// download breaker is closed or open and however long its (local)
+    /// answer takes: the held member is asked without its breaker or the
+    /// deadline, and its refusal leaves an open breaker open. In no case is
+    /// the lower member's copy served, or the lower member even probed.
+    #[tokio::test(start_paused = true)]
+    async fn held_cache_entry_is_terminal_behind_an_open_breaker_formal() {
+        let members = members_5810(&["held", "low"]);
+
+        let open = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+        open.record(members[0].id, &members[0].key, true);
+        let (out, open_probes) = held_then_low_walk(&members, &open, false).await;
+        assert!(
+            matches!(out, Some(MemberResolveOutcome::Quarantine(ref k)) if k == "held"),
+            "breaker open: the hold surfaces, not unavailable or the lower member's \
+             copy, got {out:?}"
+        );
+        assert!(
+            open.admit(members[0].id).is_none(),
+            "the held member's refusal neither took a probe slot nor closed its breaker"
+        );
+
+        let closed = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+        let (out, late_probes) = held_then_low_walk(&members, &closed, true).await;
+        assert!(
+            matches!(out, Some(MemberResolveOutcome::Quarantine(ref k)) if k == "held"),
+            "past the deadline: the hold surfaces, not unavailable or the lower \
+             member's copy, got {out:?}"
+        );
+
+        let closed = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+        let (out, closed_probes) = held_then_low_walk(&members, &closed, false).await;
+        assert!(
+            matches!(out, Some(MemberResolveOutcome::Quarantine(ref k)) if k == "held"),
+            "breaker closed: the hold surfaces, got {out:?}"
+        );
+
+        assert_eq!(
+            (open_probes, late_probes, closed_probes),
+            (0, 0, 0),
+            "a member below a hold is never probed"
+        );
+    }
+
+    /// The held member's Pass-1 probe as the streaming resolver classifies
+    /// it ([`classify_streaming_cache_probe`]): with the member's breaker
+    /// open, the walk answers the member's 409, not a lower member's copy,
+    /// and the lower member is never probed.
+    #[tokio::test(start_paused = true)]
+    async fn streaming_held_cache_entry_is_terminal_behind_an_open_breaker() {
+        let members = members_5810(&["held", "low"]);
+        let open = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+        open.record(members[0].id, &members[0].key, true);
+        let low_probes = std::sync::atomic::AtomicUsize::new(0);
+        let low_probes = &low_probes;
+        let out = resolve_members_two_phase::<Response, Response, _, _, _, _>(
+            &members,
+            |m| async move {
+                if m.key == "held" {
+                    classify_streaming_cache_probe(
+                        Err(crate::error::AppError::Conflict("held".into())),
+                        "application/octet-stream",
+                        None,
+                    )
+                } else {
+                    low_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (
+                        MemberCacheClass::DefiniteHit,
+                        Some(MemberResolveOutcome::Hit(
+                            (StatusCode::OK, "low").into_response(),
+                        )),
+                    )
+                }
+            },
+            |_| async {
+                MemberResolveOutcome::Quarantine((StatusCode::CONFLICT, "held").into_response())
+            },
+            MemberWalk {
+                breaker: Some(&open),
+                ..fallback_5810(VirtualMemberFallback::Available)
+            },
+        )
+        .await;
+        let status = match &out {
+            Some(MemberResolveOutcome::Quarantine(r)) => Some(r.status()),
+            _ => None,
+        };
+        assert_eq!(
+            (status, low_probes.load(std::sync::atomic::Ordering::SeqCst)),
+            (Some(StatusCode::CONFLICT), 0),
+            "the held member's 409, the lower member never probed"
+        );
+    }
+
+    /// Strict member fallback with a held member behind an open breaker: the
+    /// hold answers (409), not `Unavailable` (503).
+    #[tokio::test(start_paused = true)]
+    async fn strict_walk_answers_a_held_member_behind_an_open_breaker() {
+        let members = members_5810(&["held", "low"]);
+        let open = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+        open.record(members[0].id, &members[0].key, true);
+        let out = resolve_members_two_phase::<String, String, _, _, _, _>(
+            &members,
+            |m| async move {
+                if m.key == "held" {
+                    classify_cache_probe::<String, String>(Err(crate::error::AppError::Conflict(
+                        "held".into(),
+                    )))
+                } else {
+                    (
+                        MemberCacheClass::DefiniteHit,
+                        Some(MemberResolveOutcome::Hit(m.key.clone())),
+                    )
+                }
+            },
+            |m| {
+                let key = m.key.clone();
+                async move { MemberResolveOutcome::Quarantine(key) }
+            },
+            MemberWalk {
+                breaker: Some(&open),
+                ..fallback_5810(VirtualMemberFallback::Strict)
+            },
+        )
+        .await;
+        assert!(
+            matches!(out, Some(MemberResolveOutcome::Quarantine(ref k)) if k == "held"),
+            "strict: the hold answers, got {out:?}"
+        );
+    }
+
+    /// A held member ranked below a member that needs its upstream: the
+    /// upper member's miss (or outage) passes to the held member, whose hold
+    /// answers with its breaker open; the member below the hold is never
+    /// probed.
+    #[tokio::test(start_paused = true)]
+    async fn held_member_behind_a_needs_upstream_member_is_terminal() {
+        for upper_down in [false, true] {
+            let members = members_5810(&["upper", "held", "low"]);
+            let open = MemberBreaker::new(1, std::time::Duration::from_secs(30));
+            open.record(members[1].id, &members[1].key, true);
+            let low_probes = std::sync::atomic::AtomicUsize::new(0);
+            let low_probes = &low_probes;
+            let out = resolve_members_two_phase::<String, String, _, _, _, _>(
+                &members,
+                |m| async move {
+                    match m.key.as_str() {
+                        "upper" => (MemberCacheClass::NeedsUpstream, None),
+                        "held" => classify_cache_probe::<String, String>(Err(
+                            crate::error::AppError::Conflict("held".into()),
+                        )),
+                        _ => {
+                            low_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            (
+                                MemberCacheClass::DefiniteHit,
+                                Some(MemberResolveOutcome::Hit(m.key.clone())),
+                            )
+                        }
+                    }
+                },
+                |m| {
+                    let key = m.key.clone();
+                    async move {
+                        if key == "upper" {
+                            if upper_down {
+                                MemberResolveOutcome::Unavailable
+                            } else {
+                                MemberResolveOutcome::Miss
+                            }
+                        } else {
+                            MemberResolveOutcome::Quarantine(key)
+                        }
+                    }
+                },
+                MemberWalk {
+                    breaker: Some(&open),
+                    ..fallback_5810(VirtualMemberFallback::Available)
+                },
+            )
+            .await;
+            assert!(
+                matches!(out, Some(MemberResolveOutcome::Quarantine(ref k)) if k == "held"),
+                "upper unavailable {upper_down}: the hold answers, got {out:?}"
+            );
+            assert_eq!(
+                low_probes.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the member below the hold is never probed"
+            );
+        }
     }
 
     /// #5810: the stored `virtual_member_fallback` values. Only `strict`
@@ -20354,14 +22643,15 @@ mod tests {
         assert!(hit.is_none());
 
         // A quarantine block (#1770) from a *cached* held entry must NOT be
-        // dropped: it is re-resolved in Pass 2 (which surfaces the 409/403),
-        // so it classifies NeedsUpstream, not DefiniteMiss.
+        // dropped: it is terminal for the walk and re-resolved in Pass 2
+        // (which surfaces the 409/403), so it classifies Held, not
+        // DefiniteMiss or NeedsUpstream.
         let (class, _) =
             classify_cache_probe::<i32, String>(Err(AppError::Conflict("held".into())));
-        assert_eq!(class, MemberCacheClass::NeedsUpstream);
+        assert_eq!(class, MemberCacheClass::Held);
         let (class, _) =
             classify_cache_probe::<i32, String>(Err(AppError::Authorization("rejected".into())));
-        assert_eq!(class, MemberCacheClass::NeedsUpstream);
+        assert_eq!(class, MemberCacheClass::Held);
     }
 
     #[test]
@@ -20402,13 +22692,13 @@ mod tests {
         assert_eq!(class, MemberCacheClass::DefiniteMiss);
         assert!(resp.is_none());
 
-        // A quarantine block (#1770) re-resolves in Pass 2 → NeedsUpstream.
+        // A quarantine block (#1770) is terminal and re-resolves in Pass 2.
         let (class, _) = classify_streaming_cache_probe(
             Err(AppError::Conflict("held".into())),
             "text/xml",
             None,
         );
-        assert_eq!(class, MemberCacheClass::NeedsUpstream);
+        assert_eq!(class, MemberCacheClass::Held);
     }
 
     #[test]
@@ -20623,6 +22913,7 @@ mod tests {
             content_length: Some(0),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         }
     }
@@ -21417,8 +23708,7 @@ mod tests {
         );
         let stats: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM proxy_download_statistics d \
-             JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-             WHERE a.repository_id = $1 AND a.path = $2",
+             WHERE d.repository_id = $1 AND d.path = $2",
         )
         .bind(repo_id)
         .bind(path)
@@ -24100,6 +26390,7 @@ mod tests {
                 plugins_enabled: true,
                 terraform_default_repo: None,
                 plugins_require_signed: true,
+                plugins_require_signed_manifest: false,
                 plugins_trusted_pubkey: None,
                 conda_attestation_require_verified: true,
                 conda_attestation_issuers: Vec::new(),
@@ -24157,7 +26448,10 @@ mod tests {
                 upload_max_in_flight_per_principal: 64,
                 rate_limit_enabled: true,
                 rate_limit_auth_per_window: 120,
+                rate_limit_sso_per_window: 120,
                 rate_limit_api_per_window: 5000,
+                rate_limit_registry_per_window: 100000,
+                rate_limit_registry_per_ip_per_window: 50000,
                 rate_limit_search_per_window: 300,
                 rate_limit_presign_per_window: 30,
 
@@ -24192,6 +26486,7 @@ mod tests {
                 presigned_downloads_enabled: false,
                 presigned_download_expiry_secs: 300,
                 download_verify_checksums: true,
+                oci_presign_repair_check_interval_secs: 24 * 60 * 60,
                 storage_scrub_interval_secs: 0,
                 storage_scrub_max_objects: 500,
                 storage_scrub_max_bytes: 2 << 30,
@@ -24369,6 +26664,54 @@ mod tests {
         }
     }
 
+    // ── insert_artifact: the upload hold commits with the row ───────────
+
+    /// GHSA-7jgx-44vm-93pr: the helper-based hosted publishes (helm, hex,
+    /// cran, ansible, puppet, rubygems, rpm, huggingface) insert through
+    /// `insert_artifact`. Its row is held when it becomes visible, and a hold
+    /// that cannot be written fails the insert and leaves no row.
+    #[tokio::test]
+    async fn insert_artifact_commits_the_row_with_its_hold() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, _, dir) = tdh::create_repo(&pool, "local", "helm").await;
+        tdh::enable_proxy_quarantine(&pool, repo_id, 60).await;
+        let row = |path: &'static str| NewArtifact {
+            repository_id: repo_id,
+            path,
+            name: "chart",
+            version: "1.0.0",
+            size_bytes: 7,
+            checksum_sha256: "deadbeef",
+            content_type: "application/gzip",
+            storage_key: path,
+            uploaded_by: user_id,
+        };
+
+        let held = insert_artifact(&pool, row("chart-1.0.0.tgz")).await.is_ok();
+        let held_row = tdh::live_hold_at(&pool, repo_id, "chart-1.0.0.tgz").await;
+
+        tdh::fail_upload_hold_writes(&pool, repo_id).await;
+        let failed = insert_artifact(&pool, row("chart-2.0.0.tgz")).await;
+        tdh::restore_upload_hold_writes(&pool, repo_id).await;
+        let failed_row = tdh::live_hold_at(&pool, repo_id, "chart-2.0.0.tgz").await;
+
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(held, "control: the insert succeeds");
+        let (_, status, until) = held_row.expect("control: the row is stored");
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert!(tdh::is_fresh_hour_hold(until), "fresh hold, got {until:?}");
+        assert!(
+            failed.is_err(),
+            "an insert whose hold could not be written must fail"
+        );
+        assert!(failed_row.is_none(), "no row may commit without its hold");
+    }
+
     // ── insert_artifact + find_artifact_by_name_lowercase ───────────────
 
     #[tokio::test]
@@ -24397,7 +26740,7 @@ mod tests {
         .expect("insert");
 
         // Case-insensitive lookup.
-        let hit = find_artifact_by_name_lowercase(&pool, repo_id, "foobar")
+        let hit = find_artifact_by_name_lowercase(&pool, repo_id, "foobar", HeldRows::LeftOut)
             .await
             .expect("find")
             .expect("some");
@@ -24416,7 +26759,7 @@ mod tests {
         );
 
         // Miss returns None.
-        let miss = find_artifact_by_name_lowercase(&pool, repo_id, "nope")
+        let miss = find_artifact_by_name_lowercase(&pool, repo_id, "nope", HeldRows::LeftOut)
             .await
             .expect("ok");
         assert!(miss.is_none());
@@ -24495,7 +26838,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
-        let list = list_artifacts_by_name_lowercase(&pool, repo_id, "gem")
+        let list = list_artifacts_by_name_lowercase(&pool, repo_id, "gem", HeldRows::LeftOut)
             .await
             .expect("list");
         assert_eq!(list.len(), 3);
@@ -24513,7 +26856,7 @@ mod tests {
         let user_id = db_helpers::create_user(&pool).await;
         let (repo_id, _, _) = db_helpers::create_repo(&pool, "local", "hex").await;
 
-        let list = list_artifacts_by_name_lowercase(&pool, repo_id, "nothing")
+        let list = list_artifacts_by_name_lowercase(&pool, repo_id, "nothing", HeldRows::LeftOut)
             .await
             .expect("list");
         assert!(list.is_empty());
@@ -24732,8 +27075,10 @@ mod tests {
 
         let result = ensure_unique_artifact_path(
             &pool,
+            crate::models::repository::RepositoryFormat::Puppet,
             repo_id,
             "module/1.0.0/module-1.0.0.tar.gz",
+            "x",
             "Module version already exists",
         )
         .await;
@@ -24769,8 +27114,10 @@ mod tests {
 
         let err = ensure_unique_artifact_path(
             &pool,
+            crate::models::repository::RepositoryFormat::Ansible,
             repo_id,
             "coll/1.0.0/coll.tar.gz",
+            "x",
             "Collection version already exists",
         )
         .await
@@ -24778,6 +27125,72 @@ mod tests {
         assert_eq!(err.status(), StatusCode::CONFLICT);
 
         db_helpers::cleanup(&pool, repo_id, user_id).await;
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: a trashed release at the path is purged for a
+    /// re-upload of its own bytes only; other bytes are a 409 that keeps the
+    /// tombstone restorable.
+    #[tokio::test]
+    async fn ensure_unique_artifact_path_keeps_trashed_release_immutable() {
+        let Some(pool) = db_helpers::try_pool().await else {
+            return;
+        };
+        let user_id = db_helpers::create_user(&pool).await;
+        let (repo_id, _, _) = db_helpers::create_repo(&pool, "local", "hex").await;
+        let path = "pkg/1.0.0/pkg-1.0.0.tar";
+        insert_artifact(
+            &pool,
+            NewArtifact {
+                repository_id: repo_id,
+                path,
+                name: "pkg",
+                version: "1.0.0",
+                size_bytes: 1,
+                checksum_sha256: &"a".repeat(64),
+                content_type: "application/octet-stream",
+                storage_key: "hex/pkg/1.0.0/pkg-1.0.0.tar",
+                uploaded_by: user_id,
+            },
+        )
+        .await
+        .expect("insert");
+        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("trash");
+        let db = &pool;
+        let ensure = |checksum: String| async move {
+            ensure_unique_artifact_path(
+                db,
+                crate::models::repository::RepositoryFormat::Hex,
+                repo_id,
+                path,
+                &checksum,
+                "exists",
+            )
+            .await
+        };
+        let tombstones = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND is_deleted",
+            )
+            .bind(repo_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+        };
+
+        let swapped = ensure("b".repeat(64)).await.map_err(|r| r.status());
+        let kept = tombstones().await;
+        let same = ensure("A".repeat(64)).await.map_err(|r| r.status());
+        let purged = tombstones().await;
+        db_helpers::cleanup(&pool, repo_id, user_id).await;
+
+        assert_eq!(swapped, Err(StatusCode::CONFLICT));
+        assert_eq!(kept, 1, "a refused swap keeps the tombstone");
+        assert_eq!(same, Ok(()), "the trashed bytes may come back");
+        assert_eq!(purged, 0, "an accepted republish purges the tombstone");
     }
 
     // ── put_artifact_bytes + serve_local_artifact roundtrip ─────────────
@@ -25538,6 +27951,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, "application/octet-stream")
@@ -25562,6 +27976,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response =
@@ -25588,6 +28003,7 @@ mod tests {
             content_length: Some(12345),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, "application/octet-stream").unwrap();
@@ -25615,6 +28031,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, "application/octet-stream").unwrap();
@@ -25636,10 +28053,66 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, "application/octet-stream").unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    fn result_with_last_modified(last_modified: Option<&str>) -> StreamingFetchResult {
+        StreamingFetchResult {
+            commit_sha: None,
+            content_encoding: None,
+            body: empty_body(),
+            content_type: None,
+            content_length: None,
+            artifact_id: None,
+            etag: None,
+            last_modified: last_modified.map(String::from),
+            stale_since: None,
+        }
+    }
+
+    /// The upstream's modification date reaches the client verbatim, next to
+    /// the `ETag`: a client that versions a file by it (a database refresher,
+    /// a cache validator) otherwise sees a file without a version.
+    #[test]
+    fn test_build_streaming_response_forwards_upstream_last_modified() {
+        let date = "Tue, 01 Dec 2026 06:48:08 GMT";
+        let response = build_streaming_response(
+            result_with_last_modified(Some(date)),
+            "application/octet-stream",
+        )
+        .unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get("last-modified")
+                .and_then(|v| v.to_str().ok()),
+            Some(date)
+        );
+    }
+
+    #[test]
+    fn test_build_streaming_response_omits_last_modified_when_upstream_has_none() {
+        let response =
+            build_streaming_response(result_with_last_modified(None), "application/octet-stream")
+                .unwrap();
+        assert!(response.headers().get("last-modified").is_none());
+    }
+
+    /// A stored value that is no valid header value must not fail the download.
+    #[test]
+    fn test_build_streaming_response_drops_last_modified_that_is_no_header_value() {
+        let response = build_streaming_response(
+            result_with_last_modified(Some("Tue, 01 Dec 2026\r\nX-Injected: 1")),
+            "application/octet-stream",
+        )
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get("last-modified").is_none());
+        assert!(response.headers().get("x-injected").is_none());
     }
 
     #[test]
@@ -25656,6 +28129,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = build_streaming_response(result, weird).unwrap();
@@ -25681,6 +28155,7 @@ mod tests {
             content_length: Some(1234),
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = stream_fetch_result(result, "application/octet-stream", Some("pkg.whl"))
@@ -25713,6 +28188,7 @@ mod tests {
             content_length: None,
             artifact_id: None,
             etag: None,
+            last_modified: None,
             stale_since: None,
         };
         let response = stream_fetch_result(result, "application/octet-stream", None)
@@ -26460,8 +28936,7 @@ mod tests {
             // The Virtual streaming resolver's presign moved into this helper
             // (#2069 two-phase refactor); it is where the no-prefix handle is used.
             "async fn try_member_cache_redirect(",
-            // `local_fetch_or_redirect`'s body (#6416).
-            "async fn local_fetch_or_redirect_with(",
+            "pub async fn local_fetch_or_redirect(",
         ] {
             let fn_start = src
                 .find(fn_name)
@@ -27222,7 +29697,7 @@ mod tests {
     /// inside the #2069 two-phase resolver) must apply the same hold gate as
     /// `proxy_fetch_or_redirect`. A held member entry on a redirect-capable
     /// backend must surface as 409 — routed through the resolver's quarantine
-    /// channel (Pass-1 `NeedsUpstream` -> Pass-2 re-detect, no upstream
+    /// channel (Pass-1 `Held` -> Pass-2 re-detect, no upstream
     /// contact) — never a 302 to the cached object, and must not sign.
     ///
     /// DB-gated like the sibling #1555 redirect test: skips without a live
@@ -27750,7 +30225,21 @@ mod tests {
     /// would let through; the same row is served when nothing scans.
     #[tokio::test]
     async fn test_walk_defers_proxy_cache_rows_while_scanning_6416() {
+        use crate::api::handlers::proxy_scan_archive::{ArchiveIdentity, ArchiveKind};
         use crate::api::handlers::test_db_helpers as tdh;
+
+        struct UngradedFile;
+        impl ArchiveKind for UngradedFile {
+            const LABEL: &'static str = "test file";
+            const CONTENT_TYPE: &'static str = "application/zip";
+            fn requested(&self) -> String {
+                "foo".to_string()
+            }
+            fn identity(&self, _: &str, _: &Bytes) -> ArchiveIdentity {
+                ArchiveIdentity::ContentGraded
+            }
+        }
+
         for defer in [false, true] {
             let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
                 return;
@@ -27785,16 +30274,32 @@ mod tests {
                 fx.user_id,
             )
             .await;
-            let result = super::local_fetch_or_redirect_by_suffix_for_walk(
-                &fx.pool,
-                &state,
-                fx.repo_id,
-                &repo_info.storage_location(),
-                "foo-1.0-py3-none-any.whl",
-                &Default::default(),
-                defer,
-            )
-            .await;
+            let file = "foo-1.0-py3-none-any.whl";
+            let result = if defer {
+                super::gated_member_row(
+                    &state,
+                    &repo_info,
+                    artifact_path,
+                    file,
+                    (
+                        crate::services::proxy_scan_service::ProxyScanAction::FailOpen,
+                        crate::services::proxy_scan_service::ProxySeverityGate::BlockOnAny,
+                    ),
+                    UngradedFile,
+                    &Default::default(),
+                )
+                .await
+            } else {
+                super::local_fetch_or_redirect_by_suffix(
+                    &fx.pool,
+                    &state,
+                    fx.repo_id,
+                    &repo_info.storage_location(),
+                    file,
+                    &Default::default(),
+                )
+                .await
+            };
             fx.teardown().await;
             let resp = match result {
                 Ok(resp) | Err(resp) => resp,
@@ -27812,14 +30317,78 @@ mod tests {
         }
     }
 
+    /// A scanning member's own row whose object is missing is read again under the
+    /// lease, and still missing is the retryable 507.
+    #[tokio::test]
+    async fn test_gated_member_row_with_a_missing_object_is_retryable() {
+        use crate::api::handlers::proxy_scan_archive::{ArchiveIdentity, ArchiveKind};
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        struct AnyFile;
+        impl ArchiveKind for AnyFile {
+            const LABEL: &'static str = "test file";
+            const CONTENT_TYPE: &'static str = "application/zip";
+            fn requested(&self) -> String {
+                "foo".to_string()
+            }
+            fn identity(&self, _: &str, _: &Bytes) -> ArchiveIdentity {
+                ArchiveIdentity::ContentGraded
+            }
+        }
+
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let state = fx.state.clone();
+        let mut repo_info = fx.repo_info("remote", Some("https://upstream.example.test"));
+        // Only a format that is scanned on proxy has a policy for its rows.
+        repo_info.format = "pypi".to_string();
+        let path = "foo/1.0/foo-1.0-py3-none-any.whl";
+        tdh::seed_artifact(
+            &state,
+            &fx.pool,
+            &repo_info,
+            "rows/missing",
+            path,
+            "foo",
+            "1.0",
+            "application/zip",
+            Bytes::from_static(b"stored-body"),
+            fx.user_id,
+        )
+        .await;
+        let storage = state
+            .storage_for_repo_or_500(&repo_info.storage_location())
+            .expect("storage");
+        storage.delete("rows/missing").await.expect("delete");
+        let result = super::gated_member_row(
+            &state,
+            &repo_info,
+            path,
+            "foo-1.0-py3-none-any.whl",
+            (
+                crate::services::proxy_scan_service::ProxyScanAction::FailOpen,
+                crate::services::proxy_scan_service::ProxySeverityGate::BlockOnAny,
+            ),
+            AnyFile,
+            &Default::default(),
+        )
+        .await;
+        fx.teardown().await;
+        let status = match result {
+            Ok(resp) | Err(resp) => resp.status(),
+        };
+        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    }
+
     /// #6433: a format route that resolved an `artifacts` row itself serves a
     /// proxy-cache row only through `vouched_row` (the #6416 sidecar gate): a
     /// fresh entry recording the row's size is served, a held one answers the
     /// hold's 409 (terminal for a virtual walk), and a stale entry, a missing
-    /// sidecar or a refill of another size is treated as no row, so the
+    /// sidecar or a refill with other bytes is treated as no row, so the
     /// Remote's proxy path resolves it. The streaming local fetches and the
     /// filename lookup the format routes share take the same gate, with the
-    /// row's size, so a refill of another size is a miss there too.
+    /// row's size, so a refill is a miss there too.
     #[tokio::test]
     async fn test_vouched_row_takes_the_sidecar_gate_6433() {
         use crate::api::handlers::test_db_helpers::{CacheRowRig, CacheRowSidecar as S};
@@ -27833,9 +30402,17 @@ mod tests {
         assert!(matches!(hosted, Ok(Some(_))), "a hosted key is not gated");
 
         let mut outcomes = Vec::new();
-        for (i, case) in [S::Fresh, S::Held, S::Stale, S::Missing, S::OtherSize]
-            .into_iter()
-            .enumerate()
+        for (i, case) in [
+            S::Fresh,
+            S::Held,
+            S::Stale,
+            S::Missing,
+            S::OtherSize,
+            S::OtherBytes,
+            S::ChangedBody,
+        ]
+        .into_iter()
+        .enumerate()
         {
             let file = format!("row{i}-1.0.tar.gz");
             let path = format!("simple/row{i}/{file}");
@@ -27873,7 +30450,10 @@ mod tests {
                 S::Fresh => (Ok(true), Ok(()), Ok(true)),
                 S::Held => (Err(held), Err((held, true)), Err(held)),
                 S::Stale | S::Missing => (Ok(false), declined, Ok(false)),
-                S::OtherSize => (Ok(false), declined, Ok(false)),
+                S::OtherSize | S::OtherBytes => (Ok(false), declined, Ok(false)),
+                // The sidecar and the row agree, so the row is served, and the
+                // bytes are refused when they are read.
+                S::ChangedBody => (Ok(true), Err((StatusCode::BAD_GATEWAY, true)), Ok(true)),
             };
             assert_eq!((vouched, fetched, found), want, "{case:?}");
         }
@@ -29347,6 +31927,75 @@ mod tests {
             members[0].repo_type,
             RepositoryType::Local,
             "the returned member is the content-owning leaf"
+        );
+    }
+
+    /// A nested virtual's scan-on-proxy policy holds when its Remote member
+    /// is reached through the virtual that contains it, on the batched and
+    /// the per-member read alike; a virtual elsewhere in the graph does not
+    /// leak its policy in.
+    #[tokio::test]
+    async fn nested_virtual_scan_policy_applies_through_the_root() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::proxy_scan_service::ProxyScanAction;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let user_id = db_helpers::create_user(&pool).await;
+        let (root_id, _rk, rd) = db_helpers::create_repo(&pool, "virtual", "maven").await;
+        let (mid_id, _mk, md) = db_helpers::create_repo(&pool, "virtual", "maven").await;
+        let (unrelated_id, _uk, ud) = db_helpers::create_repo(&pool, "virtual", "maven").await;
+        db_helpers::link_member(&pool, root_id, mid_id, 1).await;
+        let up = "http://upstream.example.test";
+        let (nested_leaf, _, ld) = tdh::attach_remote_member(&pool, mid_id, "maven", up, 1).await;
+        let (direct_leaf, _, dd) = tdh::attach_remote_member(&pool, root_id, "maven", up, 2).await;
+        // The unrelated virtual also contains the direct leaf and is
+        // fail-closed, but it is not on any path from the root.
+        db_helpers::link_member(&pool, unrelated_id, direct_leaf, 1).await;
+        tdh::enable_proxy_scan(&pool, unrelated_id, "fail_closed").await;
+
+        let members = fetch_virtual_members(&pool, root_id).await.expect("root");
+        let read = |label: &'static str| {
+            let (pool, members) = (pool.clone(), members.clone());
+            async move {
+                let batched = virtual_member_scan_policies(&pool, root_id, &members)
+                    .await
+                    .unwrap_or_else(|_| panic!("{label}: batched"));
+                let mut out = Vec::new();
+                for (member, got) in members.iter().zip(batched) {
+                    let single = effective_virtual_scan_policy(&pool, root_id, member.id)
+                        .await
+                        .unwrap_or_else(|_| panic!("{label}: single"));
+                    assert_eq!(got, single, "{label}: batched and per-member agree");
+                    out.push((member.id, got.map(|p| p.0)));
+                }
+                out
+            }
+        };
+        let before = read("no policy").await;
+        tdh::enable_proxy_scan(&pool, mid_id, "fail_closed").await;
+        let after = read("nested fail-closed").await;
+
+        cleanup_member_graph(
+            &pool,
+            &[root_id, mid_id, unrelated_id, nested_leaf, direct_leaf],
+            user_id,
+            &[rd, md, ud, ld, dd],
+        )
+        .await;
+
+        assert_eq!(
+            before,
+            vec![(nested_leaf, None), (direct_leaf, None)],
+            "nothing on either member's chain scans"
+        );
+        assert_eq!(
+            after,
+            vec![
+                (nested_leaf, Some(ProxyScanAction::FailClosed)),
+                (direct_leaf, None)
+            ],
+            "the nested virtual's policy reaches its own member only"
         );
     }
 
@@ -30965,6 +33614,57 @@ mod tests {
         curation_cleanup(&pool, repo_id, user_id).await;
     }
 
+    /// GHSA-mgvw-7cm5-2jcr: through the seam every format handler calls, a
+    /// version-bounded rule on an npm repository is decided by SemVer
+    /// precedence, both for a caller that carries the repository row and for
+    /// the by-id lookup (Cargo, OCI) that does not know the format.
+    #[tokio::test]
+    async fn test_enforce_curation_orders_npm_versions_by_semver() {
+        let Some(pool) = db_helpers::try_pool().await else {
+            return;
+        };
+        let (user_id, repo_id, key) = seed_curated_repo(&pool, "remote", true, None).await;
+        sqlx::query(
+            "INSERT INTO curation_rules (staging_repo_id, package_pattern, version_constraint, \
+             architecture, action, priority, reason, created_by) \
+             VALUES ($1, 'bounded-pkg', '< 2.0.0', '*', 'block', 100, 'version bound', $2)",
+        )
+        .bind(repo_id)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("insert version-bounded block rule");
+        let repo = repo_info_for(repo_id, &key, "remote", true);
+
+        let mut wrong = Vec::new();
+        for (version, blocked) in [
+            ("2.0.0-rc.1", true),
+            ("1.9.9", true),
+            ("2.0.0", false),
+            ("2.0.0+build.1", false),
+        ] {
+            let via_repo = enforce_curation(&pool, &repo, "bounded-pkg", Some(version)).await;
+            let via_lookup = enforce_curation_lookup(
+                &pool,
+                repo_id,
+                &key,
+                "remote",
+                "bounded-pkg",
+                Some(version),
+            )
+            .await;
+            if via_repo.is_err() != blocked || via_lookup.is_err() != blocked {
+                wrong.push(format!(
+                    "{version}: repo blocked={}, lookup blocked={}, want {blocked}",
+                    via_repo.is_err(),
+                    via_lookup.is_err()
+                ));
+            }
+        }
+        curation_cleanup(&pool, repo_id, user_id).await;
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
     #[tokio::test]
     async fn test_enforce_curation_noop_when_disabled() {
         let Some(pool) = db_helpers::try_pool().await else {
@@ -31955,13 +34655,24 @@ mod scan_on_upload_coverage_tests {
     /// Raw SQL inserts, tolerant of case, line breaks and a schema prefix.
     const INSERT_SQL: &str = r"(?i)INSERT\s+INTO\s+(public\.)?artifacts\b";
     /// Calls of the shared insert primitives.
-    const INSERT_CALLS: &[&str] = &["insert_artifact(", "insert_artifact_row("];
+    const INSERT_CALLS: &[&str] = &[
+        "insert_artifact(",
+        "insert_artifact_row(",
+        "publish_artifact(",
+        "insert_published(",
+        "insert_published_unheld(",
+    ];
     const TRIGGER: &str = "trigger_scan_on_upload(";
     const MARKER: &str = "NO-SCAN-ON-UPLOAD:";
     /// The shared insert primitives in this file: their callers are checked.
-    const PRIMITIVES: &[&str] = &["insert_artifact", "insert_artifact_row"];
+    const PRIMITIVES: &[&str] = &[
+        "insert_artifact",
+        "insert_artifact_row",
+        "insert_artifact_row_unless_taken",
+        "publish_artifact",
+    ];
     /// Test-fixture-only sources.
-    const EXEMPT_FILES: &[&str] = &["test_db_helpers.rs"];
+    const EXEMPT_FILES: &[&str] = &["test_db_helpers.rs", "trashed_release_identity_tests.rs"];
 
     /// The 30 handlers #4166 enumerated, as `(file, function holding the
     /// insert)`. Pinned so a rename or a matcher regression fails loudly
@@ -32073,7 +34784,7 @@ mod scan_on_upload_coverage_tests {
     fn marker_above(src: &str, at: usize, marker: &str) -> bool {
         let line_start = src[..at].rfind('\n').map(|p| p + 1).unwrap_or(0);
         let mut in_comment = false;
-        for line in src[..line_start].lines().rev().take(12) {
+        for line in src[..line_start].lines().rev().take(16) {
             let t = line.trim();
             if t.starts_with("//") {
                 in_comment = true;
@@ -32114,15 +34825,17 @@ mod scan_on_upload_coverage_tests {
     }
 
     /// One structural gate over the production `artifacts` insert sites: the
-    /// calls that cover a site (each covers ONE), the marker that exempts a
-    /// site, and the insert-primitive calls that satisfy the gate by
-    /// themselves because the primitive runs the check inside.
+    /// calls that cover a site (each covers ONE, or with `covers_function`
+    /// every site of its function), the marker that exempts a site, and the
+    /// insert-primitive calls that satisfy the gate by themselves because the
+    /// primitive runs the check inside.
     struct InsertGate {
         insert_sql: &'static str,
         insert_calls: &'static [&'static str],
         triggers: &'static [&'static str],
         marker: &'static str,
         self_covering: &'static [&'static str],
+        covers_function: bool,
     }
 
     /// The #4166 scan-on-upload gate.
@@ -32132,6 +34845,7 @@ mod scan_on_upload_coverage_tests {
         triggers: &[TRIGGER],
         marker: MARKER,
         self_covering: &[],
+        covers_function: false,
     };
 
     /// Classify every production insert site in one source file.
@@ -32161,6 +34875,12 @@ mod scan_on_upload_coverage_tests {
             if file == "proxy_helpers.rs" && PRIMITIVES.contains(&func.as_str()) {
                 continue;
             }
+            // `LockedPublish` has its primitives as methods, which `fns` does not
+            // list. Raw SQL in that file is still a site.
+            let calls_primitive = gate.insert_calls.iter().any(|c| src[at..].starts_with(c));
+            if file == "publish_lock.rs" && calls_primitive {
+                continue;
+            }
             let exempt = marker_above(src, at, gate.marker);
             if exempt || gate.self_covering.iter().any(|c| src[at..].starts_with(c)) {
                 out.push(Site {
@@ -32181,7 +34901,7 @@ mod scan_on_upload_coverage_tests {
             *used += 1;
             out.push(Site {
                 func,
-                covered: *used <= budget,
+                covered: *used <= budget || (gate.covers_function && budget > 0),
                 exempt: false,
             });
         }
@@ -32243,6 +34963,9 @@ mod scan_on_upload_coverage_tests {
                    q(\"INSERT INTO artifacts\");\n}\n\
                    async fn two() {\n    insert_artifact_row(a);\n    insert_artifact_row(b);\n    \
                    trigger_scan_on_upload(a);\n}\n\
+                   async fn locked() {\n    publish.insert_published(a).await?;\n    \
+                   publish.insert_published_unheld(b).await?;\n    trigger_scan_on_upload(a);\n}\n\
+                   async fn one_shot() {\n    publish_artifact(s, r, a).await?;\n}\n\
                    fn prim() {\n    q(\"INSERT INTO public.artifacts\");\n}\n\
                    async fn caller() {\n    let id = prim();\n    trigger_scan_on_upload(id);\n}\n\
                    #[cfg(test)]\nmod tests {\n    fn t() { q(\"INSERT INTO artifacts\"); }\n}\n";
@@ -32259,6 +34982,9 @@ mod scan_on_upload_coverage_tests {
                 ("far".to_string(), false),
                 ("two".to_string(), true),
                 ("two".to_string(), false),
+                ("locked".to_string(), true),
+                ("locked".to_string(), false),
+                ("one_shot".to_string(), false),
                 ("prim".to_string(), true),
             ]
         );
@@ -32266,7 +34992,7 @@ mod scan_on_upload_coverage_tests {
 
     /// #4422: the storage-quota admission gate, over the same insert sites.
     /// A site is covered by one of the shared admission calls in its function
-    /// (or one call hop up), by `insert_artifact` (which admits inside), or by
+    /// (or one call hop up), by an insert primitive that admits inside, or by
     /// a `NO-QUOTA-ADMISSION:` comment saying why the row is not a publish.
     const QUOTA_GATE: InsertGate = InsertGate {
         insert_sql: INSERT_SQL,
@@ -32277,9 +35003,17 @@ mod scan_on_upload_coverage_tests {
             "locked_quota_denial(",
             // The chunked-upload completion admits through the service call.
             "check_quota_locked(",
+            // A locked publish whose handler inserts the row itself (#6972).
+            "admit_row(",
         ],
         marker: QUOTA_MARKER,
-        self_covering: &["insert_artifact("],
+        self_covering: &[
+            "insert_artifact(",
+            "publish_artifact(",
+            "insert_published(",
+            "insert_published_unheld(",
+        ],
+        covers_function: false,
     };
     const QUOTA_MARKER: &str = "NO-QUOTA-ADMISSION:";
 
@@ -32290,6 +35024,7 @@ mod scan_on_upload_coverage_tests {
         triggers: &["oci_blob_quota_refusal(", "mount_quota_refusal("],
         marker: QUOTA_MARKER,
         self_covering: &[],
+        covers_function: false,
     };
 
     /// Every publish handler #4422 covers, as `(file, function holding the
@@ -32361,6 +35096,13 @@ mod scan_on_upload_coverage_tests {
 
     type SiteSet = std::collections::BTreeSet<(String, String)>;
 
+    fn site_set(sites: &[(&str, &str)]) -> SiteSet {
+        sites
+            .iter()
+            .map(|(file, func)| (file.to_string(), func.to_string()))
+            .collect()
+    }
+
     /// Uncovered sites, the `(file, func)` of every check-admitted site, and
     /// of every marker-exempted site.
     fn run_gate(gate: &InsertGate) -> (Vec<String>, SiteSet, SiteSet) {
@@ -32419,12 +35161,9 @@ mod scan_on_upload_coverage_tests {
         }
 
         exempt.extend(blob_exempt);
-        let pinned: SiteSet = ISSUE_4422_EXEMPT_SITES
-            .iter()
-            .map(|(f, func)| (f.to_string(), func.to_string()))
-            .collect();
         assert_eq!(
-            exempt, pinned,
+            exempt,
+            site_set(ISSUE_4422_EXEMPT_SITES),
             "the NO-QUOTA-ADMISSION exemptions changed; a new one must be justified \
              and added to ISSUE_4422_EXEMPT_SITES"
         );
@@ -32440,6 +35179,11 @@ mod scan_on_upload_coverage_tests {
                    async fn good() {\n    let mut tx = begin_admitted_publish(db, r, p, n).await?;\n    \
                    q(\"INSERT INTO artifacts\");\n}\n\
                    async fn helper() {\n    let id = insert_artifact(db, a).await;\n}\n\
+                   async fn one_shot() {\n    publish_artifact(s, r, a).await?;\n}\n\
+                   async fn locked() {\n    publish.insert_published(a).await?;\n    \
+                   publish.insert_published_unheld(b).await?;\n}\n\
+                   async fn own_insert() {\n    publish.admit_row(p, n).await?;\n    \
+                   q(\"INSERT INTO artifacts\");\n}\n\
                    async fn marked() {\n    // NO-QUOTA-ADMISSION: a promotion copy, not a publish\n    \
                    q(\"INSERT INTO artifacts\");\n}\n\
                    async fn bare() {\n    // NO-QUOTA-ADMISSION: fine\n    \
@@ -32462,6 +35206,10 @@ mod scan_on_upload_coverage_tests {
                 site("bad", false, false),
                 site("good", true, false),
                 site("helper", true, false),
+                site("one_shot", true, false),
+                site("locked", true, false),
+                site("locked", true, false),
+                site("own_insert", true, false),
                 site("marked", true, true),
                 site("bare", false, false),
                 site("two", true, false),
@@ -32469,6 +35217,111 @@ mod scan_on_upload_coverage_tests {
                 site("prim", true, false),
                 // `very_short(` must not vouch for `short`.
                 site("short", false, false),
+            ]
+        );
+    }
+
+    /// #6972: the publish-lock gate, over the same insert sites. A handler that
+    /// inserts a row has written the object the row names, and unless the key
+    /// fixes the bytes, another publish of the coordinate may write it too: the
+    /// function (or one of its callers) holds the key's publish lock, through a
+    /// `LockedPublish` or a promotion's reservation, or a `NO-PUBLISH-LOCK:`
+    /// comment says why no two uploads can write different bytes to one key.
+    /// One lock covers every row of its function. Handlers that store through
+    /// `ArtifactService` have no insert here; its keys are content-addressed.
+    const LOCK_GATE: InsertGate = InsertGate {
+        insert_sql: INSERT_SQL,
+        insert_calls: INSERT_CALLS,
+        triggers: &["LockedPublish::begin(", "reserve_promotion_target("],
+        marker: LOCK_MARKER,
+        self_covering: &[
+            "publish_artifact(",
+            "insert_published(",
+            "insert_published_unheld(",
+        ],
+        covers_function: true,
+    };
+    const LOCK_MARKER: &str = "NO-PUBLISH-LOCK:";
+
+    /// The only writers allowed to take no publish lock. As with the quota's, a
+    /// new exemption fails here until it is added.
+    const ISSUE_6972_EXEMPT_SITES: &[(&str, &str)] = &[
+        ("agent_plugins.rs", "publish_plugin"),
+        ("bazel.rs", "put_file"),
+        ("gitlfs.rs", "upload_object"),
+        ("incus.rs", "upsert_artifact"),
+        ("mcp.rs", "insert_server_rows"),
+        ("mcp_write.rs", "insert_bundle_row"),
+        ("oci_v2.rs", "cache_manifest_reference_locally"),
+        ("oci_v2.rs", "upsert_manifest_artifact"),
+        ("protobuf.rs", "save_label_index"),
+        ("protobuf.rs", "upload"),
+        ("upload.rs", "complete_session_commit"),
+    ];
+
+    /// THE #6972 gate: two publishes of one coordinate cannot leave a row that
+    /// names the other's bytes, in any handler, also one written later.
+    #[test]
+    fn every_artifact_insert_holds_the_publish_lock_6972() {
+        let (uncovered, locked, exempt) = run_gate(&LOCK_GATE);
+        assert!(
+            uncovered.is_empty(),
+            "these handlers insert an `artifacts` row without the publish lock of \
+             the object it names (publish through `proxy_helpers::publish_artifact` \
+             or `LockedPublish`, or add a `{LOCK_MARKER}` comment saying why no other \
+             upload can write other bytes to the key): {uncovered:?}"
+        );
+        assert_eq!(
+            exempt,
+            site_set(ISSUE_6972_EXEMPT_SITES),
+            "the {LOCK_MARKER} exemptions changed; a new one must be justified and \
+             added to ISSUE_6972_EXEMPT_SITES"
+        );
+        // A rename or a matcher regression must not drop a publish handler out
+        // of the gate.
+        let publishes = site_set(ISSUE_4422_PUBLISH_HANDLERS);
+        let unseen: Vec<_> = publishes
+            .iter()
+            .filter(|site| !locked.contains(*site) && !exempt.contains(*site))
+            .collect();
+        assert!(unseen.is_empty(), "the gate no longer sees {unseen:?}");
+    }
+
+    /// The lock gate's matcher: one lock covers every insert of its function
+    /// and of a function called from there, the primitives of a locked publish
+    /// cover themselves, a marker exempts, and an insert without any of them
+    /// fails, also after a lock call that is only mentioned in a comment.
+    #[test]
+    fn publish_lock_gate_classifies_sites_6972() {
+        let src = "async fn bad() {\n    // LockedPublish::begin( is for others\n    \
+                   storage.put(k, b);\n    insert_artifact(db, a).await;\n}\n\
+                   async fn two() {\n    let p = LockedPublish::begin(s, r, u, t).await?;\n    \
+                   q(\"INSERT INTO artifacts\");\n    insert_artifact_row(b);\n}\n\
+                   async fn one_shot() {\n    publish_artifact(s, r, a).await?;\n}\n\
+                   async fn rows(publish: &mut LockedPublish<'_>) {\n    \
+                   publish.insert_published(a).await?;\n    \
+                   publish.insert_published_unheld(b).await?;\n}\n\
+                   async fn marked() {\n    // NO-PUBLISH-LOCK: the key contains the SHA-256\n    \
+                   insert_artifact_row(a);\n}\n\
+                   async fn copy_row() {\n    q(\"INSERT INTO artifacts\");\n}\n\
+                   async fn promote() {\n    let tx = reserve_promotion_target(d, t).await?;\n    \
+                   copy_row(tx).await?;\n}\n";
+        let sites: Vec<(String, bool, bool)> = gate_sites("x.rs", src, &LOCK_GATE)
+            .into_iter()
+            .map(|s| (s.func, s.covered, s.exempt))
+            .collect();
+        let site = |f: &str, covered, exempt| (f.to_string(), covered, exempt);
+        assert_eq!(
+            sites,
+            vec![
+                site("bad", false, false),
+                site("two", true, false),
+                site("two", true, false),
+                site("one_shot", true, false),
+                site("rows", true, false),
+                site("rows", true, false),
+                site("marked", true, true),
+                site("copy_row", true, false),
             ]
         );
     }
@@ -33085,8 +35938,9 @@ mod proxy_download_recording_tests {
                 "serve_scanned_proxy_file(",
                 1,
             ),
-            // Direct Remote arm + the Virtual member walk.
-            ("npm.rs", "serve_tarball", "serve_scanned_npm_tarball(", 2),
+            // Direct Remote arm, the Virtual member walk, and the Virtual's
+            // age-gate substitute (GHSA-2ppw-gc2w-fc35).
+            ("npm.rs", "serve_tarball", "serve_scanned_npm_tarball(", 3),
             (
                 "npm.rs",
                 "serve_scanned_npm_tarball",
@@ -33136,6 +35990,12 @@ mod proxy_download_recording_tests {
             (
                 "vscode.rs",
                 "download_vsix",
+                "serve_legacy_virtual_vsix(",
+                1,
+            ),
+            (
+                "vscode.rs",
+                "serve_legacy_virtual_vsix",
                 "serve_scanned_legacy_virtual_vsix(",
                 1,
             ),
@@ -33778,25 +36638,72 @@ mod scan_policy_read_tests {
     }
 
     #[test]
-    fn combined_member_policy_is_the_stricter_of_two() {
-        let (virt, member, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let rows = vec![
-            (virt, row(false, "fail_closed")),
-            (member, row(true, "fail_open")),
-        ];
-        // The virtual's fail-closed action wins even though only the member scans.
+    fn chain_policy_is_the_strictest_side() {
+        let off = row(false, "fail_closed");
+        let open = row(true, "fail_open");
+        let closed = row(true, "fail_closed");
+        let record = row(true, "record_only");
+        let policy = |sides: &[Option<&ScanConfigRow>]| chain_policy(sides.iter().copied());
+        // Two sides, as before: a fail-closed action wins even from a side
+        // that does not itself scan.
         assert_eq!(
-            combined_member_policy(&rows, virt, member).map(|p| p.0),
+            policy(&[Some(&off), Some(&open)]).map(|p| p.0),
             Some(ProxyScanAction::FailClosed)
         );
-        // Neither side scans: no policy.
-        assert_eq!(combined_member_policy(&rows, virt, other), None);
+        // No side scans: no policy.
+        assert_eq!(policy(&[None, None]), None);
+        assert_eq!(policy(&[]), None);
         // Record-only on every enabled side stays record-only.
-        let rec = vec![(member, row(true, "record_only"))];
         assert_eq!(
-            combined_member_policy(&rec, virt, member),
+            policy(&[None, Some(&record)]),
             Some((ProxyScanAction::RecordOnly, ProxySeverityGate::RecordOnly))
         );
+        // A nested virtual in the middle counts like either end.
+        assert_eq!(
+            policy(&[None, Some(&closed), None]).map(|p| p.0),
+            Some(ProxyScanAction::FailClosed)
+        );
+        assert_eq!(
+            policy(&[Some(&record), Some(&open), Some(&record)]).map(|p| p.0),
+            Some(ProxyScanAction::FailOpen)
+        );
+    }
+
+    proptest::proptest! {
+        /// The policy does not depend on the order the sides are read in,
+        /// and adding a side never weakens it: a fail-closed side anywhere
+        /// gives fail-closed, and a scanning side anywhere gives a policy.
+        #[test]
+        fn chain_policy_is_order_independent_and_never_weakened(
+            sides in proptest::collection::vec(
+                proptest::option::of((
+                    proptest::bool::ANY,
+                    proptest::sample::select(vec!["fail_open", "fail_closed", "record_only"]),
+                )),
+                0..6,
+            ),
+            rotate in 0usize..6,
+        ) {
+            let rows: Vec<Option<ScanConfigRow>> = sides
+                .iter()
+                .map(|s| s.map(|(enabled, action)| row(enabled, action)))
+                .collect();
+            let forward = chain_policy(rows.iter().map(|r| r.as_ref()));
+            let mut rotated = rows.clone();
+            if !rotated.is_empty() {
+                let by = rotate % rotated.len();
+                rotated.rotate_left(by);
+            }
+            rotated.reverse();
+            proptest::prop_assert_eq!(forward, chain_policy(rotated.iter().map(|r| r.as_ref())));
+
+            let any_enabled = sides.iter().flatten().any(|(enabled, _)| *enabled);
+            let any_closed = sides.iter().flatten().any(|(_, action)| *action == "fail_closed");
+            proptest::prop_assert_eq!(forward.is_some(), any_enabled);
+            if any_enabled && any_closed {
+                proptest::prop_assert_eq!(forward.map(|p| p.0), Some(ProxyScanAction::FailClosed));
+            }
+        }
     }
 }
 
@@ -33924,8 +36831,7 @@ mod virtual_winner_recording_tests_3844 {
         async fn recorded_at(&self, index: usize, path: &str) -> i64 {
             sqlx::query_scalar(
                 "SELECT COUNT(*) FROM proxy_download_statistics d \
-                 JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-                 WHERE a.repository_id = $1 AND a.path = $2",
+                 WHERE d.repository_id = $1 AND d.path = $2",
             )
             .bind(self.members[index].0)
             .bind(path)
@@ -33939,8 +36845,7 @@ mod virtual_winner_recording_tests_3844 {
         async fn recorded_any(&self, index: usize) -> i64 {
             sqlx::query_scalar(
                 "SELECT COUNT(*) FROM proxy_download_statistics d \
-                 JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-                 WHERE a.repository_id = $1",
+                 WHERE d.repository_id = $1",
             )
             .bind(self.members[index].0)
             .fetch_one(&self.pool)
@@ -34475,6 +37380,439 @@ mod virtual_limit_refusal_walk_tests_6589 {
                 .expect("the walk answers")
                 .expect_err("no member serves");
             assert_eq!(resp.status(), want, "{kinds:?}");
+        }
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod hosted_row_verification_tests {
+    use crate::api::handlers as h;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+    use sha2::Digest as _;
+
+    const INTACT: &[u8] = b"stored bytes, intact";
+    const RECORDED: &[u8] = b"stored bytes, before";
+    const CHANGED: &[u8] = b"stored bytes, after!";
+
+    /// A hosted download: `{v}` is the version, `{sha}` the recorded SHA-256.
+    struct Case {
+        format: &'static str,
+        router: fn() -> axum::Router<crate::api::SharedState>,
+        name: &'static str,
+        version: &'static str,
+        path: &'static str,
+        /// Below `/{repo_key}/`.
+        uri: &'static str,
+    }
+
+    fn cases() -> Vec<Case> {
+        let case = |format: &'static str,
+                    router: fn() -> axum::Router<crate::api::SharedState>,
+                    name: &'static str,
+                    path: &'static str,
+                    uri: &'static str| Case {
+            format,
+            router,
+            name,
+            version: "{v}",
+            path,
+            uri,
+        };
+        const APK: &str = "v3.19/main/x86_64/pkg-{v}-r0.apk";
+        const DEB: &str = "pool/main/p/pkg/pkg_{v}_amd64.deb";
+        const RPM: &str = "packages/pkg-{v}-1.noarch.rpm";
+        const JAR: &str = "acme/pkg/{v}/jars/pkg.jar";
+        const CONDA: &str = "noarch/pkg-{v}-0.conda";
+        const TARBALL: &str = "pkg/{v}/pkg-{v}.tar.gz";
+        vec![
+            case("alpine", h::alpine::router, "pkg", APK, APK),
+            case("debian", h::debian::router, "pkg", DEB, DEB),
+            case("rpm", h::rpm::router, "pkg", RPM, RPM),
+            case("sbt", h::sbt::router, "pkg", JAR, JAR),
+            case("conda", h::conda::router, "pkg", CONDA, CONDA),
+            case(
+                "chef",
+                h::chef::router,
+                "pkg",
+                TARBALL,
+                "api/v1/cookbooks/pkg/versions/{v}/download",
+            ),
+            case(
+                "cocoapods",
+                h::cocoapods::router,
+                "pkg",
+                TARBALL,
+                "pods/pkg-{v}.tar.gz",
+            ),
+            case(
+                "composer",
+                h::composer::router,
+                "acme/pkg",
+                "acme/pkg/{v}/pkg-{v}.zip",
+                "dist/acme/pkg/{v}/{sha}.zip",
+            ),
+            case(
+                "conan",
+                h::conan::router,
+                "pkg",
+                "pkg/{v}/_/_/revisions/r1/files/conanfile.py",
+                "v2/conans/pkg/{v}/_/_/revisions/r1/files/conanfile.py",
+            ),
+            case(
+                "gitlfs",
+                h::gitlfs::router,
+                "pkg",
+                "lfs/objects/{v}",
+                "objects/{sha}",
+            ),
+            Case {
+                version: "v{v}",
+                ..case(
+                    "go",
+                    h::goproxy::router,
+                    "example.com/pkg",
+                    "example.com/pkg/@v/v{v}.mod",
+                    "example.com/pkg/@v/v{v}.mod",
+                )
+            },
+            Case {
+                version: "v{v}",
+                ..case(
+                    "go",
+                    h::goproxy::router,
+                    "example.com/pkg",
+                    "example.com/pkg/@v/v{v}.zip",
+                    "example.com/pkg/@v/v{v}.zip",
+                )
+            },
+            case(
+                "jetbrains",
+                h::jetbrains::router,
+                "pkg",
+                "pkg/{v}/pkg-{v}.zip",
+                "plugin/download/pkg/{v}",
+            ),
+            case(
+                "pub",
+                h::pub_registry::router,
+                "pkg",
+                TARBALL,
+                "packages/pkg/versions/{v}.tar.gz",
+            ),
+            case(
+                "swift",
+                h::swift::router,
+                "acme.pkg",
+                "acme/pkg/{v}/pkg-{v}.zip",
+                "acme/pkg/{v}.zip",
+            ),
+            case(
+                "vscode",
+                h::vscode::router,
+                "acme.pkg",
+                "acme/pkg/acme.pkg-{v}.vsix",
+                "extensions/acme/pkg/{v}/download",
+            ),
+        ]
+    }
+
+    /// Every hosted download route compares the stored object with the SHA-256
+    /// its row records: a changed object is the 502, with none of its bytes,
+    /// and an intact one is served. A HEAD reads neither.
+    #[tokio::test]
+    async fn hosted_routes_refuse_an_object_that_differs_from_its_row() {
+        let mut wrong = Vec::new();
+        for case in cases() {
+            let Some(fx) = tdh::Fixture::setup("local", case.format).await else {
+                return;
+            };
+            let mut uris = Vec::new();
+            for (version, recorded, stored) in
+                [("1.0.0", INTACT, INTACT), ("2.0.0", RECORDED, CHANGED)]
+            {
+                let sha = hex::encode(sha2::Sha256::digest(recorded));
+                let fill = |s: &str| s.replace("{v}", version).replace("{sha}", &sha);
+                tdh::seed_corrupt_artifact(
+                    &fx,
+                    &fill(case.path),
+                    case.name,
+                    &fill(case.version),
+                    "application/octet-stream",
+                    recorded,
+                    stored,
+                )
+                .await;
+                uris.push(format!("/{}/{}", fx.repo_key, fill(case.uri)));
+            }
+            let send = |req| tdh::send(fx.router_with_auth((case.router)()), req);
+            let (intact, intact_body) = send(tdh::get(uris[0].clone())).await;
+            let (changed, changed_body) = send(tdh::get(uris[1].clone())).await;
+            let (head, _) = send(tdh::head(uris[1].clone())).await;
+            fx.teardown().await;
+
+            let refused = changed == StatusCode::BAD_GATEWAY
+                && String::from_utf8_lossy(&changed_body)
+                    .contains(crate::storage::verify::STORED_OBJECT_INTEGRITY_CODE);
+            if intact != StatusCode::OK
+                || &intact_body[..] != INTACT
+                || !refused
+                || head != StatusCode::OK
+            {
+                wrong.push((case.uri, intact, changed, head));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "route, intact GET, changed GET, changed HEAD: {wrong:?}"
+        );
+    }
+
+    /// The tree content route serves any format's row, and the PyPI metadata
+    /// route reads the wheel to extract its METADATA: both check it first.
+    #[tokio::test]
+    async fn content_and_wheel_metadata_refuse_a_changed_object() {
+        let Some(fx) = tdh::Fixture::setup("local", "pypi").await else {
+            return;
+        };
+        let path = "pkg/1.0.0/pkg-1.0.0-py3-none-any.whl";
+        tdh::seed_corrupt_artifact(
+            &fx,
+            path,
+            "pkg",
+            "1.0.0",
+            "application/zip",
+            RECORDED,
+            CHANGED,
+        )
+        .await;
+        let key = fx.repo_key.clone();
+        let auth = tdh::admin_auth(fx.user_id, &fx.username);
+        let (content, content_body) = tdh::send(
+            tdh::router_with_auth(h::tree::router(), fx.state.clone(), auth),
+            tdh::get(format!("/content?repository_key={key}&path={path}")),
+        )
+        .await;
+        let (metadata, metadata_body) = tdh::send(
+            fx.router_with_auth(h::pypi::router()),
+            tdh::get(format!(
+                "/{key}/simple/pkg/pkg-1.0.0-py3-none-any.whl.metadata"
+            )),
+        )
+        .await;
+        fx.teardown().await;
+        tdh::assert_integrity_refusal(content, &content_body, CHANGED);
+        tdh::assert_integrity_refusal(metadata, &metadata_body, CHANGED);
+    }
+
+    /// A Swift release with no recorded manifest has `Package.swift` read out
+    /// of its source archive, which is checked first.
+    #[tokio::test]
+    async fn swift_manifest_extraction_refuses_a_changed_archive() {
+        let Some(fx) = tdh::Fixture::setup("local", "swift").await else {
+            return;
+        };
+        tdh::seed_corrupt_artifact(
+            &fx,
+            "acme/pkg/1.0.0/pkg-1.0.0.zip",
+            "acme.pkg",
+            "1.0.0",
+            "application/zip",
+            RECORDED,
+            CHANGED,
+        )
+        .await;
+        let (status, body) = tdh::send(
+            fx.router_with_auth(h::swift::router()),
+            tdh::get(format!("/{}/acme/pkg/1.0.0/Package.swift", fx.repo_key)),
+        )
+        .await;
+        fx.teardown().await;
+        tdh::assert_integrity_refusal(status, &body, CHANGED);
+    }
+}
+
+/// A name that is still percent-encoded once the router has decoded the
+/// request is refused before anything is fetched: the checks made on it here
+/// would read another name than the upstream does.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod encoded_client_segment_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::api::SharedState;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn a_segment_with_an_escape_left_is_400_on_a_proxying_repository_only() {
+        for bad in [
+            "x%2etgz", "l%6fdash", "1%2e0.0", "x%2Ftgz", "a%252eb", "x%2b1",
+        ] {
+            let refused = reject_ambiguous_client_segments(true, &["plain", bad])
+                .expect_err("an escape is refused");
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{bad}");
+            assert!(
+                reject_ambiguous_client_segments(false, &[bad]).is_ok(),
+                "a hosted repository builds no upstream path: {bad}"
+            );
+        }
+        for ok in [
+            "@scope/name",
+            "torch-2.12.0+cpu-cp313-cp313-win_amd64.whl",
+            "github.com/!azure/azure-sdk-for-go",
+            "v1.0.0+incompatible",
+            "pkg-1!2.0-0.conda",
+            "libfoo_1:2.0~rc1-1_amd64.deb",
+            "foo-1.0^git1-1.x86_64.rpm",
+        ] {
+            assert!(
+                reject_ambiguous_client_segments(true, &[ok]).is_ok(),
+                "{ok}"
+            );
+        }
+    }
+
+    /// `(format, router, encoded paths, ordinary paths)`, relative to the
+    /// repository key.
+    type RouteCase = (
+        &'static str,
+        fn() -> axum::Router<SharedState>,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+
+    const ROUTES: &[RouteCase] = &[
+        (
+            "npm",
+            crate::api::handlers::npm::router,
+            &[
+                "left-pad/-/left-pad-1.3.0%252etgz",
+                "left-pad/-/left-pad-1%252e3.0.tgz",
+            ],
+            &["@scope%2fname/-/name-1.0.0%2bbuild.tgz"],
+        ),
+        (
+            "cargo",
+            crate::api::handlers::cargo::router,
+            &[
+                "api/v1/crates/s%2565rde/1.0.0/download",
+                "api/v1/crates/serde/1%252e0.0/download",
+                // Decoded by the router to a dot segment.
+                "api/v1/crates/serde/%2e%2e/download",
+                "api/v1/crates/serde/..%2f..%2fsecret/download",
+                "api/v1/crates/%2e%2e/1.0.0/download",
+                // Its `{prefix}` in a `dl` template is `../se`.
+                "api/v1/crates/..se/1.0.0/download",
+                // A Kelvin sign, lowercased to `k`: `{lowerprefix}` is `../kx`.
+                "api/v1/crates/..%E2%84%AAx/1.0.0/download",
+            ],
+            &["api/v1/crates/serde/1.0.0%2bbuild/download"],
+        ),
+        (
+            "conda",
+            crate::api::handlers::conda::router,
+            &["noarch/x-1.0-0%252econda", "no%2561rch/x-1.0-0.conda"],
+            &["noarch/x-1%212.0-0.conda"],
+        ),
+        (
+            "go",
+            crate::api::handlers::goproxy::router,
+            &[
+                "github.com/%2561cme/mod/@v/v1.0.0.zip",
+                "github.com/acme/mod/@v/v1%252e0.0.zip",
+            ],
+            &["github.com/!azure/mod/@v/v1.0.0%2Bincompatible.zip"],
+        ),
+        (
+            "hex",
+            crate::api::handlers::hex::router,
+            &[
+                "packages/ph%256fenix",
+                "tarballs/ph%256fenix-1.7.0.tar",
+                "tarballs/phoenix-1%252e7.0.tar",
+            ],
+            &["tarballs/phoenix-1.7.0%2Bbuild.tar"],
+        ),
+    ];
+
+    async fn hits(upstream: &MockServer) -> usize {
+        upstream.received_requests().await.unwrap_or_default().len()
+    }
+
+    #[tokio::test]
+    async fn an_encoded_name_never_reaches_the_upstream_of_a_remote_or_a_virtual() {
+        for &(format, router, encoded, ordinary) in ROUTES {
+            for repo_type in ["remote", "virtual"] {
+                let Some(fx) = tdh::Fixture::setup(repo_type, format).await else {
+                    return;
+                };
+                let upstream = MockServer::start().await;
+                Mock::given(any())
+                    .respond_with(ResponseTemplate::new(404))
+                    .mount(&upstream)
+                    .await;
+                tdh::publish_repo(&fx.pool, fx.repo_id).await;
+                let mut member = None;
+                if repo_type == "virtual" {
+                    member = Some(
+                        tdh::attach_remote_member(&fx.pool, fx.repo_id, format, &upstream.uri(), 1)
+                            .await,
+                    );
+                } else {
+                    sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+                        .bind(upstream.uri())
+                        .bind(fx.repo_id)
+                        .execute(&fx.pool)
+                        .await
+                        .expect("point the remote at the mock upstream");
+                }
+                let root = fx.storage_dir.to_str().unwrap().to_string();
+                let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &root);
+                let state = tdh::build_state_with_proxy(fx.pool.clone(), &root, proxy);
+                let get = |rel: &'static str| {
+                    let app = tdh::router_anon(router(), state.clone());
+                    let request = tdh::get(format!("/{}/{rel}", fx.repo_key));
+                    async move { tdh::send(app, request).await.0 }
+                };
+
+                let mut refused = Vec::new();
+                for rel in encoded {
+                    refused.push((rel, get(rel).await));
+                }
+                let hits_encoded = hits(&upstream).await;
+                let mut served = Vec::new();
+                for rel in ordinary {
+                    served.push((rel, get(rel).await));
+                }
+                let hits_ordinary = hits(&upstream).await;
+
+                if let Some((id, _, dir)) = &member {
+                    tdh::cleanup_member_repo(&fx.pool, *id, dir).await;
+                }
+                fx.teardown().await;
+
+                for (rel, status) in refused {
+                    assert_eq!(
+                        status,
+                        StatusCode::BAD_REQUEST,
+                        "{format} {repo_type}: {rel}"
+                    );
+                }
+                assert_eq!(hits_encoded, 0, "{format} {repo_type}");
+                for (rel, status) in served {
+                    assert_ne!(
+                        status,
+                        StatusCode::BAD_REQUEST,
+                        "{format} {repo_type}: {rel}"
+                    );
+                }
+                assert!(
+                    hits_ordinary > 0,
+                    "{format} {repo_type}: an ordinary name reaches the upstream"
+                );
+            }
         }
     }
 }

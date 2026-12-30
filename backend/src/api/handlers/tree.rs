@@ -38,11 +38,12 @@ const TREE_READ_ACTION: &str = "read";
 /// token-scope + role-grant logic of `repo_visibility_middleware` /
 /// `RepositoryService::user_can_access_repo`:
 ///
-/// * admins always pass;
 /// * a public repo is readable by anyone, including anonymous callers;
-/// * a private repo requires an authenticated caller that holds a role
-///   assignment on the repo (`has_role_grant`) **and** whose token scope
-///   permits it.
+/// * otherwise the token scope must permit the repo, admin or not;
+/// * within the token scope an admin passes, an `internal` repo is readable
+///   by any authenticated caller, and a private repo requires an
+///   authenticated caller that holds a role assignment on it
+///   (`has_role_grant`).
 ///
 /// `token_allows` already encodes `AuthExtension::can_access_repo` (an
 /// unrestricted token / non-API-token / anonymous caller passes `true`).
@@ -55,6 +56,12 @@ const TREE_READ_ACTION: &str = "read";
 /// first made a repository-scoped credential strictly worse off than no
 /// credential at all — 404 where anonymous got 200. Private repositories never
 /// take the shortcut, so the scope ceiling still confines them.
+///
+/// The admin arm runs AFTER the token-scope check, as in `require_visible`:
+/// token scope binds ahead of admin (#3901). An admin-owned token carrying the
+/// `admin` scope keeps `is_admin`, and before GHSA-8jr5-m466-gr96 such a token
+/// restricted to one repository listed and downloaded every private and
+/// internal repository here, which `require_visible` and search refuse it.
 fn tree_access_allowed(
     is_admin: bool,
     visibility: crate::models::repository::RepositoryVisibility,
@@ -62,14 +69,14 @@ fn tree_access_allowed(
     token_allows: bool,
     has_role_grant: bool,
 ) -> bool {
-    if is_admin {
-        return true;
-    }
     if crate::api::middleware::auth::public_read_satisfies_acl(visibility, TREE_READ_ACTION) {
         return true;
     }
     if !token_allows {
         return false;
+    }
+    if is_admin {
+        return true;
     }
     // An `internal` repository is readable by any resolved principal without a
     // grant. It sits BELOW the token-scope check, unlike the public arm above:
@@ -100,6 +107,9 @@ async fn authorize_tree_read(
     repo_key: &str,
 ) -> Result<()> {
     let not_found = || AppError::NotFound(format!("Repository '{}' not found", repo_key));
+    // GHSA-cq62-w9h8-9q63: a credential that may not read artifacts browses
+    // what an anonymous caller browses.
+    let auth = &crate::api::middleware::auth::read_principal(auth.as_ref()).cloned();
 
     let is_admin = auth.as_ref().map(|a| a.is_admin).unwrap_or(false);
     let is_authed = auth.is_some();
@@ -385,6 +395,9 @@ pub async fn get_tree(
     responses(
         (status = 200, description = "Artifact file content", content_type = "application/octet-stream"),
         (status = 400, description = "Validation error", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "A path on an age-gated Remote that cannot be matched to one package version, or a file of a Remote that scans on proxy: download it through the format's own route (`error: age_gate_route_required`, `format_route_required` or `scan_on_proxy_route_required`)"),
+        (status = 451, description = "The version is withheld by the age gate, as on the format's own route (`error: age_gate_blocked`)"),
+        (status = 503, description = "The repository's scan-on-proxy configuration could not be read"),
         (status = 404, description = "Artifact not found", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -393,6 +406,7 @@ pub async fn get_content(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
     Query(params): Query<ContentQuery>,
+    method: axum::http::Method,
     base: crate::api::extractors::RequestBaseUrl,
 ) -> Result<axum::response::Response> {
     // Verify repository exists and check visibility
@@ -420,6 +434,25 @@ pub async fn get_content(
     // role-grant+token-scope here; deny with an existence-hiding 404.
     authorize_tree_read(&state, &auth, repo_id, visibility, &params.repository_key).await?;
 
+    // This route returns a stored row's bytes, so it makes the same decisions as the
+    // generic download routes: the download controls, then the scan-on-proxy refusal.
+    let repo = crate::services::repository_service::RepositoryService::new(state.db.clone())
+        .get_by_key(&params.repository_key)
+        .await?;
+    if let Some(answer) =
+        super::generic_route_gate::direct_remote(&state, &repo, &params.path).await
+    {
+        return Ok(answer);
+    }
+    if repo.repo_type == crate::models::repository::RepositoryType::Remote {
+        if let Some(refusal) =
+            super::repositories::generic_route_remote_refusal(&state.db, &repo, &params.path)
+                .await?
+        {
+            return Ok(refusal);
+        }
+    }
+
     // Look up the artifact by repository_id + path
     #[derive(sqlx::FromRow)]
     struct ArtifactRow {
@@ -427,11 +460,12 @@ pub async fn get_content(
         size_bytes: i64,
         content_type: String,
         storage_key: String,
+        checksum_sha256: String,
     }
 
     let artifact = sqlx::query_as::<_, ArtifactRow>(
         r#"
-        SELECT id, size_bytes, content_type, storage_key
+        SELECT id, size_bytes, content_type, storage_key, checksum_sha256
         FROM artifacts
         WHERE repository_id = $1 AND path = $2 AND is_deleted = false
         "#,
@@ -507,13 +541,27 @@ pub async fn get_content(
         Err(refusal) => return Ok(refusal),
     };
 
+    // An OCI manifest row records the size of the image (0 for an index), so
+    // the length of the manifest comes from storage, as on the generic
+    // download route (#5594).
+    let object_size = if crate::services::oci_manifests::is_manifest_path(&params.path) {
+        let length = crate::api::handlers::repositories::stored_object_length(
+            storage.as_ref(),
+            &artifact.storage_key,
+        )
+        .await?;
+        i64::try_from(length).unwrap_or(i64::MAX)
+    } else {
+        artifact.size_bytes
+    };
+
     // #6465: a preview reads only its first `max_bytes` (at most
     // TREE_PREVIEW_MAX_BYTES), a download streams, so neither holds the whole
-    // object in memory. The download keeps the recorded size as its
+    // object in memory. The download keeps the object's size as its
     // Content-Length, so a stream that fails partway is a truncated body the
     // client can see, not a short 200
     let (body, content_length) = match params.max_bytes {
-        Some(max) if max >= 0 && max < artifact.size_bytes => {
+        Some(max) if max >= 0 && max < object_size => {
             let bytes = storage
                 .get_range(
                     &artifact.storage_key,
@@ -524,10 +572,25 @@ pub async fn get_content(
             let len = bytes.len() as i64;
             (axum::body::Body::from(bytes), Some(len))
         }
-        _ => (
-            axum::body::Body::from_stream(storage.get_stream(&artifact.storage_key).await?),
-            (artifact.size_bytes > 0).then_some(artifact.size_bytes),
-        ),
+        _ => {
+            let stream = match crate::storage::verify::verify_row_serve(
+                storage.get_stream(&artifact.storage_key).await?,
+                &artifact.checksum_sha256,
+                &params.path,
+                object_size,
+                method == axum::http::Method::HEAD,
+                || format!("{}/{}", params.repository_key, params.path),
+            )
+            .await
+            {
+                Ok(stream) => stream,
+                Err(refusal) => return Ok(refusal),
+            };
+            (
+                axum::body::Body::from_stream(stream),
+                (object_size > 0).then_some(object_size),
+            )
+        }
     };
 
     // Detect content type: use the stored value, fall back to mime_guess
@@ -546,7 +609,7 @@ pub async fn get_content(
             (header::CONTENT_TYPE, content_type),
             (
                 header::HeaderName::from_static("x-content-size"),
-                artifact.size_bytes.to_string(),
+                object_size.to_string(),
             ),
             (
                 header::CACHE_CONTROL,
@@ -970,15 +1033,41 @@ mod tests {
 
     // ── tree_access_allowed authorization decision (#1803) ───────────────
 
+    /// Was `test_access_admin_always_allowed_even_private_out_of_scope`, which
+    /// pinned the inverted behaviour (GHSA-8jr5-m466-gr96): token scope binds
+    /// ahead of admin (#3901), so an admin token restricted to other
+    /// repositories is refused a private or internal repository outside its
+    /// scope, as `require_visible` refuses it.
     #[test]
-    fn test_access_admin_always_allowed_even_private_out_of_scope() {
-        // Admin bypasses visibility, token scope, and role grants.
+    fn test_access_admin_out_of_scope_denied_unless_public() {
+        for visibility in [
+            RepositoryVisibility::Private,
+            RepositoryVisibility::Internal,
+        ] {
+            assert!(!tree_access_allowed(
+                /* is_admin */ true, visibility, /* is_authed */ true,
+                /* token_allows */ false, /* has_role_grant */ false,
+            ));
+        }
+        // A public repository stays readable, as it is anonymously (#3704).
         assert!(tree_access_allowed(
-            /* is_admin */ true,
-            /* is_public */ RepositoryVisibility::Private,
-            /* is_authed */ true,
-            /* token_allows */ false,
-            /* has_role_grant */ false,
+            true,
+            RepositoryVisibility::Public,
+            true,
+            false,
+            false
+        ));
+    }
+
+    /// Within its scope an admin still bypasses role grants.
+    #[test]
+    fn test_access_admin_in_scope_allowed_without_grant() {
+        assert!(tree_access_allowed(
+            true,
+            RepositoryVisibility::Private,
+            true,
+            true,
+            false
         ));
     }
 
@@ -1585,5 +1674,339 @@ mod content_streaming_tests_6465 {
             Some(content.len().to_string().as_str()),
             "the preview still reports the full size"
         );
+    }
+
+    /// An OCI manifest row records the size of the image, 0 for an index, and
+    /// not the length of the manifest: an intact one is served whole with its
+    /// own length, and a changed one is refused.
+    #[tokio::test]
+    async fn content_serves_an_intact_manifest_and_index() {
+        use sha2::Digest as _;
+        const MANIFEST: &[u8] = br#"{"schemaVersion":2,"config":{"size":7},"layers":[]}"#;
+        const INDEX: &[u8] = br#"{"schemaVersion":2,"manifests":[]}"#;
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let mut answers = Vec::new();
+        for (tag, recorded, stored, image_size) in [
+            ("small", MANIFEST, MANIFEST, 7_i64),
+            ("large", MANIFEST, MANIFEST, 50 * 1024 * 1024),
+            ("index", INDEX, INDEX, 0),
+            ("changed", INDEX, MANIFEST, 0),
+        ] {
+            let digest = hex::encode(sha2::Sha256::digest(recorded));
+            let path = format!("v2/app/manifests/{tag}");
+            let id = tdh::seed_artifact_with_checksum(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("local", None),
+                &format!("test-manifests/{}", Uuid::new_v4()),
+                &path,
+                &format!("app:{tag}"),
+                tag,
+                "application/vnd.oci.image.manifest.v1+json",
+                Bytes::from_static(stored),
+                fx.user_id,
+                &digest,
+            )
+            .await;
+            sqlx::query("UPDATE artifacts SET size_bytes = $2 WHERE id = $1")
+                .bind(id)
+                .bind(image_size)
+                .execute(&fx.pool)
+                .await
+                .expect("record the image size");
+            let auth = tdh::admin_auth(fx.user_id, &fx.username);
+            answers.push(
+                tdh::send_with_headers(
+                    tdh::router_with_auth(router(), fx.state.clone(), auth),
+                    tdh::get(format!(
+                        "/content?repository_key={}&path={path}",
+                        fx.repo_key
+                    )),
+                )
+                .await,
+            );
+        }
+        fx.teardown().await;
+
+        for ((status, body, headers), want) in answers.iter().zip([MANIFEST, MANIFEST, INDEX]) {
+            assert_eq!(*status, StatusCode::OK, "{}", String::from_utf8_lossy(body));
+            assert_eq!(&body[..], want);
+            assert_eq!(
+                headers.get("content-length").and_then(|v| v.to_str().ok()),
+                Some(want.len().to_string().as_str())
+            );
+        }
+        tdh::assert_integrity_refusal(answers[3].0, &answers[3].1, MANIFEST);
+    }
+
+    /// GHSA-8jr5-m466-gr96, on the real router. Formal model
+    /// `formal/ArtifactKeeper/Auth/RepoReadGates.lean`,
+    /// `tree_within_requireVisible`.
+    ///
+    /// An admin principal whose token is restricted to repository A (an
+    /// admin-owned API token carrying the `admin` scope and a repository
+    /// restriction keeps `is_admin` through `with_scope_gated_admin`) must not
+    /// list or read private repository B outside its scope: token scope binds
+    /// ahead of admin (#3901), as in `require_visible` and search. The same
+    /// token still browses A.
+    #[tokio::test]
+    async fn scoped_admin_token_cannot_browse_private_repo_outside_scope() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_a, key_a, dir_a) = tdh::create_repo(&pool, "local", "generic").await;
+        let (repo_b, key_b, dir_b) = tdh::create_repo(&pool, "local", "generic").await;
+
+        let state = tdh::build_state(pool.clone(), dir_b.to_str().unwrap());
+        let repo_b_info = tdh::make_repo_info(repo_b, &key_b, &dir_b, "local", None);
+        tdh::seed_artifact(
+            &state,
+            &pool,
+            &repo_b_info,
+            "secret/file.txt",
+            "secret/file.txt",
+            "file.txt",
+            "1.0.0",
+            "text/plain",
+            Bytes::from_static(b"private-bytes-outside-scope"),
+            user_id,
+        )
+        .await;
+
+        let mut scoped_admin = tdh::make_auth(user_id, &username);
+        scoped_admin.is_admin = true;
+        scoped_admin.is_api_token = true;
+        scoped_admin.scopes = Some(vec!["admin".to_string()]);
+        scoped_admin.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![repo_a]);
+
+        let tree_in_scope = tdh::send(
+            tdh::router_with_auth(router(), state.clone(), scoped_admin.clone()),
+            tdh::get(format!("/?repository_key={}", key_a)),
+        )
+        .await;
+        let tree = tdh::send(
+            tdh::router_with_auth(router(), state.clone(), scoped_admin.clone()),
+            tdh::get(format!("/?repository_key={}", key_b)),
+        )
+        .await;
+        let content = tdh::send(
+            tdh::router_with_auth(router(), state.clone(), scoped_admin.clone()),
+            tdh::get(format!(
+                "/content?repository_key={}&path=secret/file.txt",
+                key_b
+            )),
+        )
+        .await;
+
+        let repo_service =
+            crate::services::repository_service::RepositoryService::new(pool.clone());
+        let repo_b_row = repo_service.get_by_id(repo_b).await.expect("repo b");
+        let visible = crate::api::handlers::repositories::require_visible(
+            &repo_b_row,
+            &Some(scoped_admin.clone()),
+            &repo_service,
+        )
+        .await;
+        let search_scope = crate::api::handlers::search::intersect_token_scope(
+            crate::models::access_scope::AccessScope::Admin,
+            &scoped_admin.access_scope(),
+        );
+
+        for repo in [repo_a, repo_b] {
+            tdh::cleanup(&pool, repo, user_id).await;
+        }
+        for dir in [&dir_a, &dir_b] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        assert_eq!(
+            repo_b_row.visibility,
+            crate::models::repository::RepositoryVisibility::Private
+        );
+        assert!(
+            matches!(visible, Err(AppError::NotFound(_))),
+            "require_visible refuses the scoped admin: {visible:?}"
+        );
+        assert!(
+            !search_scope.grants(repo_b),
+            "search drops B for the scoped admin"
+        );
+        assert_eq!(
+            tree.0,
+            StatusCode::NOT_FOUND,
+            "tree must not list private B outside the token scope"
+        );
+        assert_eq!(
+            content.0,
+            StatusCode::NOT_FOUND,
+            "tree/content must not serve B's bytes outside the token scope"
+        );
+        assert!(
+            !content
+                .1
+                .windows(b"private-bytes-outside-scope".len())
+                .any(|w| w == b"private-bytes-outside-scope"),
+            "no bytes of B in the refusal"
+        );
+        assert_eq!(
+            tree_in_scope.0,
+            StatusCode::OK,
+            "the scoped admin token still browses A, inside its scope"
+        );
+    }
+}
+
+/// `GET /tree/content` returns a stored row's bytes, so it answers an age-gated
+/// repository as the generic download routes do.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod age_gate_content_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+
+    const PATH: &str = "simple/evil/evil-1.0-py3-none-any.whl";
+
+    /// `(status, body)` of the content route for a Remote holding a rejected row. The
+    /// row is the Remote's own: a proxy-cache one is served only with its sidecar.
+    async fn content(
+        format: &str,
+        gated: bool,
+        min_age: i32,
+    ) -> Option<(StatusCode, bytes::Bytes)> {
+        let fx = tdh::Fixture::setup("remote", format).await?;
+        sqlx::query(
+            "UPDATE repositories SET upstream_url = 'http://127.0.0.1:9', is_public = true, \
+             age_gate_enabled = $1, age_gate_min_age_days = $2 WHERE id = $3",
+        )
+        .bind(gated)
+        .bind(min_age)
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("configure");
+        let storage = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
+        let state = tdh::build_state_with_proxy_and_age_gate(fx.pool.clone(), &storage, proxy);
+        let info = fx.repo_info("remote", None);
+        let storage_key = format!("stored/{}", Uuid::new_v4());
+        crate::api::handlers::proxy_helpers::put_artifact_bytes(
+            &state,
+            &info,
+            &storage_key,
+            bytes::Bytes::from_static(b"stored-bytes"),
+        )
+        .await
+        .expect("seed payload");
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, uploaded_by) \
+             VALUES ($1, $2, 'evil', '1.0', 12, 'x', 'application/zip', $3, $4)",
+        )
+        .bind(fx.repo_id)
+        .bind(PATH)
+        .bind(&storage_key)
+        .bind(fx.user_id)
+        .execute(&fx.pool)
+        .await
+        .expect("seed row");
+        sqlx::query(
+            "INSERT INTO age_gate_reviews (repository_id, package_name, package_version, status) \
+             VALUES ($1, 'evil', '1.0', 'rejected')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("reject");
+        let answer = tdh::send(
+            tdh::router_anon(router(), state),
+            tdh::get(format!(
+                "/content?repository_key={}&path={PATH}",
+                fx.repo_key
+            )),
+        )
+        .await;
+        fx.teardown().await;
+        Some(answer)
+    }
+
+    #[tokio::test]
+    async fn a_gated_remotes_rejected_file_is_refused_at_any_threshold() {
+        for min_age in [7, 0] {
+            let Some((status, body)) = content("pypi", true, min_age).await else {
+                return;
+            };
+            assert_eq!(status.as_u16(), 451, "min_age={min_age}: {body:?}");
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+            assert_eq!(json["error"], "age_gate_blocked");
+        }
+    }
+
+    /// A Remote that scans on proxy serves an enforced format's files only through the
+    /// format route, so its stored rows are refused here as on the download route.
+    #[tokio::test]
+    async fn a_scanning_remotes_stored_file_is_refused() {
+        let bytes: &[u8] = b"stored-in-the-remote";
+        for (format, scanning, refused) in [
+            ("pypi", true, true),
+            ("cargo", true, true),
+            ("pypi", false, false),
+            ("generic", true, false),
+        ] {
+            let Some(fx) = tdh::Fixture::setup("remote", format).await else {
+                return;
+            };
+            tdh::publish_repo(&fx.pool, fx.repo_id).await;
+            if scanning {
+                tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_closed").await;
+            }
+            tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("remote", None),
+                &format!("stored/{}", Uuid::new_v4()),
+                "foo/1.0.0/foo-1.0.0.bin",
+                "foo",
+                "1.0.0",
+                "application/octet-stream",
+                bytes::Bytes::from_static(bytes),
+                fx.user_id,
+            )
+            .await;
+            let (status, body) = tdh::send(
+                tdh::router_anon(router(), fx.state.clone()),
+                tdh::get(format!(
+                    "/content?repository_key={}&path=foo/1.0.0/foo-1.0.0.bin",
+                    fx.repo_key
+                )),
+            )
+            .await;
+            fx.teardown().await;
+            let case = format!("{format} scanning={scanning}: {body:?}");
+            if refused {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{case}");
+                let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+                assert_eq!(json["error"], "scan_on_proxy_route_required", "{case}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{case}");
+                assert_eq!(&body[..], bytes, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ungated_remote_and_a_format_with_no_gate_still_answer() {
+        for (format, gated) in [("pypi", false), ("generic", true)] {
+            let Some((status, body)) = content(format, gated, 7).await else {
+                return;
+            };
+            assert_eq!(status, StatusCode::OK, "{format} gated={gated}: {body:?}");
+            assert_eq!(&body[..], b"stored-bytes");
+        }
     }
 }

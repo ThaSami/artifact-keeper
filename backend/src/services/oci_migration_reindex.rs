@@ -15,7 +15,10 @@
 //! bytes to the digest-addressed `oci-manifests/<digest>` key, registers
 //! referenced blobs into `oci_blobs` (reusing each blob's existing CAS
 //! `storage_key` — the blob-serve path honors arbitrary keys), and calls
-//! the same `persist_tag_and_refs` the live push path uses.
+//! the same tag and reference writes the live push path uses, except that
+//! it never moves a tag that already exists (#6805): a tag a later push moved
+//! to a newer manifest keeps it, and the migrated manifest is registered
+//! under its digest instead.
 //!
 //! Additive-only: nothing is deleted or rewritten. Idempotent: after the
 //! first successful pass the candidate query returns zero rows (each
@@ -45,11 +48,25 @@ use crate::storage::{StorageLocation, StorageRegistry};
 /// soft-deletes exactly this shape for the image it names, so every row this
 /// repair could pick up for a deleted digest under that image is tombstoned by
 /// that delete (#4450, #4466). One definition keeps the two from drifting.
+///
+/// The one-argument form takes the row's alias, for a statement that compares
+/// two `artifacts` rows.
 macro_rules! reindex_manifest_path_shape_sql {
     () => {
-        "(a.path LIKE '%/manifest.json' \
-          OR a.path LIKE '%/list.manifest.json' \
-          OR a.path LIKE '%/manifests/%')"
+        $crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("a")
+    };
+    ($t:literal) => {
+        concat!(
+            "(",
+            $t,
+            ".path LIKE '%/manifest.json' \
+          OR ",
+            $t,
+            ".path LIKE '%/list.manifest.json' \
+          OR ",
+            $t,
+            ".path LIKE '%/manifests/%')"
+        )
     };
 }
 pub(crate) use reindex_manifest_path_shape_sql;
@@ -154,6 +171,10 @@ pub struct RepairStats {
     /// soft-deleted, leaving a tag with no live artifacts row) dropped so
     /// they 404 cleanly instead of resolving to a phantom manifest.
     pub orphan_tags_reconciled: usize,
+    /// Registered manifests whose tag already named another manifest (#6805):
+    /// the tag was left alone and the manifest registered under its digest.
+    /// Also counted in `manifests_registered`.
+    pub existing_tags_kept: usize,
 }
 
 /// Run the one-shot repair. Never errors at the function boundary — all
@@ -192,6 +213,9 @@ pub async fn run_repair(db: &PgPool, registry: Arc<StorageRegistry>) -> RepairSt
             match process_candidate(db, &registry, &candidate).await {
                 Ok(Some(counts)) => {
                     stats.manifests_registered += 1;
+                    if counts.kept_existing_tag {
+                        stats.existing_tags_kept += 1;
+                    }
                     stats.blobs_registered += counts.blobs;
                     stats.children_registered += counts.children;
                 }
@@ -244,6 +268,7 @@ pub async fn run_repair(db: &PgPool, registry: Arc<StorageRegistry>) -> RepairSt
         candidates_failed = stats.candidates_failed,
         hollow_tags_flagged = stats.hollow_tags_flagged,
         orphan_tags_reconciled = stats.orphan_tags_reconciled,
+        existing_tags_kept = stats.existing_tags_kept,
         "OCI migration reindex: complete"
     );
     stats
@@ -355,6 +380,8 @@ async fn reconcile_hollow_and_orphan_tags(db: &PgPool) -> sqlx::Result<Reconcile
 struct CandidateCounts {
     blobs: usize,
     children: usize,
+    /// The tag already named another manifest and was kept (#6805).
+    kept_existing_tag: bool,
 }
 
 #[derive(Debug)]
@@ -574,7 +601,10 @@ async fn process_candidate(
         &class,
         &crate::api::handlers::oci_v2::resolve_manifest_content_type(None, &body),
     );
-    crate::api::handlers::oci_v2::persist_tag_and_refs(
+    // #6805: insert the tag only if it is missing. This row was selected
+    // because no tag names its digest, which is also true when a later push
+    // moved the tag to a newer manifest; an upsert here would move it back.
+    let kept_digest = crate::api::handlers::oci_v2::persist_tag_if_absent_and_refs(
         db,
         candidate.repository_id,
         &image,
@@ -586,6 +616,18 @@ async fn process_candidate(
     )
     .await
     .map_err(|e| format!("persist tag and refs: {}", e))?;
+    if let Some(kept) = &kept_digest {
+        tracing::info!(
+            repository_id = %candidate.repository_id,
+            path = %candidate.path,
+            image = %image,
+            tag = %reference,
+            tag_digest = %kept,
+            migrated_digest = %digest,
+            "OCI migration reindex: tag already names another manifest; kept it \
+             and registered the migrated manifest by digest"
+        );
+    }
 
     // #2457 F2 index recursion: for an image INDEX, register each child
     // manifest from its own (present) artifacts row so multi-arch images pull.
@@ -625,6 +667,7 @@ async fn process_candidate(
     Ok(Some(CandidateCounts {
         blobs: blobs_registered,
         children: children_registered,
+        kept_existing_tag: kept_digest.is_some(),
     }))
 }
 
@@ -821,6 +864,7 @@ mod tests {
         assert_eq!(s.orphan_tags_reconciled, 0);
         assert_eq!(s.candidates_skipped, 0);
         assert_eq!(s.candidates_failed, 0);
+        assert_eq!(s.existing_tags_kept, 0);
     }
 
     #[test]
@@ -2274,6 +2318,168 @@ mod tests {
         .unwrap();
         rig.restart().await;
         assert_eq!(rig.tag("app", "v1").await, None);
+
+        rig.teardown().await;
+    }
+
+    // --- #6805: the repair must not move a tag a later push moved -----------
+
+    /// What an import from Artifactory left behind before #2457: the manifest
+    /// bytes under their CAS key and a migrated `artifacts` row at the
+    /// source-layout path `<image>/<tag>/manifest.json`, with no index rows.
+    /// Returns the digest.
+    async fn seed_source_layout_migrated_6805(
+        rig: &Rig4450,
+        image: &str,
+        tag: &str,
+        body: &[u8],
+    ) -> String {
+        use crate::services::artifact_service::ArtifactService;
+        use crate::storage::StorageBackend;
+        let hex = sha256_hex_of(body);
+        let cas_key = ArtifactService::storage_key_from_checksum(&hex);
+        rig.storage
+            .put(&cas_key, bytes::Bytes::copy_from_slice(body))
+            .await
+            .expect("seed migrated manifest bytes");
+        insert_prefix_artifact(
+            &rig.pool,
+            rig.repo_id,
+            &format!("{image}/{tag}/manifest.json"),
+            &hex,
+            &cas_key,
+            body.len() as i64,
+        )
+        .await;
+        format!("sha256:{hex}")
+    }
+
+    /// #6805 repro: an image imported from Artifactory (`OLD`, never indexed)
+    /// and a newer hosted push of the same tag (`NEW`). No tag names `OLD`,
+    /// so it is a repair candidate; the restart must leave the tag on `NEW`,
+    /// register `OLD` by digest only, and stay put on the next restart. A
+    /// migrated tag that is genuinely missing is still repaired.
+    #[tokio::test]
+    async fn reindex_keeps_a_newer_hosted_tag_6805_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _serial = tdh::oci_reindex_serial_lock().await;
+        let rig = Rig4450::setup(pool, "reidx6805").await;
+
+        let old = seed_source_layout_migrated_6805(
+            &rig,
+            "example",
+            "latest",
+            &image_manifest_4450("old-from-artifactory"),
+        )
+        .await;
+        let missing = seed_source_layout_migrated_6805(
+            &rig,
+            "other",
+            "v1",
+            &image_manifest_4450("other-from-artifactory"),
+        )
+        .await;
+        let new = rig
+            .push(
+                "example",
+                "latest",
+                &image_manifest_4450("new-hosted"),
+                OCI_MANIFEST_CT,
+            )
+            .await;
+        assert_ne!(old, new);
+        assert_eq!(
+            rig.tags_for(&old).await,
+            0,
+            "precondition: OLD is a candidate"
+        );
+
+        let stats = rig.restart().await;
+        assert_eq!(
+            rig.tag("example", "latest").await.as_deref(),
+            Some(&*new),
+            "the repair moved a newer hosted tag back to the migrated manifest"
+        );
+        assert!(stats.existing_tags_kept >= 1, "stats: {stats:?}");
+        // OLD is registered under its digest, so it is pullable by digest
+        // and no longer a candidate.
+        assert_eq!(rig.tag("example", &old).await.as_deref(), Some(&*old));
+        assert_eq!(rig.manifest_record(&old).await, 1);
+        // The genuinely missing migrated tag is still repaired.
+        assert_eq!(rig.tag("other", "v1").await.as_deref(), Some(&*missing));
+
+        rig.restart().await;
+        assert_eq!(rig.tag("example", "latest").await.as_deref(), Some(&*new));
+        assert_eq!(rig.tag("other", "v1").await.as_deref(), Some(&*missing));
+
+        rig.teardown().await;
+    }
+
+    /// #6805, with the push overlapping the repair: the tag moves to `NEW`
+    /// after the repair selected the migrated `OLD` row but before it writes
+    /// the tag. A push that lands after the repair's write moves the tag as
+    /// usual.
+    #[tokio::test]
+    async fn reindex_keeps_a_tag_pushed_during_the_repair_6805_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _serial = tdh::oci_reindex_serial_lock().await;
+        let rig = Rig4450::setup(pool, "reidx6805race").await;
+
+        let old = seed_source_layout_migrated_6805(
+            &rig,
+            "example",
+            "latest",
+            &image_manifest_4450("old-race"),
+        )
+        .await;
+        // The repair scans while the tag does not exist yet...
+        let candidates: Vec<RepairCandidate> = select_unregistered_manifests(&rig.pool)
+            .await
+            .expect("scan candidates")
+            .into_iter()
+            .filter(|c| c.repository_id == rig.repo_id)
+            .collect();
+        assert_eq!(candidates.len(), 1, "precondition: OLD is a candidate");
+
+        // ...a push moves the tag to NEW...
+        let new = rig
+            .push(
+                "example",
+                "latest",
+                &image_manifest_4450("new-race"),
+                OCI_MANIFEST_CT,
+            )
+            .await;
+
+        // ...and the repair then processes the row it selected.
+        let counts = process_candidate(&rig.pool, &rig.registry, &candidates[0])
+            .await
+            .expect("process candidate")
+            .expect("candidate registered");
+        assert!(counts.kept_existing_tag);
+        assert_eq!(
+            rig.tag("example", "latest").await.as_deref(),
+            Some(&*new),
+            "a push overlapping the repair was overwritten"
+        );
+        assert_eq!(rig.tag("example", &old).await.as_deref(), Some(&*old));
+
+        // A push after the repair moves the tag as before.
+        let newer = rig
+            .push(
+                "example",
+                "latest",
+                &image_manifest_4450("newer-race"),
+                OCI_MANIFEST_CT,
+            )
+            .await;
+        assert_eq!(rig.tag("example", "latest").await.as_deref(), Some(&*newer));
 
         rig.teardown().await;
     }

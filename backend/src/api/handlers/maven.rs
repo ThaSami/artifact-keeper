@@ -31,11 +31,15 @@ use uuid::Uuid;
 use crate::api::handlers::cache_headers;
 use crate::api::handlers::error_helpers::{map_db_err, map_storage_err};
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{
+    self, LockedPublish, PublishRepo, PublishRules, PublishTarget, TrashedRow,
+};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::error::AppError;
 use crate::formats::maven::{generate_metadata_xml, MavenCoordinates, MavenHandler};
 use crate::models::repository::{RepositoryFormat, RepositoryType};
+use crate::services::quarantine_service::HeldRows;
 
 // TODO: Remaining format handlers (beyond maven, npm, pypi, cargo) still use
 // plain-text error responses and should be migrated to AppError (#553).
@@ -78,7 +82,10 @@ const MAVEN_METADATA_CACHE_CAPACITY: u64 = 10_000;
 
 #[derive(Clone)]
 struct MavenMetadataCacheEntry {
+    /// Every version, those on hold included.
     versions: Vec<String>,
+    /// The ones a hosted index leaves out for a hold.
+    held: Vec<String>,
     last_updated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -104,6 +111,48 @@ pub async fn invalidate_maven_metadata_cache(repo_id: Uuid, group_id: &str, arti
         .await;
 }
 
+/// Drop this process's Maven caches for the `gas` (group, artifact) of
+/// `repo_id` after a delete: the generation cache of each GA, the repository's
+/// prefixes file, and the Virtual GA merges of every Virtual that reaches the
+/// repository. Shared by the local delete paths and the cross-replica
+/// listener (#6606). `virtual_ids` of `None` drops every Virtual merge.
+pub async fn forget_maven_caches_after_delete(
+    repo_id: Uuid,
+    gas: &[(String, String)],
+    virtual_ids: Option<&[Uuid]>,
+) {
+    for (group_id, artifact_id) in gas {
+        invalidate_maven_metadata_cache(repo_id, group_id, artifact_id).await;
+    }
+    invalidate_maven_prefixes_cache(repo_id).await;
+    forget_virtual_metadata_merges(virtual_ids);
+}
+
+/// Drop the Maven caches a delete of `gas` from `repo_id` made stale, on this
+/// replica and on every other one (#6606). The generation and Virtual merge
+/// caches live in each process, and a delete (REST, or a lifecycle sweep on
+/// the replica holding the scheduler lease) used to clear them on the
+/// handling replica only; the others kept listing the removed version for up
+/// to the 60 s TTL.
+pub async fn invalidate_maven_caches_after_delete(
+    db: &sqlx::PgPool,
+    repo_id: Uuid,
+    gas: &[(String, String)],
+) {
+    if gas.is_empty() {
+        return;
+    }
+    let virtual_ids = crate::services::age_gate_service::virtuals_reaching(db, repo_id).await;
+    forget_maven_caches_after_delete(repo_id, gas, virtual_ids.as_deref()).await;
+    crate::services::cache_invalidation::notify_maven_metadata_invalidated(
+        db,
+        repo_id,
+        gas,
+        virtual_ids,
+    )
+    .await;
+}
+
 /// Storage path (relative to the `maven/` format prefix) of the group/artifact
 /// `maven-metadata.xml` for one GAV, e.g.
 /// `com/example/my-lib/maven-metadata.xml`.
@@ -116,8 +165,8 @@ fn maven_metadata_object_path(group_id: &str, artifact_id: &str) -> String {
 }
 
 /// Drop the *stored* `maven-metadata.xml` document (and its checksum sidecars)
-/// for a `(repo, group, artifact)` GAV, then invalidate the in-memory
-/// generation cache.
+/// for a `(repo, group, artifact)` GAV. The caller drops the in-memory caches
+/// with [`invalidate_maven_caches_after_delete`] (#6606).
 ///
 /// `mvn deploy` uploads a verbatim `maven-metadata.xml` alongside each artifact,
 /// and the download path serves that stored document in preference to dynamic
@@ -161,7 +210,12 @@ pub async fn clear_stored_maven_metadata(
 
 /// [`clear_stored_maven_metadata`] against an already-resolved storage
 /// backend, for callers without a [`SharedState`] such as the lifecycle
-/// sweep (#6469). `None` (storage unavailable) still drops the caches.
+/// sweep (#6469). `None` means the storage is unavailable.
+///
+/// This removes the stored documents only. The caller then drops the caches,
+/// on this replica and the others, with [`invalidate_maven_caches_after_delete`]
+/// (#6606); both delete paths do, after the documents are gone, so a read in
+/// between cannot re-cache the removed version.
 pub async fn clear_stored_maven_metadata_in(
     storage: Option<&dyn crate::storage::StorageBackend>,
     repo_id: Uuid,
@@ -169,12 +223,6 @@ pub async fn clear_stored_maven_metadata_in(
     group_id: &str,
     artifact_id: &str,
 ) {
-    // Always drop the generation cache, even if there is no stored object.
-    invalidate_maven_metadata_cache(repo_id, group_id, artifact_id).await;
-    // A deploy/delete can add or remove a groupId, so the repo's prefixes
-    // file may now be stale too (#3382 review finding 6/9).
-    invalidate_maven_prefixes_cache(repo_id).await;
-
     let Some(storage) = storage else {
         return;
     };
@@ -834,6 +882,7 @@ async fn maven_local_fetch_snapshot(
         // maven-snapshot member download is recorded exactly once (#2260).
         artifact_id: Some(resolved.id),
         etag: None,
+        last_modified: None,
         stale_since: None,
     })
 }
@@ -1300,6 +1349,58 @@ async fn resolve_maven_sha1_sidecar(
     parse_maven_sha1_sidecar(&content)
 }
 
+/// [`resolve_maven_sha1_sidecar`] as the deferred commit digest of a streamed
+/// fill (#3982): it resolves alongside the body, and a warm hit never polls it.
+fn deferred_maven_sha1(
+    proxy: &Arc<crate::services::proxy_service::ProxyService>,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    path: &str,
+) -> crate::services::proxy_service::DeferredCommitDigest {
+    let proxy = Arc::clone(proxy);
+    let repo_key = repo_key.to_string();
+    let upstream_url = upstream_url.to_string();
+    let path = path.to_string();
+    async move { resolve_maven_sha1_sidecar(&proxy, repo_id, &repo_key, &upstream_url, &path).await }
+        .boxed()
+        .shared()
+}
+
+/// The commit digest each Remote member's fill of `path` is gated on when a
+/// Virtual streams it: the member's own upstream `.sha1`, as
+/// [`maven_remote_stream`] gates a direct pull. A member's cache entry is
+/// shared by both routes, so both have to apply the check before writing it.
+/// `None` for another format, a path the check does not cover, and a member
+/// with no upstream.
+pub(crate) fn maven_member_commit_digest(
+    proxy: Option<&Arc<crate::services::proxy_service::ProxyService>>,
+    path: &str,
+) -> impl Fn(&crate::models::repository::Repository) -> Option<proxy_helpers::MemberCommitDigest>
+       + Send
+       + Sync {
+    let proxy = proxy
+        .filter(|_| maven_sha1_sidecar_gate_applies(path))
+        .cloned();
+    let path = path.to_string();
+    move |member: &crate::models::repository::Repository| {
+        if member.format.handler_key() != "maven" {
+            return None;
+        }
+        let digest = deferred_maven_sha1(
+            proxy.as_ref()?,
+            member.id,
+            &member.key,
+            member.upstream_url.as_deref()?,
+            &path,
+        );
+        Some((
+            crate::services::proxy_service::CommitDigestAlgorithm::Sha1,
+            digest,
+        ))
+    }
+}
+
 /// Stream one proxied Maven file from a Remote repository's upstream through
 /// the proxy cache (the unscanned serve; the caller records the download).
 ///
@@ -1326,7 +1427,7 @@ async fn resolve_maven_sha1_sidecar(
 /// repository, which has no classifier arm). `Maven` also classifies a
 /// `gradle`-format repository correctly — both share
 /// `cache_classifier::classify_maven`.
-async fn maven_remote_stream(
+pub(crate) async fn maven_remote_stream(
     proxy: &Arc<crate::services::proxy_service::ProxyService>,
     repo_id: Uuid,
     repo_key: &str,
@@ -1335,22 +1436,7 @@ async fn maven_remote_stream(
     is_head: bool,
 ) -> Result<Response, Response> {
     if maven_sha1_sidecar_gate_applies(path) {
-        let proxy_for_sidecar = Arc::clone(proxy);
-        let sidecar_repo_key = repo_key.to_string();
-        let sidecar_upstream = upstream_url.to_string();
-        let sidecar_path = path.to_string();
-        let digest = async move {
-            resolve_maven_sha1_sidecar(
-                &proxy_for_sidecar,
-                repo_id,
-                &sidecar_repo_key,
-                &sidecar_upstream,
-                &sidecar_path,
-            )
-            .await
-        }
-        .boxed()
-        .shared();
+        let digest = deferred_maven_sha1(proxy, repo_id, repo_key, upstream_url, path);
         let gated_repo = proxy_helpers::build_remote_repo_with_format(
             repo_id,
             repo_key,
@@ -1517,6 +1603,26 @@ fn maven_curation_target(path: &str) -> Option<(String, Option<String>)> {
             .ok()
             .map(|c| c.version);
     Some((pkg, version))
+}
+
+/// The `members` of a Virtual whose own curation rules allow the file at
+/// `path` (GHSA-hm87-38mh-69vr). A checksum or signature follows the file it
+/// describes, so it comes from a member that may serve that file. A path that
+/// names no coordinate keeps every member.
+async fn maven_curation_members(
+    state: &SharedState,
+    members: Vec<crate::models::repository::Repository>,
+    path: &str,
+) -> Result<Vec<crate::models::repository::Repository>, Response> {
+    let path = crate::services::proxy_service::normalize_cache_path(path);
+    let file = parse_checksum_path(path).map_or(path, |(base, _)| base);
+    let file = file.strip_suffix(".asc").unwrap_or(file);
+    let Some((package, version)) = maven_curation_target(file) else {
+        return Ok(members);
+    };
+    proxy_helpers::curation_allowed_members(&state.db, members, &package, version.as_deref())
+        .await
+        .map_err(|block| block.into_rest_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -1796,6 +1902,42 @@ async fn maven_member_age_gate(
     }
 }
 
+/// This format's decision for a generic route's path, read by the same
+/// [`crate::services::age_gate_maven::gate_target`] this route gates with. `None` when
+/// it names no gated version: `maven-metadata.xml`, which this route filters, a path
+/// that is no coordinate, or a `-SNAPSHOT`.
+pub(crate) async fn generic_route_age_gate(
+    state: &SharedState,
+    repo: &crate::models::repository::Repository,
+    path: &str,
+    as_virtual_member: bool,
+) -> Option<Result<proxy_helpers::AgeGateOutcome<()>, Response>> {
+    use proxy_helpers::AgeGateOutcome;
+    crate::services::age_gate_maven::gate_target(path)?;
+    Some(match maven_member_age_gate(state, repo, path).await {
+        Ok(None) => Ok(AgeGateOutcome::Allowed),
+        Ok(Some(resp)) if as_virtual_member && resp.status() == StatusCode::NOT_FOUND => {
+            Ok(AgeGateOutcome::NotHosted)
+        }
+        Ok(Some(resp)) | Err(resp) => Err(resp),
+    })
+}
+
+/// This format's curation decision for a generic route's path, by the same
+/// [`maven_curation_target`] this route uses. A path that names no package passes, as
+/// it does on this route.
+pub(crate) async fn generic_route_curation(
+    state: &SharedState,
+    repo: &crate::models::repository::Repository,
+    path: &str,
+) -> Option<Result<(), Response>> {
+    let Some((package, version)) = maven_curation_target(path) else {
+        return Some(Ok(()));
+    };
+    let info = proxy_helpers::repo_info_from_member(repo);
+    Some(proxy_helpers::enforce_curation(&state.db, &info, &package, version.as_deref()).await)
+}
+
 /// Keep the most telling refusal of a Virtual's gated members: a 451 (some
 /// member withholds the version) over a 503 (some member could not date it)
 /// over a 404 (some member's upstream has no such version).
@@ -1979,7 +2121,12 @@ async fn maven_filter_listing(
     // undated (POM dating), and whether it did, i.e. whether the next pass
     // could list more (#6284).
     let mut memo_key: Option<gate::ListingMemoKey> = None;
+    // Before the gate state is read, see `remember_listing_since`.
+    let epoch = crate::services::age_gate_service::decision_epoch();
     let mut left_undated = false;
+    // The versions this pass left undated without reading their POM: past
+    // the probe budget, or on a checksum request, which has none (#6786).
+    let mut unprobed: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Held from the memo check to the memo store, so concurrent passes over
     // one document serve one result (#6284).
     let mut _pass_in_flight: Option<tokio::sync::OwnedMutexGuard<()>> = None;
@@ -2088,8 +2235,12 @@ async fn maven_filter_listing(
                     }
                 }
                 left_undated = known.iter().any(Option::is_none);
+                let probed: std::collections::HashSet<usize> = undated.iter().copied().collect();
                 let mut out = Vec::with_capacity(targets.len());
-                for (target, published) in targets.iter().zip(known) {
+                for (i, (target, published)) in targets.iter().zip(known).enumerate() {
+                    if published.is_none() && !probed.contains(&i) {
+                        unprobed.insert(target.version.clone());
+                    }
                     out.push((target.version.clone(), published));
                 }
                 out
@@ -2097,8 +2248,13 @@ async fn maven_filter_listing(
         }
     };
 
+    // #6786: a version this pass did not try to date is withheld from the
+    // listing but gets no pending review here. Nothing says it is young; a
+    // later pass dates it, and a download of it dates it from its own POM and
+    // records a review when it is. A version whose POM was read and gave no
+    // date is still reviewed: that review is one an admin can act on.
     let blocked = svc
-        .evaluate_versions_batch(&params, &package, &versions)
+        .evaluate_versions_batch_except(&params, &package, &versions, &unprobed)
         .await
         .map_err(|e| e.into_response())?;
     let served = if blocked.is_empty() {
@@ -2114,7 +2270,9 @@ async fn maven_filter_listing(
     // this is a backstop): every client in the window gets the same bytes and
     // checksums.
     let served = match memo_key {
-        Some(key) if left_undated && probe => gate::remember_listing(key, served).await,
+        Some(key) if left_undated && probe => {
+            gate::remember_listing_since(epoch, key, served).await
+        }
         _ => served,
     };
     Ok(FilteredListing {
@@ -2406,8 +2564,9 @@ async fn maven_remote_sha1(
 /// count a hosted winner once, and state the checksums of the member that
 /// actually served, never another member's.
 ///
-/// A Remote member's fill on this path is not gated on its sidecar, so unlike
-/// [`maven_remote_stream`] the two can disagree if the upstream's do. The
+/// A Remote member's fill is gated on its sidecar
+/// ([`maven_member_commit_digest`]), but a body that failed the check is still
+/// streamed, so the two can disagree if the upstream's do. The
 /// client then fails the download on the header exactly as it would on the
 /// `.sha1` it would otherwise request from that member.
 ///
@@ -2985,6 +3144,16 @@ async fn download(
                 key_scheme.scoped_read_key(&repo.storage_backend, "maven", repo.id, &path)
             {
                 if let Ok(content) = storage.get(&scoped_key).await {
+                    // The file the checksum names has no row, so nothing was
+                    // gated above: its version decides, as for the file.
+                    // The answer is the file's own 409 or 403, on purpose not the
+                    // 404 that `gate_checksum_target` gives for a file with a row.
+                    if hosted_target.is_none() {
+                        super::maven_proxy::enforce_rowless_file_gate(
+                            &state.db, repo.id, base_path,
+                        )
+                        .await?;
+                    }
                     return Ok(Response::builder()
                         .status(StatusCode::OK)
                         .header(CONTENT_TYPE, "text/plain")
@@ -3005,6 +3174,10 @@ async fn download(
         {
             // First try to find a stored checksum file
             if let Ok(content) = storage.get(&checksum_storage_key).await {
+                if hosted_target.is_none() {
+                    super::maven_proxy::enforce_rowless_file_gate(&state.db, repo.id, base_path)
+                        .await?;
+                }
                 return Ok(Response::builder()
                     .status(StatusCode::OK)
                     .header(CONTENT_TYPE, "text/plain")
@@ -3143,6 +3316,12 @@ async fn download(
                 all_members,
             )
             .await?;
+            // A locally owned G:A:V asks no Remote member, so no rule applies.
+            let members = if local_owns {
+                members
+            } else {
+                maven_curation_members(&state, members, &path).await?
+            };
             // #4702: a Remote member whose age gate withholds the version is
             // skipped; if no other member answers, its 451 is the answer.
             let mut age_refusal: Option<Response> = None;
@@ -3690,6 +3869,7 @@ async fn fetch_maven_metadata_bytes(
                                                 member.id,
                                                 &group_id,
                                                 &artifact_id,
+                                                HeldRows::Listed,
                                             )
                                             .await
                                             .ok(),
@@ -3916,8 +4096,14 @@ async fn fetch_maven_metadata_bytes(
     }
 
     if let Some((group_id, artifact_id)) = parse_metadata_path(path) {
-        if let Ok(xml) =
-            generate_metadata_for_artifact(&state.db, repo.id, &group_id, &artifact_id).await
+        if let Ok(xml) = generate_metadata_for_artifact(
+            &state.db,
+            repo.id,
+            &group_id,
+            &artifact_id,
+            HeldRows::LeftOut,
+        )
+        .await
         {
             return Ok((Bytes::from(xml), marks));
         }
@@ -4315,7 +4501,7 @@ async fn serve_maven_prefixes_bytes(
 /// appear here, which matters: a GA-level `maven-metadata.xml` has one segment
 /// too few and would collapse `/com/acme` to `/com`.
 ///
-/// Served by `idx_artifacts_repo_path` (migration 110). This is one row per
+/// Served by `idx_artifacts_repo_path_pattern` (migration 110). This is one row per
 /// artifact file rather than one per component, but it stays an index scan
 /// with no `artifact_metadata` jsonb probe, and the result is cached for 60s
 /// by [`MAVEN_PREFIXES_CACHE`].
@@ -4363,11 +4549,15 @@ fn metadata_cache_error_response(err: &str) -> Response {
     )
 }
 
+/// The generated `maven-metadata.xml` of one artifact in one repository. The
+/// merge of a Virtual asks for the `held` versions too: `latest`, `release`
+/// and a version range would otherwise move to another member's version.
 async fn generate_metadata_for_artifact(
     db: &PgPool,
     repo_id: uuid::Uuid,
     group_id: &str,
     artifact_id: &str,
+    held: HeldRows,
 ) -> Result<String, Response> {
     let entry = MAVEN_METADATA_CACHE
         .try_get_with(
@@ -4377,13 +4567,16 @@ async fn generate_metadata_for_artifact(
         .await
         .map_err(|err: Arc<String>| metadata_cache_error_response(&err))?;
 
-    if entry.versions.is_empty() {
+    let mut versions = entry.versions.clone();
+    if held == HeldRows::LeftOut {
+        versions.retain(|version| !entry.held.contains(version));
+    }
+    if versions.is_empty() {
         return Err(AppError::NotFound("No versions found".to_string()).into_response());
     }
 
     use crate::formats::maven_version;
 
-    let versions = entry.versions.clone();
     let sorted = maven_version::sort_maven_versions(&versions);
     let latest = sorted.last().unwrap().clone();
     let release = maven_version::latest_release(&sorted).cloned();
@@ -4414,9 +4607,13 @@ async fn load_maven_metadata_entry(
 ) -> Result<Arc<MavenMetadataCacheEntry>, String> {
     use sqlx::Row;
 
-    let versions: Vec<String> = sqlx::query(
+    let (held_files, held_versions) = held_version_files(db, repo_id, group_id, artifact_id)
+        .await
+        .map_err(|e| format!("db error: {}", e))?;
+
+    let rows: Vec<(String, bool)> = sqlx::query_as(
         r#"
-        SELECT DISTINCT a.version
+        SELECT a.version, BOOL_AND(a.id = ANY($4) OR a.version = ANY($5))
         FROM artifacts a
         JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1
@@ -4425,17 +4622,23 @@ async fn load_maven_metadata_entry(
           AND am.metadata->>'groupId' = $2
           AND am.metadata->>'artifactId' = $3
           AND a.version IS NOT NULL
+        GROUP BY a.version
         "#,
     )
     .bind(repo_id)
     .bind(group_id)
     .bind(artifact_id)
+    .bind(&held_files)
+    .bind(&held_versions)
     .fetch_all(db)
     .await
-    .map_err(|e| format!("db error: {}", e))?
-    .into_iter()
-    .filter_map(|row| row.try_get::<Option<String>, _>("version").ok().flatten())
-    .collect();
+    .map_err(|e| format!("db error: {}", e))?;
+    let held = rows
+        .iter()
+        .filter(|(_, held)| *held)
+        .map(|(version, _)| version.clone())
+        .collect();
+    let versions = rows.into_iter().map(|(version, _)| version).collect();
 
     let last_updated_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query(
         r#"
@@ -4462,8 +4665,74 @@ async fn load_maven_metadata_entry(
 
     Ok(Arc::new(MavenMetadataCacheEntry {
         versions,
+        held,
         last_updated_at,
     }))
+}
+
+/// What a hold leaves out of an artifact's version list: the ids of the held
+/// files, and the release versions that are left out whole.
+///
+/// A version is one row per file. A release is left out when its main file or
+/// its POM (`<artifactId>-<version>.<extension>`) is held, because a build
+/// cannot do without them. A SNAPSHOT version also holds older builds, so it
+/// is left out only when every file of it is held, which the ids decide.
+///
+/// The files are found by path, not by their Maven metadata: a row an older
+/// release wrote can lack the metadata while its version is listed through
+/// another file.
+async fn held_version_files(
+    db: &PgPool,
+    repo_id: Uuid,
+    group_id: &str,
+    artifact_id: &str,
+) -> Result<(Vec<Uuid>, Vec<String>), sqlx::Error> {
+    type HeldRow = (
+        Uuid,
+        String,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    );
+
+    let directory = format!("{}/{artifact_id}/", group_id.replace('.', "/"));
+    let rows: Vec<HeldRow> = sqlx::query_as(concat!(
+        "SELECT a.id, a.path, a.quarantine_status, a.quarantine_until FROM artifacts a \
+         WHERE a.repository_id = $1 AND a.is_deleted = false \
+           AND (a.path LIKE $2 ESCAPE '\\' OR a.path LIKE '/' || $2 ESCAPE '\\') AND ",
+        crate::services::index_time::pending_row_held_sql!("a"),
+    ))
+    .bind(repo_id)
+    .bind(format!("{}%", escape_like_literal(&directory)))
+    .fetch_all(db)
+    .await?;
+
+    let now = chrono::Utc::now();
+    let mut ids = Vec::new();
+    let mut versions = Vec::new();
+    for (id, path, status, until) in rows {
+        if crate::services::quarantine_service::check_download_allowed(
+            status.as_deref(),
+            until,
+            now,
+        )
+        .is_ok()
+        {
+            continue;
+        }
+        ids.push(id);
+        let Some((version, file)) = path
+            .trim_start_matches('/')
+            .strip_prefix(&directory)
+            .and_then(|rest| rest.split_once('/'))
+        else {
+            continue;
+        };
+        if !version.ends_with("-SNAPSHOT") && file.starts_with(&format!("{artifact_id}-{version}."))
+        {
+            versions.push(version.to_string());
+        }
+    }
+    Ok((ids, versions))
 }
 
 /// Whether `repository_id` holds a soft-deleted `artifacts` row at `path`.
@@ -4749,6 +5018,16 @@ async fn serve_artifact(
                     state.proxy_service.as_deref()
                 };
 
+                // GHSA-hm87-38mh-69vr: the gate in `download` read the
+                // Virtual's own curation only; each Remote member's rules
+                // decide whether it serves. With every Remote member disabled
+                // there is nothing to decide.
+                let members = if proxy_for_virtual.is_some() {
+                    maven_curation_members(state, members, path).await?
+                } else {
+                    members
+                };
+
                 // #4702: Remote members whose age gate withholds this version
                 // never serve it; when no other member has it, the client gets
                 // that gate's 451. A locally owned GAV disables every Remote
@@ -4846,6 +5125,11 @@ async fn serve_artifact(
                     }
                 };
 
+                // A Remote member's fill is gated on its own `.sha1`, as a
+                // direct pull from that member is.
+                let member_digest = maven_member_commit_digest(state.proxy_service.as_ref(), path);
+                let member_digest = &member_digest;
+
                 // #4100: a scanning Remote member serves its package archive
                 // through the scan gate (stricter-of-two policy, see
                 // `walk_virtual_members_with_scan`); runs of non-scanning
@@ -4871,6 +5155,7 @@ async fn serve_artifact(
                             path,
                             Some(ctx),
                             local_fetch,
+                            Some(member_digest),
                         )
                         .await
                         {
@@ -4931,6 +5216,7 @@ async fn serve_artifact(
                     path,
                     Some(ctx),
                     local_fetch,
+                    Some(member_digest),
                 )
                 .await
                 {
@@ -4978,7 +5264,7 @@ async fn serve_artifact(
             // inserts its `artifacts` row in the same request. A REAL artifact
             // coordinate reaching this point with no live row therefore has no
             // publish behind it — it is the object of an upload whose ledger
-            // transaction failed (see `discard_failed_maven_publish`), and the
+            // transaction failed and whose cleanup did not run, and the
             // scoped prefix must not turn that rejected deploy into a 200. Only
             // the two path classes the scoped read exists for are served here;
             // published artifacts resolve through their row above.
@@ -4994,6 +5280,8 @@ async fn serve_artifact(
                         .storage_for_repo(&repo.storage_location())
                         .map_err(|e| e.into_response())?;
                     if let Ok(stream) = storage.get_stream(&scoped_key).await {
+                        super::maven_proxy::enforce_rowless_file_gate(&state.db, repo.id, path)
+                            .await?;
                         let ct = content_type_for_path(path);
                         return Ok(Response::builder()
                             .status(StatusCode::OK)
@@ -5023,6 +5311,9 @@ async fn serve_artifact(
                     .storage_for_repo(&repo.storage_location())
                     .map_err(|e| e.into_response())?;
                 if let Ok(stream) = storage.get_stream(&legacy_storage_key).await {
+                    // The file has no row, so the hold and the scan policy of
+                    // its version's main file decide.
+                    super::maven_proxy::enforce_rowless_file_gate(&state.db, repo.id, path).await?;
                     let ct = content_type_for_path(path);
                     return Ok(Response::builder()
                         .status(StatusCode::OK)
@@ -5350,137 +5641,90 @@ fn should_enqueue_maven_sync_tasks(headers: &HeaderMap) -> bool {
     !super::is_replication_request(headers)
 }
 
-/// Lock-name namespace of [`lock_maven_publish_key`].
-const MAVEN_PUBLISH_LOCK_NAMESPACE: &str = "maven-publish";
-
-/// Take the transaction-scoped lock that serialises every decision about the
-/// object at one hosted Maven storage key (#4837).
-///
-/// Two holders exist: the publishing transaction of `upload` (which holds it
-/// across the storage write, so a competing first upload cannot overwrite the
-/// winner's object, #4892) and the cleanup in
-/// [`discard_failed_maven_publish`]. The lock name is the physical object:
-/// backend plus key, plus the repository id on repo-isolated backends
-/// (filesystem), where the same key string in two repositories names two
-/// different objects. A hash collision between two names only serialises two
-/// unrelated publishes; it never lets two holders of one name overlap.
-async fn lock_maven_publish_key(
-    conn: &mut sqlx::PgConnection,
+/// Whether a row of the repository, live or deleted, names `storage_key`.
+async fn row_names_key(
+    db: impl sqlx::PgExecutor<'_>,
     repository_id: Uuid,
-    storage_backend: &str,
     storage_key: &str,
-) -> Result<(), sqlx::Error> {
-    super::publish_lock::lock_publish_key(
-        conn,
-        MAVEN_PUBLISH_LOCK_NAMESPACE,
-        repository_id,
-        storage_backend,
-        storage_key,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM artifacts WHERE repository_id = $1 AND storage_key = $2)",
     )
+    .bind(repository_id)
+    .bind(storage_key)
+    .fetch_one(db)
     .await
 }
 
-/// Discard the object a hosted Maven upload wrote when the publish it was
-/// written for never commits (#4837).
+/// `rules` for the publish that holds `claim`: with [`PublishRules::own_keys`]
+/// when the key was this repository's before the request. Either the claim is
+/// older, or a row of the repository names the key (migration 163 left a key
+/// with two live owners, or with deleted rows only, without a claim).
 ///
-/// `upload` now stores the bytes INSIDE the transaction that inserts the
-/// `artifacts` and `artifact_metadata` rows (#4892), while holding
-/// [`lock_maven_publish_key`]. If that transaction fails after the write, or
-/// its commit fails, the client gets an error while the object may stay at
-/// `storage_key`, and the download path's row-less storage fallbacks would
-/// keep serving the rejected deploy, outside the catalog's quarantine, scan,
-/// lifecycle and download accounting.
-///
-/// # Concurrent publishes of the same key
-///
-/// Every upload of one coordinate writes the same key. This cleanup and a
-/// publishing transaction both hold [`lock_maven_publish_key`] for the key:
-///
-/// * The publishing transaction holds the lock across its storage write and
-///   its commit. A competing first upload therefore waits before it can
-///   write, then sees the winner's committed row for an immutable coordinate
-///   and answers 409 without touching the winner's object. There is no
-///   post-write restore window left for a cleanup to race into.
-/// * The cleanup decides under the same lock: a live `artifacts` row naming
-///   the key means a publish has committed, and the object is left alone.
-///   While a publish transaction holds the lock the cleanup waits, and it then
-///   sees that transaction's committed row (or its rollback, in which case the
-///   failed upload runs its own cleanup).
-///
-/// The guarantee: an `artifacts` row that commits always names an object
-/// that was present when it committed, and an object left with no row is
-/// one no publish is still going to claim.
-///
-/// The lock is held across the storage delete, which only happens on this
-/// failure path. A republishable `-SNAPSHOT` overwrite writes its new bytes
-/// to an already-published artifact's key, so the live-row rule also keeps a
-/// failed republish from deleting a published artifact's object.
-///
-/// Best-effort by design: the caller is already returning the failure that
-/// triggered this, and a cleanup error must never replace that response. Any
-/// error before the delete keeps the object (fail closed). The flat-key claim
-/// is released only after the object is gone, in the same locked
-/// transaction: releasing it on a failed delete would let another repository
-/// claim, and then be served, bytes this repository could not reclaim
-/// (#2584). A delete that fails leaves an object with no catalog row, which
-/// the row-driven orphan sweep cannot see, so the warning names the key.
-async fn discard_failed_maven_publish(
+/// A key that was claimed just now may hold bytes that only the deleted row of
+/// another repository speaks for, so there the ownership guard stays.
+async fn rules_for_key<'a>(
     db: &PgPool,
-    storage: &Arc<dyn crate::storage::StorageBackend>,
-    repository_id: Uuid,
-    storage_backend: &str,
+    repo: &RepoInfo,
     storage_key: &str,
     claim: crate::services::maven_flat_attribution::FlatKeyWriteClaim,
-) {
-    let result: Result<(), String> = async {
-        let mut tx = db.begin().await.map_err(|e| e.to_string())?;
-        lock_maven_publish_key(&mut tx, repository_id, storage_backend, storage_key)
+    rules: PublishRules<'a>,
+) -> Result<PublishRules<'a>, Response> {
+    let own = !claim.needs_release_on_failure()
+        || row_names_key(db, repo.id, storage_key)
             .await
-            .map_err(|e| e.to_string())?;
-        let still_published = super::publish_lock::object_still_published(
-            &mut tx,
-            repository_id,
-            storage_backend,
-            storage_key,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        if still_published {
+            .map_err(map_db_err)?;
+    Ok(if own { rules.own_keys() } else { rules })
+}
+
+/// Release the flat-key claim of a hosted publish that did not commit (#4837),
+/// once [`LockedPublish`] has settled its object. Kept, the claim would hold
+/// the key against every other repository for bytes that were never published
+/// (V3b, #2584).
+///
+/// Decides under the key's publish lock. The claim stays when a row of this
+/// repository names the key, and when the object this publish `stored` is still
+/// there because its delete failed: released then, another repository could
+/// claim, and be served, bytes this one left behind (#2584). An object that was
+/// there before is not this repository's to claim. Best-effort: the caller
+/// already has the failure to answer.
+async fn release_claim_of_failed_publish(
+    db: &PgPool,
+    storage: &Arc<dyn crate::storage::StorageBackend>,
+    repo: &RepoInfo,
+    storage_key: &str,
+    claim: crate::services::maven_flat_attribution::FlatKeyWriteClaim,
+    stored: bool,
+) {
+    if !claim.needs_release_on_failure() {
+        return;
+    }
+    let repo = PublishRepo::from(repo);
+    let released: crate::error::Result<()> = async {
+        let mut tx = db.begin().await?;
+        let wait = publish_lock::PUBLISH_LOCK_WAIT;
+        publish_lock::lock_publish(&mut tx, &repo, None, [storage_key], wait).await?;
+        let named = row_names_key(&mut *tx, repo.id, storage_key).await?;
+        if named || (stored && storage.exists(storage_key).await?) {
             return Ok(());
         }
-        if let Err(e) = storage.delete(storage_key).await {
-            warn!(
-                error = %e,
-                storage_key = %storage_key,
-                "failed to remove the object of an uncommitted Maven publish; it stays \
-                 unreferenced in storage and needs manual cleanup"
-            );
-            return Ok(());
-        }
-        if let Err(e) = crate::services::maven_flat_attribution::release_flat_key_claim(
+        crate::services::maven_flat_attribution::release_flat_key_claim(
             &mut *tx,
             claim,
-            repository_id,
-            storage_backend,
+            repo.id,
+            &repo.location.backend,
             storage_key,
         )
-        .await
-        {
-            warn!(
-                error = %e,
-                storage_key = %storage_key,
-                "failed to release flat-key write claim after a failed Maven publish; \
-                 a later write or the migration-163 backfill will reconcile it"
-            );
-        }
-        tx.commit().await.map_err(|e| e.to_string())
+        .await?;
+        Ok(tx.commit().await?)
     }
     .await;
-    if let Err(e) = result {
+    if let Err(e) = released {
         warn!(
             error = %e,
             storage_key = %storage_key,
-            "could not settle the object of a failed Maven publish; keeping it"
+            "failed to release flat-key write claim after a failed Maven publish; \
+             a later write or the migration-163 backfill will reconcile it"
         );
     }
 }
@@ -5516,6 +5760,12 @@ async fn upload(
     .map_err(|e| proxy_helpers::internal_error("Database", e))?
     .unwrap_or(false);
     proxy_helpers::reject_direct_upload_if_promotion_only(promotion_only, auth.is_admin)?;
+
+    // Storage drops empty and `.` segments, so another spelling of a
+    // published path would pass the duplicate and checksum checks below, which
+    // compare the path as sent, and overwrite the published object.
+    crate::services::upload_service::validate_artifact_path(&path)
+        .map_err(|e| AppError::Validation(e.to_string()).into_response())?;
 
     // #2624: on shared cloud namespaces new objects are written under a
     // repository-scoped key (`maven/{repository_id}/{path}`) so the physical
@@ -5726,30 +5976,21 @@ async fn upload(
     // (#4476).
     let republishable = crate::services::cache_classifier::maven_coordinate_is_republishable(&path);
 
-    if existing.is_some() {
-        if !republishable {
-            return Err(AppError::Conflict("Artifact already exists".to_string()).into_response());
-        }
-        // A republishable coordinate (a SNAPSHOT file, maven-metadata) is
-        // rewritten in place by the `ON CONFLICT` upsert below (#3587) — no
-        // preflight DELETE, which was itself the race: two concurrent PUTs of
-        // the same path both saw no row, both INSERTed, and the loser surfaced
-        // the `artifacts_repository_id_path_key` violation as a 500.
+    // A live row at a republishable coordinate (a SNAPSHOT file,
+    // maven-metadata) is rewritten in place by the `ON CONFLICT` upsert below
+    // (#3587). A deleted row that gives way is purged under the publish lock,
+    // unless this is a release-immutability swap (delete + re-upload of
+    // DIFFERENT bytes to an immutable coordinate), which is rejected.
+    let taken = || AppError::Conflict("Artifact already exists".to_string()).into_response();
+    let rules = PublishRules::new(TrashedRow::Released(&RepositoryFormat::Maven), taken)
+        .storage_errors(map_storage_err);
+    let rules = if republishable {
+        rules.rewriting_live()
+    } else if existing.is_some() {
+        return Err(taken());
     } else {
-        // Clean up any soft-deleted artifact at the same path so the
-        // UNIQUE(repository_id, path) constraint doesn't block re-upload —
-        // unless this is a release-immutability swap (delete + re-upload of
-        // DIFFERENT bytes to an immutable coordinate), which is rejected.
-        super::cleanup_soft_deleted_artifact_checked(
-            &state.db,
-            &crate::models::repository::RepositoryFormat::Maven,
-            repo.id,
-            &path,
-            &checksum_sha256,
-        )
-        .await
-        .map_err(|e| e.into_response())?;
-    }
+        rules
+    };
 
     // Refuse an over-quota upload before claiming the key or writing its
     // bytes (#4422).
@@ -5815,6 +6056,9 @@ async fn upload(
     // repository first publish cannot race us (#2586). The claim is re-asserted
     // inside the publishing transaction below, under the per-key lock, because
     // a concurrent failed publish's cleanup may have released it in between.
+    // The staged stream is opened first so a local scratch-file failure never
+    // claims.
+    let write = staged.prepare_write().await?;
     let flat_key_claim = crate::services::maven_flat_attribution::claim_flat_key_for_write(
         &state.db,
         repo.id,
@@ -5830,82 +6074,52 @@ async fn upload(
     // would otherwise leave a live artifact with no Maven metadata, and a
     // concurrent republish must never observe the row without it.
     //
-    // #4837/#4892: the storage write runs INSIDE this transaction, after
-    // `lock_maven_publish_key`. Two first uploads of one immutable coordinate
-    // therefore serialise here, and the second one sees the first one's
-    // committed row under the lock BEFORE its write, so it answers 409
-    // without ever touching the winner's object. The winner writes under the
-    // same lock, so no overlapping upload or failed-publish cleanup can
-    // replace the bytes the row names. Every failure after the write rolls the
-    // row back and runs `discard_failed_maven_publish`, which takes the same
-    // lock and removes the now-unreferenced object.
+    // #4837/#4892: the file is stored inside that transaction, under the key's
+    // publish lock, so the loser of two first uploads of one immutable
+    // coordinate answers 409 without touching the winner's object.
+    let target = PublishTarget {
+        path: Some(&path),
+        storage_key: &storage_key,
+        checksum_sha256: &checksum_sha256,
+        size_bytes,
+    };
+    let mut stored = false;
     let published: Result<(uuid::Uuid, chrono::DateTime<chrono::Utc>), Response> = async {
-        let mut tx = state.db.begin().await.map_err(map_db_err)?;
-        lock_maven_publish_key(&mut tx, repo.id, &repo.storage_backend, &storage_key)
-            .await
-            .map_err(map_db_err)?;
-        // Decide the race for an immutable coordinate under the lock, BEFORE
-        // the write: every hosted publish of this key holds the lock across
-        // its write and its commit, so a row committed by a competing first
-        // upload is visible here, and the loser answers 409 without touching
-        // the winner's object (#4892). The upsert below keeps its
-        // `WHERE false` guard as the backstop for writers that do not take
-        // this lock.
-        if !republishable {
-            let taken: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM artifacts \
-                 WHERE repository_id = $1 AND path = $2 AND is_deleted = false)",
+        let rules = rules_for_key(&state.db, &repo, &storage_key, flat_key_claim, rules).await?;
+        let mut publish = LockedPublish::begin(&state, &repo, rules, &[target]).await?;
+        let outcome = async {
+            // Re-assert the attribution claim under the lock: a cleanup that ran
+            // between the pre-write claim above and this transaction may have
+            // released it. The row and this claim commit or roll back together.
+            crate::services::maven_flat_attribution::claim_flat_key_for_write_on(
+                publish.tx()?,
+                repo.id,
+                &repo.storage_backend,
+                &storage_key,
             )
-            .bind(repo.id)
-            .bind(&path)
-            .fetch_one(&mut *tx)
             .await
-            .map_err(map_db_err)?;
-            if taken {
-                return Err(
-                    AppError::Conflict("Artifact already exists".to_string()).into_response()
-                );
-            }
-        }
-        // Re-assert the attribution claim under the lock: a cleanup that ran
-        // between the pre-write claim above and this transaction may have
-        // released it. The row and this claim commit or roll back together.
-        crate::services::maven_flat_attribution::claim_flat_key_for_write_on(
-            &mut tx,
-            repo.id,
-            &repo.storage_backend,
-            &storage_key,
-        )
-        .await
-        .map_err(|e| e.into_response())?;
+            .map_err(|e| e.into_response())?;
 
-        // Store the file while holding only this key's publish lock. The
-        // repository-wide locks this transaction takes next (the quota
-        // admission's ledger and project rows, and the usage-ledger row the
-        // `artifacts` insert trigger updates) are acquired after the write,
-        // so a slow object write never stalls other uploads into the same
-        // repository or project. The bytes are streamed from the staged
-        // scratch file, not a heap buffer (#2517), or copied server-side from
-        // the staging object on the backend (#3916).
-        staged
-            .prepare_write()
-            .await?
-            .write(storage.as_ref(), &storage_key)
-            .await
-            .map_err(map_storage_err)?;
+            // The bytes are streamed from the staged scratch file, not a heap
+            // buffer (#2517), or copied server-side from the staging object on the
+            // backend (#3916).
+            stored = true;
+            publish.put(&storage_key, write).await?;
 
-        super::publish_quota::admit_publish_in_tx(&mut tx, &state.db, repo.id, &path, size_bytes)
-            .await?;
-        let (artifact_id, artifact_created): (uuid::Uuid, chrono::DateTime<chrono::Utc>) =
-            sqlx::query_as(
-                r#"
+            publish.admit_row(&path, size_bytes).await?;
+            let tx = publish.tx()?;
+            let (artifact_id, artifact_created): (uuid::Uuid, chrono::DateTime<chrono::Utc>) =
+                sqlx::query_as(concat!(
+                    r#"
                 INSERT INTO artifacts (
                     repository_id, path, name, version, size_bytes,
                     checksum_sha256, checksum_sha1, checksum_md5,
                     content_type, storage_key, uploaded_by
                 )
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                ON CONFLICT (repository_id, path) DO UPDATE SET
+                ON CONFLICT (repository_id, path) DO UPDATE SET "#,
+                    crate::services::quarantine_service::upsert_hold_reset_sql!(),
+                    r#"
                     name = EXCLUDED.name,
                     version = EXCLUDED.version,
                     size_bytes = EXCLUDED.size_bytes,
@@ -5920,78 +6134,77 @@ async fn upload(
                 WHERE $12::boolean
                 RETURNING id, created_at
                 "#,
-            )
-            .bind(repo.id)
-            .bind(&path)
-            .bind(&name)
-            .bind(&coords.version)
-            .bind(size_bytes)
-            .bind(&checksum_sha256)
-            .bind(&checksum_sha1)
-            .bind(&checksum_md5)
-            .bind(ct)
-            .bind(&storage_key)
-            .bind(user_id)
-            .bind(republishable)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_db_err)?
-            // `DO UPDATE ... WHERE false` for an immutable coordinate returns no
-            // row: a concurrent PUT won the race between the duplicate check above
-            // and this statement. Answer it the same 409 the check itself would
-            // have, rather than the 500 the bare INSERT raised (#3587). Hosted
-            // publishes of this key are already decided by the locked check
-            // above (#4892); this guards writers that do not take the lock.
-            .ok_or_else(|| {
-                AppError::Conflict("Artifact already exists".to_string()).into_response()
-            })?;
+                ))
+                .bind(repo.id)
+                .bind(&path)
+                .bind(&name)
+                .bind(&coords.version)
+                .bind(size_bytes)
+                .bind(&checksum_sha256)
+                .bind(&checksum_sha1)
+                .bind(&checksum_md5)
+                .bind(ct)
+                .bind(&storage_key)
+                .bind(user_id)
+                .bind(republishable)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(map_db_err)?
+                // `DO UPDATE ... WHERE false` for an immutable coordinate returns no
+                // row: a writer that does not take the publish lock got there first.
+                // Answer it the same 409 the duplicate check above would have, rather
+                // than the 500 the bare INSERT raised (#3587).
+                .ok_or_else(taken)?;
 
-        // The durable attribution claim for this key was already committed by
-        // the atomic `claim_flat_key_for_write` gate above (before the write),
-        // so it is not re-inserted here. The live `artifacts` row also
-        // attributes the key (resolution layer (a)); the durable claim
-        // additionally keeps ownership after a later soft-delete of the row,
-        // matching the #2504 write guard's soft-delete awareness.
+            // The durable attribution claim for this key was already committed by
+            // the atomic `claim_flat_key_for_write` gate above (before the write),
+            // so it is not re-inserted here. The live `artifacts` row also
+            // attributes the key (resolution layer (a)); the durable claim
+            // additionally keeps ownership after a later soft-delete of the row,
+            // matching the #2504 write guard's soft-delete awareness.
 
-        sqlx::query(
-            r#"
+            sqlx::query(
+                r#"
             INSERT INTO artifact_metadata (artifact_id, format, metadata)
             VALUES ($1, 'maven', $2)
             ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2
             "#,
-        )
-        .bind(artifact_id)
-        .bind(&file_metadata)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
+            )
+            .bind(artifact_id)
+            .bind(&file_metadata)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_db_err)?;
 
-        tx.commit().await.map_err(map_db_err)?;
-        Ok((artifact_id, artifact_created))
+            // The upload hold commits with the row (GHSA-7jgx-44vm-93pr), after
+            // the upsert above cleared the hold state of any earlier bytes.
+            crate::services::quarantine_service::apply_upload_hold_hosted(tx, repo.id, artifact_id)
+                .await
+                .map_err(IntoResponse::into_response)?;
+            Ok((artifact_id, artifact_created))
+        }
+        .await;
+        publish.finish(outcome).await
     }
     .await;
-    // The staged body is no longer needed once the publish has settled; the
-    // write above consumed it inside the locked transaction.
     staged.discard().await;
 
     let (artifact_id, artifact_created) = match published {
         Ok(published) => published,
         Err(response) => {
-            discard_failed_maven_publish(
+            release_claim_of_failed_publish(
                 &state.db,
                 &storage,
-                repo.id,
-                &repo.storage_backend,
+                &repo,
                 &storage_key,
                 flat_key_claim,
+                stored,
             )
             .await;
             return Err(response);
         }
     };
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -6283,25 +6496,19 @@ async fn staged_plugin_prefix_document(
     )
 }
 
-/// The plugin-prefix document this hosted repository already stores at
-/// `path`, read the way the download handler reads it: the repo-scoped key
-/// first, then the attribution-gated legacy flat key.
-async fn read_hosted_stored_metadata(
-    state: &SharedState,
-    repo: &RepoInfo,
-    storage: &dyn crate::storage::StorageBackend,
-    path: &str,
-) -> Option<Bytes> {
-    if let Some(scoped_key) = crate::storage::StorageKeyScheme::from_env().scoped_read_key(
-        &repo.storage_backend,
-        "maven",
-        repo.id,
-        path,
-    ) {
-        if let Ok(content) = storage.get(&scoped_key).await {
-            return Some(content);
-        }
-    }
+/// The keys under which this hosted repository may store `path`, in the order
+/// the download handler reads them: the repo-scoped key first, then the
+/// attribution-gated legacy flat key.
+async fn hosted_read_keys(state: &SharedState, repo: &RepoInfo, path: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    keys.extend(
+        crate::storage::StorageKeyScheme::from_env().scoped_read_key(
+            &repo.storage_backend,
+            "maven",
+            repo.id,
+            path,
+        ),
+    );
     let flat_key = format!("maven/{}", path);
     if crate::services::maven_flat_attribution::flat_key_readable(
         &state.db,
@@ -6311,11 +6518,9 @@ async fn read_hosted_stored_metadata(
     )
     .await
     {
-        if let Ok(content) = storage.get(&flat_key).await {
-            return Some(content);
-        }
+        keys.push(flat_key);
     }
-    None
+    keys
 }
 
 /// Publish a group-level Maven plugin-prefix `maven-metadata.xml` as a normal
@@ -6365,63 +6570,89 @@ async fn publish_plugin_prefix_metadata(
     .await
     .map_err(|e| e.into_response())?;
 
+    // The keys the stored document may be under, for the merge of a replicated
+    // one. Decided before the publish opens its transaction: the ownership check
+    // of the flat key takes a pooled connection of its own.
+    let stored_at = if replication {
+        hosted_read_keys(state, repo, path).await
+    } else {
+        Vec::new()
+    };
+    let target = PublishTarget {
+        path: Some(path),
+        storage_key,
+        // Known only after the merge under the lock, and not needed: a row at
+        // the path stays.
+        checksum_sha256: "",
+        size_bytes: document.len() as i64,
+    };
+    let rules = PublishRules::new(TrashedRow::Stays, || {
+        AppError::Conflict("Artifact already exists".to_string()).into_response()
+    })
+    .rewriting_live()
+    .storage_errors(map_storage_err);
+    let mut stored = false;
     let published: Result<(Uuid, i64), Response> = async {
-        let mut tx = state.db.begin().await.map_err(map_db_err)?;
-        lock_maven_publish_key(&mut tx, repo.id, &repo.storage_backend, storage_key)
+        let rules = rules_for_key(&state.db, repo, storage_key, flat_key_claim, rules).await?;
+        let mut publish = LockedPublish::begin(state, repo, rules, &[target]).await?;
+        let outcome = async {
+            crate::services::maven_flat_attribution::claim_flat_key_for_write_on(
+                publish.tx()?,
+                repo.id,
+                &repo.storage_backend,
+                storage_key,
+            )
             .await
-            .map_err(map_db_err)?;
-        crate::services::maven_flat_attribution::claim_flat_key_for_write_on(
-            &mut tx,
-            repo.id,
-            &repo.storage_backend,
-            storage_key,
-        )
-        .await
-        .map_err(|e| e.into_response())?;
+            .map_err(|e| e.into_response())?;
 
-        // A replicated mapping is merged into the one this peer already
-        // holds instead of replacing it: the peer may carry prefixes the
-        // source does not (a plugin deployed here, or by another peer). The
-        // incoming entries win a prefix collision. When the incoming document
-        // already covers every stored prefix it is stored byte for byte.
-        // A client deploy is authoritative as before: Maven itself merges the
-        // group document before uploading it.
-        let body = if replication {
-            match read_hosted_stored_metadata(state, repo, storage.as_ref(), path).await {
-                Some(existing) => crate::formats::maven::merge_replicated_plugin_prefix_metadata(
-                    &String::from_utf8_lossy(&document),
-                    &String::from_utf8_lossy(&existing),
-                )
-                .map(Bytes::from)
-                .unwrap_or_else(|| document.clone()),
-                None => document.clone(),
+            // A replicated mapping is merged into the one this peer already
+            // holds instead of replacing it: the peer may carry prefixes the
+            // source does not (a plugin deployed here, or by another peer). The
+            // incoming entries win a prefix collision. When the incoming document
+            // already covers every stored prefix it is stored byte for byte.
+            // A client deploy is authoritative as before: Maven itself merges the
+            // group document before uploading it.
+            let mut body = document.clone();
+            for key in &stored_at {
+                if let Ok(existing) = storage.get(key).await {
+                    let merged = crate::formats::maven::merge_replicated_plugin_prefix_metadata(
+                        &String::from_utf8_lossy(&document),
+                        &String::from_utf8_lossy(&existing),
+                    );
+                    body = merged.map_or(body, Bytes::from);
+                    break;
+                }
             }
-        } else {
-            document.clone()
-        };
-        let size_bytes = body.len() as i64;
-        let digests = {
-            let mut hasher = crate::services::artifact_service::MultiHasher::new();
-            hasher.update(&body);
-            hasher.finalize()
-        };
-        storage
-            .put(storage_key, body)
-            .await
-            .map_err(map_storage_err)?;
+            let size_bytes = body.len() as i64;
+            let digests = {
+                let mut hasher = crate::services::artifact_service::MultiHasher::new();
+                hasher.update(&body);
+                hasher.finalize()
+            };
+            stored = true;
+            publish.put_bytes(storage_key, body).await?;
 
-        super::publish_quota::admit_publish_in_tx(&mut tx, &state.db, repo.id, path, size_bytes)
-            .await?;
+            publish.admit_row(path, size_bytes).await?;
+            let tx = publish.tx()?;
 
-        let artifact_id: Uuid = sqlx::query_scalar(
-            r#"
+            // NO-UPLOAD-HOLD: what this writer stores, the group's validated
+            // plugin-prefix document, is never held, even on a first write.
+            // Admin and scan-policy holds carry no expiry, so the reset keeps
+            // them. For other bytes the reset clears a release or a timed hold
+            // that had run out, and lapses a running timed hold in place;
+            // nothing is applied after it, as for a first write of this row
+            // (GHSA-7jgx-44vm-93pr).
+            let artifact_id: Uuid = sqlx::query_scalar(concat!(
+                r#"
             INSERT INTO artifacts (
                 repository_id, path, name, version, size_bytes,
                 checksum_sha256, checksum_sha1, checksum_md5,
                 content_type, storage_key, uploaded_by
             )
             VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10)
-            ON CONFLICT (repository_id, path) DO UPDATE SET
+            ON CONFLICT (repository_id, path) DO UPDATE SET "#,
+                crate::services::quarantine_service::upsert_hold_reset_sql!(),
+                r#"
                 name = EXCLUDED.name,
                 version = EXCLUDED.version,
                 size_bytes = EXCLUDED.size_bytes,
@@ -6435,52 +6666,53 @@ async fn publish_plugin_prefix_metadata(
                 updated_at = NOW()
             RETURNING id
             "#,
-        )
-        .bind(repo.id)
-        .bind(path)
-        .bind(&name)
-        .bind(size_bytes)
-        .bind(&digests.sha256)
-        .bind(&digests.sha1)
-        .bind(&digests.md5)
-        .bind(content_type_for_path(path))
-        .bind(storage_key)
-        .bind(user_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
+            ))
+            .bind(repo.id)
+            .bind(path)
+            .bind(&name)
+            .bind(size_bytes)
+            .bind(&digests.sha256)
+            .bind(&digests.sha1)
+            .bind(&digests.md5)
+            .bind(content_type_for_path(path))
+            .bind(storage_key)
+            .bind(user_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(map_db_err)?;
 
-        let metadata = serde_json::json!({
-            "groupId": group_id,
-            "pluginPrefixMetadata": true,
-        });
-        sqlx::query(
-            "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+            let metadata = serde_json::json!({
+                "groupId": group_id,
+                "pluginPrefixMetadata": true,
+            });
+            sqlx::query(
+                "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              VALUES ($1, 'maven', $2) \
              ON CONFLICT (artifact_id) DO UPDATE SET \
                  format = EXCLUDED.format, metadata = EXCLUDED.metadata",
-        )
-        .bind(artifact_id)
-        .bind(&metadata)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
-
-        tx.commit().await.map_err(map_db_err)?;
-        Ok((artifact_id, size_bytes))
+            )
+            .bind(artifact_id)
+            .bind(&metadata)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_db_err)?;
+            Ok((artifact_id, size_bytes))
+        }
+        .await;
+        publish.finish(outcome).await
     }
     .await;
 
     let (artifact_id, size_bytes) = match published {
         Ok(published) => published,
         Err(response) => {
-            discard_failed_maven_publish(
+            release_claim_of_failed_publish(
                 &state.db,
                 storage,
-                repo.id,
-                &repo.storage_backend,
+                repo,
                 storage_key,
                 flat_key_claim,
+                stored,
             )
             .await;
             return Err(response);
@@ -8599,6 +8831,85 @@ mod tests {
         assert_eq!(rows, 1, "a redeploy rewrites the one row in place");
     }
 
+    /// GHSA-7jgx-44vm-93pr: a rebuilt snapshot deployed over a held one
+    /// starts its own upload hold instead of inheriting the old bytes'
+    /// nearly spent window, and an identical redeploy keeps the window.
+    #[tokio::test]
+    async fn test_maven_redeploy_of_new_bytes_starts_a_fresh_hold() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        tdh::enable_proxy_quarantine(&fx.pool, fx.repo_id, 60).await;
+        let path = "com/example/held/1.0-SNAPSHOT/held-1.0-20261217.101500-1-clear.jar";
+        let uri = format!("/{}/{}", fx.repo_key, path);
+        let deploy = |body: &'static [u8]| {
+            let app = fx.router_with_auth(super::router());
+            tdh::send(app, tdh::put(uri.clone(), bytes::Bytes::from_static(body)))
+        };
+
+        let (first, _) = deploy(b"held.jar first build").await;
+        let (id, _, _) = tdh::live_hold_at(&fx.pool, fx.repo_id, path)
+            .await
+            .expect("first deploy stored");
+        // The first build's hold is nearly spent.
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_until = NOW() + INTERVAL '59 seconds' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .expect("age the first hold");
+        let (identical, _) = deploy(b"held.jar first build").await;
+        let after_identical = tdh::live_hold_at(&fx.pool, fx.repo_id, path).await;
+        let (rebuilt, _) = deploy(b"held.jar rebuilt, other bytes").await;
+        let after_rebuild = tdh::live_hold_at(&fx.pool, fx.repo_id, path).await;
+        // Through the Maven download route: refused while held, served once
+        // the new bytes' own window has passed (rv-7jgx-c 2).
+        let fetch = || {
+            let app = fx.router_with_auth(super::router());
+            tdh::send(app, tdh::get(uri.clone()))
+        };
+        let (held_get, _) = fetch().await;
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_until = NOW() - INTERVAL '1 minute' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .expect("let the rebuild's hold lapse");
+        let (lapsed_get, lapsed_body) = fetch().await;
+        fx.teardown().await;
+
+        assert_eq!(held_get, StatusCode::CONFLICT, "the rebuild is held");
+        assert_eq!(lapsed_get, StatusCode::OK, "served once its window passed");
+        assert_eq!(&lapsed_body[..], b"held.jar rebuilt, other bytes");
+
+        assert_eq!(
+            (first, identical, rebuilt),
+            (
+                StatusCode::CREATED,
+                StatusCode::CREATED,
+                StatusCode::CREATED
+            )
+        );
+        let (_, status, until) = after_identical.expect("row after the identical redeploy");
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert!(
+            !tdh::is_fresh_hour_hold(until),
+            "identical bytes keep their window, got {until:?}"
+        );
+        let (rebuilt_id, status, until) = after_rebuild.expect("row after the rebuild");
+        assert_eq!(rebuilt_id, id, "a redeploy rewrites the one row in place");
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert!(
+            tdh::is_fresh_hour_hold(until),
+            "new bytes must start a fresh hold, got {until:?}"
+        );
+    }
+
     /// #3587: concurrent Maven uploads of the SAME path must not surface
     /// `duplicate key value violates unique constraint
     /// "artifacts_repository_id_path_key"` as a 500.
@@ -8950,6 +9261,61 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
 
         fx.teardown().await;
+    }
+
+    /// The generated `maven-metadata.xml` must not depend on the order Postgres
+    /// returns the version rows in, which changes with the query plan: a sort
+    /// returns them in text order, a hash aggregate in hash order. The pairs
+    /// below are equal to Maven 3.9, so the row order used to pick `<latest>`,
+    /// `<release>` and the `<versions>` order (#7429).
+    #[tokio::test]
+    async fn test_generated_metadata_ignores_the_row_order_of_the_query_plan() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let ga = "com/example/roworder/widget";
+        for major in 1..=6 {
+            for ver in [format!("{major}.0"), format!("{major}.0.0")] {
+                let path = format!("/{}/{ga}/{ver}/widget-{ver}.jar", fx.repo_key);
+                let body = bytes::Bytes::from(format!("jar-bytes-{ver}"));
+                let router = fx.router_with_auth(super::router());
+                let (status, _) = tdh::send(router, tdh::put(path, body)).await;
+                assert_eq!(status, StatusCode::CREATED);
+            }
+        }
+
+        let mut bodies = Vec::new();
+        for disabled_plan in ["enable_hashagg", "enable_sort"] {
+            let options = (*fx.pool.connect_options())
+                .clone()
+                .options([(disabled_plan, "off")]);
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_with(options)
+                .await
+                .expect("connect with a planner setting");
+            let state = tdh::build_state(pool.clone(), fx.storage_dir.to_str().unwrap());
+            let auth = tdh::make_auth(fx.user_id, &fx.username);
+            let router = tdh::router_with_auth(super::router(), state, auth);
+            super::invalidate_maven_metadata_cache(fx.repo_id, "com.example.roworder", "widget")
+                .await;
+            let uri = format!("/{}/{ga}/maven-metadata.xml", fx.repo_key);
+            let (status, body) = tdh::send(router, tdh::get(uri)).await;
+            assert_eq!(status, StatusCode::OK);
+            bodies.push(String::from_utf8_lossy(&body).into_owned());
+            pool.close().await;
+        }
+        fx.teardown().await;
+
+        assert!(
+            bodies[0].contains("<latest>6.0.0</latest>"),
+            "{}",
+            bodies[0]
+        );
+        assert_eq!(bodies[0], bodies[1], "the query plan changed the metadata");
     }
 
     /// Maven uploads must keep a physical artifact row for every uploaded
@@ -9669,9 +10035,15 @@ mod tests {
         .await;
 
         let mut holder = pool.begin().await.expect("lock holder tx");
-        super::lock_maven_publish_key(&mut holder, repo_id, "s3", &scoped_key)
-            .await
-            .expect("take publish lock");
+        super::publish_lock::lock_publish_key(
+            &mut holder,
+            super::publish_lock::MAVEN_PUBLISH_LOCK_NAMESPACE,
+            repo_id,
+            "s3",
+            &scoped_key,
+        )
+        .await
+        .expect("take publish lock");
         let put = tokio::spawn(
             router
                 .clone()
@@ -9739,8 +10111,8 @@ mod tests {
 
     /// #4892 review: the storage write runs inside the publish transaction, so
     /// it must come before the repository-wide row locks that transaction
-    /// takes (the usage-ledger row the `artifacts` insert trigger updates, and
-    /// the quota admission's ledger and project rows). Otherwise every hosted
+    /// takes (the usage-ledger rows the commit-time apply updates since #5084,
+    /// and the quota admission's ledger and project rows). Otherwise every hosted
     /// Maven upload into one repository waits for any other one's object
     /// write, holding a pool connection while it waits. The test holds the
     /// repository's ledger row lock and requires the upload to store its
@@ -9978,6 +10350,324 @@ mod tests {
         assert_eq!(get_body, first);
     }
 
+    /// An upload of one release whose jar names the publisher.
+    fn race_jar(
+        key: &str,
+        publisher: &str,
+    ) -> crate::api::handlers::test_db_helpers::RacingPublish {
+        let jar = Bytes::from(format!("{publisher} jar"));
+        let uri = format!("/{key}/com/example/race/1.0.0/race-1.0.0.jar");
+        let request = crate::api::handlers::test_db_helpers::put(uri, jar.clone());
+        (request, vec![jar])
+    }
+
+    /// #6972: a release trashed while another upload of it waits for the lock
+    /// keeps its object.
+    #[tokio::test]
+    async fn a_release_trashed_during_an_upload_keeps_its_object_6972() {
+        crate::api::handlers::test_db_helpers::assert_trash_during_publish_keeps_object(
+            "maven",
+            super::router,
+            super::publish_lock::MAVEN_PUBLISH_LOCK_NAMESPACE,
+            race_jar,
+        )
+        .await;
+    }
+
+    /// #6972: the upload answers a refused storage write as before. The store
+    /// takes the staged jar, so it is the write under the lock that fails.
+    #[tokio::test]
+    async fn a_refused_write_keeps_its_answer_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let want = tdh::APP_STORAGE_ERRORS;
+        tdh::assert_refused_write_answers("maven", super::router, race_jar, want).await;
+    }
+
+    /// The number of flat-key claims on `storage_key`.
+    async fn flat_key_claims(pool: &PgPool, storage_key: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM maven_flat_object_owner WHERE storage_key = $1")
+            .bind(storage_key)
+            .fetch_one(pool)
+            .await
+            .expect("count claims")
+    }
+
+    /// A trashed row of `repo` at `path` that names `maven/{path}`, and its
+    /// object.
+    async fn seed_trashed_flat_jar(
+        state: &SharedState,
+        repo: &RepoInfo,
+        path: &str,
+        jar: Bytes,
+        user_id: Uuid,
+    ) {
+        let id = crate::api::handlers::test_db_helpers::seed_artifact(
+            state,
+            &state.db,
+            repo,
+            &format!("maven/{path}"),
+            path,
+            "claim",
+            "1.0.0",
+            "application/java-archive",
+            jar,
+            user_id,
+        )
+        .await;
+        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .expect("trash the row");
+    }
+
+    /// #6972: under the legacy flat keys, a key that only a trashed row of
+    /// another repository names looks unowned, so an upload claims it before it
+    /// is refused. Left behind, that claim would serve the other repository's
+    /// object to this one (V3b, #2584).
+    #[tokio::test]
+    async fn a_refused_upload_leaves_no_claim_on_a_foreign_object_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (owner, owner_key, owner_dir) = tdh::create_cloud_repo(&pool, "maven", user_id).await;
+        let (repo_id, repo_key, _dir) = tdh::create_cloud_repo(&pool, "maven", user_id).await;
+        let (state, mem) = tdh::build_state_with_cloud(pool.clone(), "s3");
+        let path = format!("com/example/{owner}/1.0.0/{owner}-1.0.0.jar");
+        let theirs = Bytes::from_static(b"the jar of the other repository");
+        let owner_repo = resolve_maven_repo(&pool, &owner_key, &state.repo_cache)
+            .await
+            .expect("the owner's repository");
+        seed_trashed_flat_jar(&state, &owner_repo, &path, theirs.clone(), user_id).await;
+        let auth = tdh::make_auth(user_id, &username);
+        let router = tdh::router_with_auth(super::router(), state, auth);
+
+        // Process-wide, like every test that sets a variable: nextest gives
+        // each test a process of its own.
+        std::env::set_var("STORAGE_KEY_SCHEME", "flat");
+        let uri = format!("/{repo_key}/{path}");
+        let jar = Bytes::from_static(b"some other jar");
+        let (put_status, put_body) = tdh::send(router.clone(), tdh::put(uri.clone(), jar)).await;
+        let (get_status, get_body) = tdh::send(router, tdh::get(uri)).await;
+        std::env::remove_var("STORAGE_KEY_SCHEME");
+        let flat_key = format!("maven/{path}");
+        let claims = flat_key_claims(&pool, &flat_key).await;
+        let stored = mem.objects.lock().unwrap().get(&flat_key).cloned();
+        tdh::cleanup_member_repo(&pool, owner, &owner_dir).await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+
+        let put_body = String::from_utf8_lossy(&put_body);
+        assert_eq!(put_status, StatusCode::CONFLICT, "{put_body}");
+        assert!(put_body.contains("another repository"), "{put_body}");
+        assert_eq!(stored, Some(theirs), "the other repository's object");
+        assert_eq!(claims, 0, "the refused upload kept its claim");
+        assert_eq!(get_status, StatusCode::NOT_FOUND, "served {get_body:?}");
+    }
+
+    /// #6972: a failed upload keeps the claim it made on a flat key only where
+    /// the object at the key is, or may be, this repository's own.
+    #[tokio::test]
+    async fn a_failed_upload_keeps_its_claim_on_its_own_object_only_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::maven_flat_attribution::claim_flat_key_for_write;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, repo_key, _dir) = tdh::create_cloud_repo(&pool, "maven", user_id).await;
+        let (state, _mem) = tdh::build_state_with_cloud(pool.clone(), "s3");
+        let repo = resolve_maven_repo(&pool, &repo_key, &state.repo_cache)
+            .await
+            .expect("repository");
+        let storage = state
+            .storage_for_repo(&repo.storage_location())
+            .expect("storage");
+        let jar = Bytes::from_static(b"a jar");
+        let mut kept = Vec::new();
+        for (case, stored, object, row) in [
+            ("refused before its write", false, true, false),
+            ("its object is gone", true, false, false),
+            ("its object could not be deleted", true, true, false),
+            ("a trashed row of its own names the key", false, true, true),
+        ] {
+            let path = format!("com/example/{repo_id}/{}.jar", kept.len());
+            let key = format!("maven/{path}");
+            if row {
+                seed_trashed_flat_jar(&state, &repo, &path, jar.clone(), user_id).await;
+            } else if object {
+                storage.put(&key, jar.clone()).await.expect("put");
+            }
+            let claim = claim_flat_key_for_write(&pool, repo_id, "s3", &key)
+                .await
+                .expect("claim");
+            release_claim_of_failed_publish(&pool, &storage, &repo, &key, claim, stored).await;
+            kept.push((case, flat_key_claims(&pool, &key).await == 1));
+        }
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        assert_eq!(
+            kept,
+            [
+                ("refused before its write", false),
+                ("its object is gone", false),
+                ("its object could not be deleted", true),
+                ("a trashed row of its own names the key", true),
+            ]
+        );
+    }
+
+    /// A group's plugin-prefix document that maps one prefix to `artifact_id`.
+    fn plugin_prefixes(artifact_id: &str) -> Bytes {
+        Bytes::from(format!(
+            "<metadata><plugins><plugin><prefix>race</prefix>\
+             <artifactId>{artifact_id}</artifactId></plugin></plugins></metadata>"
+        ))
+    }
+
+    /// Deploy a file on shared cloud storage, promote it, with `trashed` delete
+    /// it and the promoted copy, and deploy it again: the copy names the object
+    /// too, but the key is still the source's own (#6972). Under both key
+    /// schemes, and for a flat key without a claim, as one that had a promoted
+    /// copy already when the claims were introduced. Returns what a GET serves
+    /// afterwards, per case.
+    async fn deploy_again_after_promotion(
+        file: &str,
+        bodies: [Bytes; 2],
+        trashed: bool,
+    ) -> Vec<Bytes> {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let mut answers = Vec::new();
+        let mut served = Vec::new();
+        for (scheme, claimed) in [("repo-scoped", true), ("flat", true), ("flat", false)] {
+            let Some(pair) = tdh::PromotionPair::start("maven", super::router).await else {
+                return Vec::new();
+            };
+            // Process-wide, like every test that sets a variable: nextest gives
+            // each test a process of its own.
+            std::env::set_var("STORAGE_KEY_SCHEME", scheme);
+            let group = format!("com/example/g{}", pair.source_id.simple());
+            let uri = format!("/{}/{group}/{file}", pair.source_key);
+            let deploy = |body: &Bytes| pair.send(tdh::put(uri.clone(), body.clone()));
+            let (first, _) = deploy(&bodies[0]).await;
+            pair.promote().await;
+            if trashed {
+                pair.trash(true).await;
+            }
+            if !claimed {
+                sqlx::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
+                    .bind(pair.source_id)
+                    .execute(&pair.pool)
+                    .await
+                    .expect("drop the claim");
+            }
+            let (again, answer) = deploy(&bodies[1]).await;
+            served.push(pair.send(tdh::get(uri.clone())).await.1);
+            std::env::remove_var("STORAGE_KEY_SCHEME");
+            let live = pair.live().await;
+            pair.stop().await;
+            let answer = String::from_utf8_lossy(&answer).into_owned();
+            answers.push((scheme, claimed, first, again, answer, live));
+        }
+        for (scheme, claimed, first, again, answer, live) in &answers {
+            let case = format!("{scheme} keys, claimed: {claimed}");
+            assert_eq!(*first, StatusCode::CREATED, "{case}");
+            assert_eq!(
+                *again,
+                StatusCode::CREATED,
+                "{case}: {answer}\n{answers:#?}"
+            );
+            let new = &bodies[1];
+            let want = (proxy_helpers::sha256_hex(new), Some(new.clone()));
+            assert_eq!(live[..], [want], "{case}");
+        }
+        served
+    }
+
+    #[tokio::test]
+    async fn a_promoted_snapshot_can_be_deployed_again_6972() {
+        let bodies = ["a snapshot", "the next snapshot"].map(Bytes::from);
+        let new = bodies[1].clone();
+        let file = "lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar";
+        let served = deploy_again_after_promotion(file, bodies, false).await;
+        assert!(served.iter().all(|jar| *jar == new), "{served:?}");
+    }
+
+    #[tokio::test]
+    async fn a_promoted_release_can_be_deployed_again_6972() {
+        let bodies = ["a release"; 2].map(Bytes::from);
+        deploy_again_after_promotion("lib/1.0/lib-1.0.jar", bodies, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_promoted_plugin_prefix_document_can_be_deployed_again_6972() {
+        let bodies = ["one-maven-plugin", "two-maven-plugin"].map(plugin_prefixes);
+        deploy_again_after_promotion("maven-metadata.xml", bodies, false).await;
+    }
+
+    /// #6972: the next deploy of a deleted plugin-prefix document revives its
+    /// row. A new one would come without the hold an administrator placed.
+    #[tokio::test]
+    async fn a_held_plugin_prefix_document_comes_back_held_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        type Row = (
+            Uuid,
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        );
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let router = fx.router_with_auth(super::router());
+        let uri = format!("/{}/org/example/plugins/maven-metadata.xml", fx.repo_key);
+        let deploy = |artifact_id| {
+            let request = tdh::put(uri.clone(), plugin_prefixes(artifact_id));
+            tdh::send(router.clone(), request)
+        };
+        let row = || async {
+            sqlx::query_as::<_, Row>(
+                "SELECT id, is_deleted, quarantine_status, quarantine_source, \
+                 quarantine_reason, quarantine_until FROM artifacts WHERE repository_id = $1",
+            )
+            .bind(fx.repo_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("the document's row")
+        };
+        let (first, _) = deploy("one-maven-plugin").await;
+        let (id, ..) = row().await;
+        crate::services::quarantine_service::quarantine_now(&fx.pool, id, None)
+            .await
+            .expect("hold the document");
+        let held = row().await;
+        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+            .bind(id)
+            .execute(&fx.pool)
+            .await
+            .expect("trash the document");
+        let (again, answer) = deploy("two-maven-plugin").await;
+        let revived = row().await;
+        fx.teardown().await;
+
+        let answer = String::from_utf8_lossy(&answer);
+        assert_eq!(first, StatusCode::CREATED);
+        assert_eq!(again, StatusCode::CREATED, "{answer}");
+        let status = (held.2.as_deref(), held.3.as_deref(), held.5);
+        assert_eq!(status, (Some("quarantined"), Some("admin"), None));
+        assert_eq!(revived, held, "the row after the second deploy");
+    }
+
     /// #3181: `HEAD` on a Maven artifact served from a presigned-redirect
     /// backend must NOT be answered with a 302.
     ///
@@ -10183,6 +10873,168 @@ mod tests {
         assert_eq!(body, sha1);
 
         tdh::cleanup(&pool, repo_id, user_id).await;
+    }
+
+    /// A companion file stored before every file got its own row is refused
+    /// with the main file of its version. The neighbours are the controls: a
+    /// deeper release, another version and the metadata stay readable.
+    #[tokio::test]
+    async fn test_rowless_companion_is_held_with_its_version() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let router = fx.router_with_auth(super::router());
+        let repo = fx.repo_info("local", None);
+        let mut ids = Vec::new();
+        for (path, version) in [
+            ("com/example/old/1/old-1.jar", "1"),
+            ("com/example/old/2/old-2.jar", "2"),
+            ("com/example/old/1/sub/3/sub-3.jar", "3"),
+        ] {
+            let id = tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &repo,
+                &format!("maven/{path}"),
+                path,
+                "old",
+                version,
+                "application/java-archive",
+                bytes::Bytes::from_static(b"jar"),
+                fx.user_id,
+            )
+            .await;
+            ids.push(id);
+        }
+        let companions = [
+            "com/example/old/1/old-1.pom",
+            "com/example/old/1/old-1-sources.jar",
+            "com/example/old/1/old-1.pom.sha1",
+            "com/example/old/2/old-2.pom",
+            "com/example/old/2/old-2.pom.sha1",
+            "com/example/old/1/sub/3/sub-3.pom",
+            "com/example/old/maven-metadata.xml",
+        ];
+        for path in companions {
+            crate::api::handlers::proxy_helpers::put_artifact_bytes(
+                &fx.state,
+                &repo,
+                &format!("maven/{path}"),
+                bytes::Bytes::from_static(b"<companion/>"),
+            )
+            .await
+            .expect("store the companion");
+        }
+
+        let mut seen = Vec::new();
+        for status in [None, Some("quarantined"), Some("rejected")] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = $2, quarantine_source = 'admin' \
+                 WHERE id = $1",
+            )
+            .bind(ids[0])
+            .bind(status)
+            .execute(&fx.pool)
+            .await
+            .expect("set the hold");
+            let mut answers = Vec::new();
+            for path in companions {
+                let uri = format!("/{}/{path}", fx.repo_key);
+                answers.push(tdh::send(router.clone(), tdh::get(uri)).await.0.as_u16());
+            }
+            seen.push(answers);
+        }
+        fx.teardown().await;
+
+        assert_eq!(
+            seen,
+            [
+                [200, 200, 200, 200, 200, 200, 200],
+                [409, 409, 409, 200, 200, 200, 200],
+                [403, 403, 403, 200, 200, 200, 200],
+            ],
+            "pom, sources, checksum of the pom, another version and its checksum, \
+             a deeper release, metadata"
+        );
+    }
+
+    /// A SNAPSHOT directory holds many builds. A companion without a row
+    /// follows the main file of its own build, whichever build is newer.
+    #[tokio::test]
+    async fn test_rowless_companion_follows_its_own_snapshot_build() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let router = fx.router_with_auth(super::router());
+        let repo = fx.repo_info("local", None);
+        let dir = "com/example/snap/1.0-SNAPSHOT";
+        let builds = ["20260101.000000-1", "20260102.000000-12"];
+        let mut ids = Vec::new();
+        for (build, age) in builds.into_iter().zip([2, 1]) {
+            let jar = format!("{dir}/snap-1.0-{build}.jar");
+            let id = tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &repo,
+                &format!("maven/{jar}"),
+                &jar,
+                "snap",
+                "1.0-SNAPSHOT",
+                "application/java-archive",
+                bytes::Bytes::from_static(b"jar"),
+                fx.user_id,
+            )
+            .await;
+            sqlx::query(
+                "UPDATE artifacts SET created_at = NOW() - make_interval(hours => $2) \
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(age)
+            .execute(&fx.pool)
+            .await
+            .expect("age the build");
+            crate::api::handlers::proxy_helpers::put_artifact_bytes(
+                &fx.state,
+                &repo,
+                &format!("maven/{dir}/snap-1.0-{build}.pom"),
+                bytes::Bytes::from_static(b"<project/>"),
+            )
+            .await
+            .expect("store the companion");
+            ids.push(id);
+        }
+
+        let mut seen = Vec::new();
+        for held in [None, Some(ids[0]), Some(ids[1])] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_source = 'admin', \
+                    quarantine_status = CASE WHEN id = $2 THEN 'quarantined' END \
+                 WHERE repository_id = $1",
+            )
+            .bind(fx.repo_id)
+            .bind(held)
+            .execute(&fx.pool)
+            .await
+            .expect("hold one build");
+            let mut answers = Vec::new();
+            for build in builds {
+                let uri = format!("/{}/{dir}/snap-1.0-{build}.pom", fx.repo_key);
+                answers.push(tdh::send(router.clone(), tdh::get(uri)).await.0.as_u16());
+            }
+            seen.push(answers);
+        }
+        fx.teardown().await;
+
+        assert_eq!(
+            seen,
+            [[200, 200], [409, 200], [200, 409]],
+            "no hold, the older build held, the newer build held"
+        );
     }
 
     /// #5773: a soft-deleted artifact must stay gone on the hosted native
@@ -12838,8 +13690,7 @@ mod tests {
             for (idx, jar) in [GATED_JAR, UNGATED_JAR].into_iter().enumerate() {
                 let count: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM proxy_download_statistics d \
-                     JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-                     WHERE a.repository_id = $1 AND a.path = $2",
+                     WHERE d.repository_id = $1 AND d.path = $2",
                 )
                 .bind(remote_id)
                 .bind(jar)
@@ -16589,6 +17440,217 @@ mod remote_skip_tests {
         fx.teardown().await;
     }
 
+    /// A hosted member has 1.8 and 2.0, another member has 1.9. With 2.0 on
+    /// hold the merged index still names 2.0 as `latest` and `release`, not the
+    /// other member's 1.9; the hosted repository's own index leaves 2.0 out.
+    /// `free`, without a hold, is the control. Each index is read once, so the
+    /// metadata caches cannot hide a difference.
+    #[tokio::test]
+    async fn virtual_index_does_not_hand_a_held_latest_to_another_member() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "maven").await else {
+            return;
+        };
+        let mut members = Vec::new();
+        for (priority, versions) in [(1, ["1.8", "2.0"].as_slice()), (2, ["1.9"].as_slice())] {
+            let (id, key, dir) = tdh::create_repo(&fx.pool, "local", "maven").await;
+            tdh::publish_repo(&fx.pool, id).await;
+            tdh::link_virtual_member(&fx.pool, fx.repo_id, id, priority).await;
+            let repo = tdh::make_repo_info(id, &key, &dir, "local", None);
+            for artifact in ["held", "free"] {
+                for version in versions {
+                    let path = format!("com/acme/{artifact}/{version}/{artifact}-{version}.jar");
+                    let row = tdh::seed_artifact(
+                        &fx.state,
+                        &fx.pool,
+                        &repo,
+                        &format!("held-merge/{path}"),
+                        &path,
+                        artifact,
+                        version,
+                        "application/java-archive",
+                        bytes::Bytes::from_static(b"seeded"),
+                        fx.user_id,
+                    )
+                    .await;
+                    sqlx::query(
+                        "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+                         VALUES ($1, 'maven', $2)",
+                    )
+                    .bind(row)
+                    .bind(serde_json::json!({
+                        "groupId": "com.acme", "artifactId": artifact, "version": version,
+                    }))
+                    .execute(&fx.pool)
+                    .await
+                    .expect("seed Maven metadata");
+                    if artifact == "held" && *version == "2.0" {
+                        crate::services::quarantine_service::quarantine_now(&fx.pool, row, None)
+                            .await
+                            .expect("hold the version");
+                    }
+                }
+            }
+            members.push((id, key, dir));
+        }
+        let mut seen = Vec::new();
+        for repo_key in [&fx.repo_key, &members[0].1] {
+            for artifact in ["held", "free"] {
+                let uri = format!("/{repo_key}/com/acme/{artifact}/maven-metadata.xml");
+                let (_, body) =
+                    tdh::send(fx.router_with_auth(super::router()), tdh::get(uri)).await;
+                let body = String::from_utf8_lossy(&body).into_owned();
+                seen.push(
+                    [
+                        "<latest>2.0</latest>",
+                        "<release>2.0</release>",
+                        "<version>2.0</version>",
+                        "<version>1.9</version>",
+                        "<version>1.8</version>",
+                    ]
+                    .map(|element| body.contains(element)),
+                );
+            }
+        }
+        for (id, _, dir) in &members {
+            tdh::cleanup_member_repo(&fx.pool, *id, dir).await;
+        }
+        fx.teardown().await;
+
+        assert_eq!(seen[0], [true; 5], "virtual, 2.0 on hold");
+        assert_eq!(seen[1], [true; 5], "virtual, no hold");
+        assert_eq!(
+            seen[2],
+            [false, false, false, false, true],
+            "hosted, 2.0 on hold"
+        );
+        assert_eq!(seen[3], [true, true, true, false, true], "hosted, no hold");
+    }
+
+    /// Which versions the generated index leaves out for a hold, decided by the
+    /// path of the held file: a main file or a POM takes its release out, also
+    /// when that row has no Maven metadata; a classifier file does not; and a
+    /// SNAPSHOT stays while one of its files can be downloaded.
+    #[tokio::test]
+    async fn generated_index_leaves_out_held_versions_by_path() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        // (artifact, version, file suffix, has Maven metadata, held)
+        let files = [
+            ("mixed", "1.0", "1.0.jar", true, false),
+            ("mixed", "2.0", "2.0.pom", true, false),
+            ("mixed", "2.0", "2.0.jar", false, true),
+            ("classified", "1.0", "1.0.jar", true, false),
+            ("classified", "1.0", "1.0-sources.jar", true, true),
+            (
+                "snap",
+                "1.0-SNAPSHOT",
+                "1.0-20260101.000000-1.jar",
+                true,
+                true,
+            ),
+            (
+                "snap",
+                "1.0-SNAPSHOT",
+                "1.0-20260102.000000-2.jar",
+                true,
+                false,
+            ),
+            (
+                "snap",
+                "2.0-SNAPSHOT",
+                "2.0-20260101.000000-1.jar",
+                true,
+                true,
+            ),
+            ("allheld", "1.0", "1.0.jar", true, true),
+            ("allheld", "2.0", "2.0.jar", true, true),
+        ];
+        for (artifact, version, suffix, described, held) in files {
+            let path = format!("com/acme/{artifact}/{version}/{artifact}-{suffix}");
+            let id = tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("local", None),
+                &format!("held-index/{path}"),
+                &path,
+                if described { artifact } else { suffix },
+                version,
+                "application/java-archive",
+                bytes::Bytes::from_static(b"seeded"),
+                fx.user_id,
+            )
+            .await;
+            if described {
+                sqlx::query(
+                    "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+                     VALUES ($1, 'maven', $2)",
+                )
+                .bind(id)
+                .bind(serde_json::json!({
+                    "groupId": "com.acme", "artifactId": artifact, "version": version,
+                }))
+                .execute(&fx.pool)
+                .await
+                .expect("seed Maven metadata");
+            }
+            if held {
+                // On this row alone: an administrator's hold covers the whole release.
+                sqlx::query(
+                    "UPDATE artifacts SET quarantine_status = 'quarantined', \
+                     quarantine_until = NULL WHERE id = $1",
+                )
+                .bind(id)
+                .execute(&fx.pool)
+                .await
+                .expect("hold the file");
+            }
+        }
+        let artifacts = ["mixed", "classified", "snap", "allheld"];
+        let listed = || async {
+            let mut out = Vec::new();
+            for artifact in artifacts {
+                let entry =
+                    super::load_maven_metadata_entry(&fx.pool, fx.repo_id, "com.acme", artifact)
+                        .await
+                        .expect("load the version list");
+                let mut versions = entry.versions.clone();
+                versions.retain(|version| !entry.held.contains(version));
+                versions.sort();
+                out.push(versions);
+            }
+            out
+        };
+        let held = listed().await;
+        // No uploaded document here: with every version held there is no index.
+        let index = format!("/{}/com/acme/allheld/maven-metadata.xml", fx.repo_key);
+        let (index_status, index_body) =
+            tdh::send(fx.router_with_auth(super::router()), tdh::get(index)).await;
+        sqlx::query("UPDATE artifacts SET quarantine_status = 'released' WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("release every file");
+        let released = listed().await;
+        fx.teardown().await;
+
+        let none: Vec<&str> = Vec::new();
+        assert_eq!(held[0], ["1.0"], "mixed");
+        assert_eq!(held[1], ["1.0"], "classified");
+        assert_eq!(held[2], ["1.0-SNAPSHOT"], "snap");
+        assert_eq!(held[3], none, "allheld");
+        assert_eq!(index_status, axum::http::StatusCode::NOT_FOUND);
+        assert!(!String::from_utf8_lossy(&index_body).contains("<version>"));
+        assert_eq!(released[0], ["1.0", "2.0"], "mixed, released");
+        assert_eq!(released[1], ["1.0"], "classified, released");
+        assert_eq!(
+            released[2],
+            ["1.0-SNAPSHOT", "2.0-SNAPSHOT"],
+            "snap, released"
+        );
+        assert_eq!(released[3], ["1.0", "2.0"], "allheld, released");
+    }
+
     // Hosted repos still resolve the `-SNAPSHOT` alias to the timestamped file
     // Maven actually deploys. Seed the timestamped artifact, request the
     // `-SNAPSHOT` alias, and assert serve_artifact resolves + streams it. This
@@ -16819,6 +17881,12 @@ mod maven_prefix_reserved_tests {
             "demo",
         )
         .await;
+        super::invalidate_maven_caches_after_delete(
+            &fx.pool,
+            fx.repo_id,
+            &[("com.example.del".to_string(), "demo".to_string())],
+        )
+        .await;
 
         // Now the served metadata is regenerated from the live rows: 2.0.0 is
         // gone and latest/release fall back to 1.0.0.
@@ -16858,6 +17926,12 @@ mod maven_prefix_reserved_tests {
             &repo_info.storage_location(),
             "com.example.del",
             "demo",
+        )
+        .await;
+        super::invalidate_maven_caches_after_delete(
+            &fx.pool,
+            fx.repo_id,
+            &[("com.example.del".to_string(), "demo".to_string())],
         )
         .await;
         let (status, _) = get_meta(router.clone(), meta_url.clone()).await;
@@ -17410,6 +18484,70 @@ mod scan_on_proxy_tests {
             );
             drop(server);
             fx.teardown().await;
+        }
+    }
+
+    /// The first pull of a `.json` file scans it. An image's manifest is never
+    /// graded as a file, so that pull is withheld and stores no verdict, which
+    /// a container repository would use for the image. An ordinary file is
+    /// scanned and served.
+    #[tokio::test]
+    async fn remote_json_that_is_an_image_manifest_stores_no_verdict() {
+        use crate::services::scanner_service::test_helpers::{MockCveRescan, VersionedCveScanner};
+        let image = r#""schemaVersion":2,
+            "config":{"mediaType":"application/vnd.oci.image.config.v1+json",
+                      "digest":"sha256:cfg","size":7},
+            "layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip",
+                       "digest":"sha256:l1","size":9}],"#;
+        let ordinary = r#""config":{"name":"app"},"layers":["base"],"#;
+        for (keys, wanted, verdict, runs) in [
+            (ordinary, StatusCode::OK, Some("clean"), 1),
+            (image, StatusCode::LOCKED, None, 0),
+        ] {
+            let fixture = tdh::Fixture::setup("remote", "maven").await;
+            assert!(
+                fixture.is_some() || std::env::var_os("CI").is_none(),
+                "this CI regression requires Postgres; refusing to skip it"
+            );
+            let Some(fx) = fixture else {
+                return;
+            };
+            let route = "com/acme/widget/1.0/widget-1.0.json";
+            let server = MockServer::start().await;
+            let bytes = format!(r#"{{{keys}"t":"{}"}}"#, Uuid::new_v4()).into_bytes();
+            mount(&server, route, bytes.clone(), 1).await;
+            // Points the repository at the upstream; the state has no scanner.
+            let _ = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+            tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_closed").await;
+            let (engine, scans) = VersionedCveScanner::counting(
+                Some("grype-test"),
+                MockCveRescan::Cataloged("left-pad", "1.3.0"),
+            );
+            let state = tdh::build_scan_state_with_leaf_scanners(
+                &fx,
+                fx.storage_dir.to_str().unwrap(),
+                vec![std::sync::Arc::new(engine)],
+            );
+
+            let (status, _, _) = pull(&state, &fx.repo_key, route).await;
+            let digest = proxy_helpers::sha256_hex(&Bytes::from(bytes));
+            let stored: Option<String> = sqlx::query_scalar(
+                "SELECT verdict FROM proxy_scan_results WHERE checksum_sha256 = $1",
+            )
+            .bind(&digest)
+            .fetch_optional(&fx.pool)
+            .await
+            .expect("read the stored verdict");
+            drop_verdicts(&fx.pool, &[digest]).await;
+            drop(server);
+            fx.teardown().await;
+            assert_eq!(status, wanted, "{keys}");
+            assert_eq!(stored.as_deref(), verdict, "{keys}");
+            assert_eq!(
+                scans.load(std::sync::atomic::Ordering::SeqCst),
+                runs,
+                "{keys}"
+            );
         }
     }
 
@@ -18315,11 +19453,16 @@ mod remote_sha1_header_4963_tests {
         let dir = tempfile::tempdir().unwrap();
         let state = proxied_state(&pool, &dir);
 
-        // The client's first pull: the sidecar is not cached yet, so no header
-        // (the client fetches `.sha1` as before).
+        // The client's first pull: usually no header (the client then fetches
+        // `.sha1` itself). The pull also fetches the sidecar to verify the jar,
+        // and the header is there when that lands in the cache first.
+        let expected = sha1_of(body);
         let (status, _, cold) = pull(&state, &virtual_key, JAR).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(sha1_header(&cold), None, "nothing cached yet");
+        assert!(
+            sha1_header(&cold).is_none_or(|sha1| sha1 == expected),
+            "a cold serve states the right SHA-1 or none: {cold:?}"
+        );
         warm(&state, &virtual_key, &remote_key, &dir, JAR).await;
         let before = server.received_requests().await.unwrap().len();
 
@@ -18329,7 +19472,6 @@ mod remote_sha1_header_4963_tests {
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(&served[..], body);
-        let expected = sha1_of(body);
         assert_eq!(sha1_header(&headers), Some(expected.as_str()), "warm GET");
         assert_eq!(head_status, StatusCode::OK);
         assert_eq!(
@@ -18569,6 +19711,96 @@ mod remote_sha1_header_4963_tests {
         assert_eq!(sha1_header(&headers), None);
         tdh::cleanup_member_repo(&pool, remote_id, dir.path()).await;
         tdh::cleanup_member_repo(&pool, virtual_id, dir.path()).await;
+    }
+
+    async fn jar_reads(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == format!("/{JAR}"))
+            .count()
+    }
+
+    /// Pull `JAR` once through each route that can fill the Remote's cache.
+    async fn pull_on_every_route(state: &SharedState, remote: &str, virt: &str, body: &[u8]) {
+        use crate::api::handlers::{general, repositories};
+        for (name, router, uri) in [
+            ("maven virtual", super::router(), format!("/{virt}/{JAR}")),
+            (
+                "general virtual",
+                general::router(),
+                format!("/{virt}/{JAR}"),
+            ),
+            (
+                "artifacts virtual",
+                repositories::router(),
+                format!("/{virt}/artifacts/{JAR}"),
+            ),
+            (
+                "general remote",
+                general::router(),
+                format!("/{remote}/{JAR}"),
+            ),
+        ] {
+            let (status, served) =
+                tdh::send(tdh::router_anon(router, state.clone()), tdh::get(uri)).await;
+            assert_eq!(status, StatusCode::OK, "{name}: {served:?}");
+            assert_eq!(&served[..], body, "{name}");
+            // Let the background cache writer settle, so a wrongful commit is
+            // there for the next route to find.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+
+    /// A jar that disagrees with its member's `.sha1` is streamed but never
+    /// committed, whichever route filled the member's cache. One committed copy
+    /// would be served to every later client.
+    #[tokio::test]
+    async fn a_jar_that_fails_its_sha1_is_not_cached_through_any_route() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let body: &[u8] = b"bytes-that-do-not-match";
+        let server = upstream(JAR, body, Some(sha1_of(b"the published bytes"))).await;
+        let (remote_id, remote_key, virtual_id, virtual_key) =
+            tdh::create_remote_and_virtual(&pool, "maven", &server.uri()).await;
+        tdh::publish_repo(&pool, virtual_id).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = proxied_state(&pool, &dir);
+        pull_on_every_route(&state, &remote_key, &virtual_key, body).await;
+        let reads = jar_reads(&server).await;
+        tdh::cleanup_member_repo(&pool, remote_id, dir.path()).await;
+        tdh::cleanup_member_repo(&pool, virtual_id, dir.path()).await;
+        assert_eq!(reads, 4, "every pull went to the upstream");
+    }
+
+    /// Control: a matching jar is committed on the first pull and served from the
+    /// cache on every other route.
+    #[tokio::test]
+    async fn a_jar_that_matches_its_sha1_is_cached_through_a_virtual() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let body: &[u8] = b"the published bytes";
+        let server = upstream(JAR, body, Some(sha1_of(body))).await;
+        let (remote_id, remote_key, virtual_id, virtual_key) =
+            tdh::create_remote_and_virtual(&pool, "maven", &server.uri()).await;
+        tdh::publish_repo(&pool, virtual_id).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = proxied_state(&pool, &dir);
+        let (status, _, _) = pull(&state, &virtual_key, JAR).await;
+        assert_eq!(status, StatusCode::OK);
+        tdh::await_proxy_sidecar(&dir.path().join(format!(
+            "proxy-cache/{remote_key}/{JAR}/__cache_meta__.json"
+        )))
+        .await;
+        pull_on_every_route(&state, &remote_key, &virtual_key, body).await;
+        let reads = jar_reads(&server).await;
+        tdh::cleanup_member_repo(&pool, remote_id, dir.path()).await;
+        tdh::cleanup_member_repo(&pool, virtual_id, dir.path()).await;
+        assert_eq!(reads, 1, "one upstream download");
     }
 }
 
@@ -18985,6 +20217,153 @@ mod age_gate_4702_tests {
             .bind(id)
             .execute(pool)
             .await;
+    }
+
+    /// #6786: a listing that leaves versions undated without reading their
+    /// POMs (here a checksum sidecar, which has no POM probe budget; past
+    /// `LISTING_MAX_POM_PROBES` on a metadata request alike) withholds them
+    /// but records no pending review for them. A download still dates the
+    /// version from its own POM: the young one is refused with the 451 and
+    /// its review carries the date, the old one is served without a review.
+    #[tokio::test]
+    async fn undated_listing_records_no_review_but_download_still_gates_6786() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mock = upstream(None).await;
+        let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let reviews = |version: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, bool)>(
+                    "SELECT status, upstream_published_at IS NOT NULL FROM age_gate_reviews \
+                     WHERE repository_id = $1 AND package_version = $2",
+                )
+                .bind(id)
+                .bind(version)
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default()
+            }
+        };
+
+        let listing = get(&state, &key, &format!("{G}/widget/maven-metadata.xml.sha1")).await;
+        let after_listing = (reviews(OLD).await, reviews(YOUNG).await);
+        let young = get(&state, &key, &file(YOUNG, "jar")).await;
+        let old = get(&state, &key, &file(OLD, "jar")).await;
+        let after_downloads = (reviews(OLD).await, reviews(YOUNG).await);
+        let young_jar_fetched = requested(&mock, &file(YOUNG, "jar")).await;
+        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup_member_repo(&pool, id, &dir).await;
+
+        assert_eq!(listing.0, StatusCode::OK);
+        assert_eq!(
+            after_listing,
+            (vec![], vec![]),
+            "a listing that only failed to date versions records no review for them"
+        );
+        assert_eq!(
+            young.0,
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            "a young version the listing left undated is still refused on download: {}",
+            String::from_utf8_lossy(&young.1)
+        );
+        assert!(!young_jar_fetched, "the refused jar is not fetched");
+        assert_eq!(old.0, StatusCode::OK, "{}", String::from_utf8_lossy(&old.1));
+        assert_eq!(
+            after_downloads,
+            (vec![], vec![("pending".to_string(), true)]),
+            "the download records a dated review for the young version only"
+        );
+    }
+
+    /// #6786: a version whose POM a listing read but which carries no
+    /// `Last-Modified` is withheld and still reviewed (an admin can act on
+    /// it); the same version on a checksum request, which reads no POM, is
+    /// withheld without a review.
+    #[tokio::test]
+    async fn listing_reviews_a_read_pom_without_a_date_but_not_an_unread_one_6786() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{G}/nodate/1.0.0/nodate-1.0.0.pom")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<project/>"))
+            .mount(&mock)
+            .await;
+        let recent = (chrono::Utc::now() - chrono::Duration::days(1))
+            .format("%Y%m%d%H%M%S")
+            .to_string();
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{G}/nodate/maven-metadata.xml")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\
+                 <groupId>com.example.agegate</groupId><artifactId>nodate</artifactId>\
+                 <versioning><latest>1.0.0</latest><release>1.0.0</release>\
+                 <versions><version>1.0.0</version></versions>\
+                 <lastUpdated>{recent}</lastUpdated></versioning></metadata>\n"
+            )))
+            .mount(&mock)
+            .await;
+        let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let reviews = || {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, bool)>(
+                    "SELECT status, upstream_published_at IS NOT NULL FROM age_gate_reviews \
+                     WHERE repository_id = $1 AND package_version = '1.0.0'",
+                )
+                .bind(id)
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default()
+            }
+        };
+        let path = format!("{G}/nodate/maven-metadata.xml");
+
+        let sidecar = get(&state, &key, &format!("{path}.sha1")).await;
+        let pom_read_by_sidecar =
+            requested(&mock, &format!("{G}/nodate/1.0.0/nodate-1.0.0.pom")).await;
+        let after_sidecar = reviews().await;
+        let listing = get(&state, &key, &path).await;
+        let pom_read_by_listing =
+            requested(&mock, &format!("{G}/nodate/1.0.0/nodate-1.0.0.pom")).await;
+        let after_listing = reviews().await;
+        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup_member_repo(&pool, id, &dir).await;
+
+        assert_eq!(sidecar.0, StatusCode::OK);
+        assert!(!pom_read_by_sidecar, "a checksum request reads no POM");
+        assert_eq!(
+            after_sidecar,
+            vec![],
+            "a version the pass did not try to date is not reviewed"
+        );
+        assert_eq!(listing.0, StatusCode::OK);
+        assert!(pom_read_by_listing, "the metadata request reads the POM");
+        assert!(
+            !String::from_utf8_lossy(&listing.1).contains("<version>1.0.0</version>"),
+            "an undated version is withheld: {}",
+            String::from_utf8_lossy(&listing.1)
+        );
+        assert_eq!(
+            after_listing,
+            vec![("pending".to_string(), false)],
+            "a POM read without a date is still reviewed"
+        );
     }
 
     /// A version younger than the gate is refused with the shared 451 on
@@ -19521,6 +20900,14 @@ mod age_gate_4702_tests {
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
             .expect("body");
+        // #6786: every version is old, so the ones past the probe budget are
+        // withheld only because this pass did not date them: none is queued.
+        let reviews_before_decision: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM age_gate_reviews WHERE repository_id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("count reviews");
 
         // Reject the newest listed (old, so allowed) version inside the window.
         let newest = format!("1.0.{total}");
@@ -19553,6 +20940,14 @@ mod age_gate_4702_tests {
             String::from_utf8_lossy(body).contains(&format!("<version>{v}</version>"))
         };
         assert_eq!(a.0, StatusCode::OK);
+        assert!(
+            !lists(&a.1, "1.0.1"),
+            "the oldest version is past the probe budget, so it is withheld"
+        );
+        assert_eq!(
+            reviews_before_decision, 0,
+            "versions past the probe budget are withheld without a pending review"
+        );
         assert_eq!(a.1, b.1, "concurrent passes serve one document");
         assert_eq!(body, a.1, "the memo serves that document");
         assert_eq!(
@@ -20059,6 +21454,7 @@ mod virtual_merge_gate_invalidation_6345_tests {
                 crate::services::permission_service::PermissionService::new(pool),
             ),
             npm_packument_cache: None,
+            cargo_index_cache: None,
         }
     }
 
@@ -20111,5 +21507,386 @@ mod virtual_merge_gate_invalidation_6345_tests {
             "a merge with no decision during its fan-out must be kept"
         );
         VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&key).await;
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod maven_delete_cache_broadcast_6606_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::services::cache_invalidation::{
+        handle_notification_payload, maven_metadata_invalidation_payloads,
+        parse_invalidation_payload, CacheInvalidationHandles, InvalidationEvent,
+        FORMAT_INDEX_INVALIDATION_CHANNEL,
+    };
+
+    async fn warm_generation(repo_id: Uuid, group: &str, artifact: &str) {
+        MAVEN_METADATA_CACHE
+            .insert(
+                (repo_id, group.to_string(), artifact.to_string()),
+                Arc::new(MavenMetadataCacheEntry {
+                    versions: vec!["1.0.0".to_string(), "2.0.0".to_string()],
+                    held: Vec::new(),
+                    last_updated_at: None,
+                }),
+            )
+            .await;
+    }
+
+    async fn generation_cached(repo_id: Uuid, group: &str, artifact: &str) -> bool {
+        MAVEN_METADATA_CACHE
+            .get(&(repo_id, group.to_string(), artifact.to_string()))
+            .await
+            .is_some()
+    }
+
+    fn merge_key(virtual_id: Uuid, artifact: &str) -> VirtualMetadataCacheKey {
+        (
+            virtual_id,
+            "com.example.del6606".to_string(),
+            artifact.to_string(),
+        )
+    }
+
+    async fn warm_merge(key: &VirtualMetadataCacheKey) {
+        VIRTUAL_MAVEN_METADATA_CACHE
+            .insert(key.clone(), Some(Bytes::from_static(b"<metadata/>")))
+            .await;
+    }
+
+    async fn merge_cached(key: &VirtualMetadataCacheKey) -> bool {
+        VIRTUAL_MAVEN_METADATA_CACHE.get(key).await.is_some()
+    }
+
+    fn handles() -> CacheInvalidationHandles {
+        let pool = PgPool::connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        CacheInvalidationHandles {
+            repo_cache: Arc::new(tokio::sync::RwLock::new(Default::default())),
+            repo_miss_cache: Arc::new(tokio::sync::RwLock::new(Default::default())),
+            permission_service: Arc::new(
+                crate::services::permission_service::PermissionService::new(pool),
+            ),
+            npm_packument_cache: None,
+            cargo_index_cache: None,
+        }
+    }
+
+    /// The receiving replica drops the deleted GA's generated metadata and
+    /// the listed Virtuals' merges, and keeps everything else (#6606).
+    #[tokio::test]
+    async fn received_maven_delete_event_drops_generation_and_listed_merges_6606() {
+        let (repo, other_repo) = (Uuid::new_v4(), Uuid::new_v4());
+        let artifact = format!("a-{}", Uuid::new_v4());
+        let group = "com.example.del6606";
+        warm_generation(repo, group, &artifact).await;
+        warm_generation(other_repo, group, &artifact).await;
+        let (hit, keep) = (Uuid::new_v4(), Uuid::new_v4());
+        let (k_hit, k_keep) = (merge_key(hit, &artifact), merge_key(keep, &artifact));
+        warm_merge(&k_hit).await;
+        warm_merge(&k_keep).await;
+
+        for payload in maven_metadata_invalidation_payloads(
+            repo,
+            &[(group.to_string(), artifact.clone())],
+            Some(vec![hit]),
+        ) {
+            handle_notification_payload(&handles(), &payload).await;
+        }
+
+        assert!(!generation_cached(repo, group, &artifact).await);
+        assert!(generation_cached(other_repo, group, &artifact).await);
+        assert!(
+            !merge_cached(&k_hit).await,
+            "a listed Virtual keeps its merge"
+        );
+        assert!(
+            merge_cached(&k_keep).await,
+            "an unlisted Virtual lost its merge"
+        );
+        MAVEN_METADATA_CACHE
+            .invalidate(&(other_repo, group.to_string(), artifact.clone()))
+            .await;
+        VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&k_keep).await;
+    }
+
+    /// #6606: a delete drops this replica's generated metadata and the merges
+    /// of every Virtual reaching the repository (the merges were not dropped
+    /// at all before), and publishes the same to the other replicas, which
+    /// used to keep listing the removed version for up to 60 s.
+    #[tokio::test]
+    async fn delete_drops_local_caches_and_tells_the_other_replicas_6606() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (member, _, _) = tdh::create_repo(&pool, "local", "maven").await;
+        let (virtual_id, _, _) = tdh::create_repo(&pool, "virtual", "maven").await;
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 1)",
+        )
+        .bind(virtual_id)
+        .bind(member)
+        .execute(&pool)
+        .await
+        .expect("virtual member");
+        let artifact = format!("a-{}", Uuid::new_v4());
+        let group = "com.example.del6606";
+        warm_generation(member, group, &artifact).await;
+        let k_virtual = merge_key(virtual_id, &artifact);
+        warm_merge(&k_virtual).await;
+
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+            .await
+            .expect("listener");
+        listener
+            .listen(FORMAT_INDEX_INVALIDATION_CHANNEL)
+            .await
+            .expect("listen");
+
+        invalidate_maven_caches_after_delete(
+            &pool,
+            member,
+            &[(group.to_string(), artifact.clone())],
+        )
+        .await;
+        let local_generation = generation_cached(member, group, &artifact).await;
+        let local_merge = merge_cached(&k_virtual).await;
+
+        let published = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let n = listener.recv().await.expect("notification");
+                if let Ok(InvalidationEvent::MavenMetadataInvalidated {
+                    repo_id,
+                    gas,
+                    virtual_ids,
+                }) = parse_invalidation_payload(n.payload())
+                {
+                    if repo_id == member {
+                        return (gas, virtual_ids);
+                    }
+                }
+            }
+        })
+        .await;
+        for id in [virtual_id, member] {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+
+        assert!(!local_generation, "the generated metadata is kept locally");
+        assert!(!local_merge, "the Virtual's merge is kept locally");
+        let (gas, virtual_ids) = published.expect("no invalidation reached the other replicas");
+        assert_eq!(gas, [(group.to_string(), artifact)]);
+        assert_eq!(virtual_ids, Some(vec![virtual_id]));
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod curation_version_order_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, assert_block_rule_covers_prerelease};
+    use axum::http::StatusCode;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const PRERELEASE: &str = "2.15.0-rc1";
+    const RELEASE: &str = "2.15.0";
+
+    fn jar(version: &str) -> String {
+        format!("/com/acme/widget/{version}/widget-{version}.jar")
+    }
+
+    /// GHSA-483p-hm66-v5qh, from the client's request to the bytes: a Remote
+    /// whose upstream has a release and its pre-release serves only the
+    /// release, under a block rule below it and under an allow rule from it.
+    #[tokio::test]
+    async fn a_curated_remote_serves_only_the_versions_its_rules_admit() {
+        for rules in [
+            &[("< 2.15.0", "block", 10)][..],
+            &[(">= 2.15.0", "allow", 10), ("*", "block", 20)],
+        ] {
+            let Some(fx) = tdh::Fixture::setup("remote", "maven").await else {
+                return;
+            };
+            let server = MockServer::start().await;
+            for version in [PRERELEASE, RELEASE] {
+                Mock::given(method("GET"))
+                    .and(path(jar(version)))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(version.as_bytes()))
+                    .mount(&server)
+                    .await;
+            }
+            let (state, _cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+            for &(constraint, action, priority) in rules {
+                fx.add_curation_rule("com.acme:widget", constraint, action, priority)
+                    .await;
+            }
+
+            let mut got = Vec::new();
+            for version in [PRERELEASE, RELEASE] {
+                let uri = format!("/{}{}", fx.repo_key, jar(version));
+                let app = tdh::router_anon(super::router(), state.clone());
+                let (status, body) = tdh::send(app, tdh::get(uri)).await;
+                got.push((status, String::from_utf8_lossy(&body).into_owned()));
+            }
+            let fetched: Vec<String> = server
+                .received_requests()
+                .await
+                .expect("request recording is on")
+                .iter()
+                .map(|r| r.url.path().to_string())
+                .collect();
+            fx.drop_curation_rules().await;
+            fx.teardown().await;
+
+            assert_eq!(got[0].0, StatusCode::FORBIDDEN, "{rules:?}: {got:?}");
+            assert!(got[0].1.contains("curation_blocked"), "{rules:?}: {got:?}");
+            assert_eq!(
+                got[1],
+                (StatusCode::OK, RELEASE.to_string()),
+                "{rules:?}: the release is still served"
+            );
+            assert!(
+                !fetched.contains(&jar(PRERELEASE)),
+                "{rules:?}: a refused version is not fetched upstream: {fetched:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_block_rule_below_a_release_covers_its_prereleases() {
+        assert_block_rule_covers_prerelease(
+            "maven",
+            super::router,
+            "com.acme:widget",
+            |key, version| format!("/{key}/com/acme/widget/{version}/widget-{version}.jar"),
+            RELEASE,
+            PRERELEASE,
+        )
+        .await;
+    }
+}
+
+// GHSA-2f3m-rx6c-qp6f: a file under a release version whose extension the
+// cache classifier does not list (`.hpi`, a CycloneDX `.json`, an `.xml`) is a
+// release coordinate to the trash guard, not a mutable index.
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod trashed_unlisted_extension_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    async fn swap(leaf: &str) -> tdh::TrashedRepublish {
+        republish(&format!("com/example/app/1.0/{leaf}"), "swapped!").await
+    }
+
+    /// Publish `path`, trash it, and publish it again with bytes marked
+    /// `second` (the original's marker is `original`, so `"original"` means
+    /// identical bytes).
+    async fn republish(path: &str, second: &str) -> tdh::TrashedRepublish {
+        republish_with(path, second, false).await
+    }
+
+    /// [`republish`] with the trash row reclaimed by storage GC first.
+    async fn republish_reclaimed(path: &str, second: &str) -> tdh::TrashedRepublish {
+        republish_with(path, second, true).await
+    }
+
+    async fn republish_with(path: &str, second: &str, reclaim: bool) -> tdh::TrashedRepublish {
+        let fx = tdh::Fixture::setup("local", "maven")
+            .await
+            .expect("database required");
+        let uri = format!("/{}/{path}", fx.repo_key);
+        let original = format!("original-trashed-bytes-of-{path}");
+        let swapped = format!("{second}-trashed-bytes-of-{path}");
+        let outcome = tdh::republish_after_trash(
+            &fx,
+            super::router,
+            &|body| tdh::put(uri.clone(), bytes::Bytes::copy_from_slice(body)),
+            (original.as_bytes(), swapped.as_bytes()),
+            reclaim,
+        )
+        .await;
+        fx.teardown().await;
+        outcome
+    }
+
+    /// The paths the trash guard leaves rewritable still answer 2xx through
+    /// the handler (GHSA-2f3m-rx6c-qp6f round 2): a trashed release file
+    /// with its own bytes comes back, and a trashed `-SNAPSHOT` file or
+    /// `maven-metadata.xml` takes other bytes.
+    #[tokio::test]
+    async fn trashed_release_with_own_bytes_and_mutable_paths_republish() {
+        for (path, second) in [
+            ("com/example/app/1.0/app-1.0.hpi", "original"),
+            (
+                "com/example/app/1.0-SNAPSHOT/app-1.0-SNAPSHOT.hpi",
+                "swapped!",
+            ),
+            (
+                "com/example/app/1.0-SNAPSHOT/app-1.0-SNAPSHOT.jar",
+                "swapped!",
+            ),
+            ("com/example/app/maven-metadata.xml", "swapped!"),
+        ] {
+            let outcome = republish(path, second).await;
+            assert!(outcome.status.is_success(), "{path}: {outcome:?}");
+        }
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: after storage GC removes the trash row, a
+    /// release file still takes only its own bytes, while a `-SNAPSHOT`
+    /// file and `maven-metadata.xml` take other bytes, as in the trash.
+    #[tokio::test]
+    async fn reclaimed_release_is_reserved_and_mutable_paths_are_not() {
+        for (path, second, reserved) in [
+            ("com/example/app/1.0/app-1.0.jar", "swapped!", true),
+            ("com/example/app/1.0/app-1.0.jar", "original", false),
+            (
+                "com/example/app/1.0-SNAPSHOT/app-1.0-SNAPSHOT.jar",
+                "swapped!",
+                false,
+            ),
+            ("com/example/app/maven-metadata.xml", "swapped!", false),
+        ] {
+            let outcome = republish_reclaimed(path, second).await;
+            assert_eq!(outcome.tombstones, 0, "{path}: {outcome:?}");
+            if reserved {
+                assert_eq!(
+                    outcome.status,
+                    axum::http::StatusCode::CONFLICT,
+                    "{path}: {outcome:?}"
+                );
+                assert_eq!(outcome.swapped_copies, 0, "{path}: {outcome:?}");
+            } else {
+                assert!(outcome.status.is_success(), "{path}: {outcome:?}");
+            }
+        }
+    }
+
+    /// A listed extension, refused before the fix too.
+    #[tokio::test]
+    async fn trashed_jar_swap_is_refused() {
+        swap("app-1.0.jar").await.assert_refused_untouched();
+    }
+
+    #[tokio::test]
+    async fn trashed_hpi_swap_is_refused() {
+        swap("app-1.0.hpi").await.assert_refused_untouched();
+    }
+
+    #[tokio::test]
+    async fn trashed_cyclonedx_json_swap_is_refused() {
+        swap("app-1.0-cyclonedx.json")
+            .await
+            .assert_refused_untouched();
+    }
+
+    #[tokio::test]
+    async fn trashed_xml_swap_is_refused() {
+        swap("app-1.0.xml").await.assert_refused_untouched();
     }
 }

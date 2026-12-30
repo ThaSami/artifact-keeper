@@ -9,6 +9,13 @@ use crate::models::repository::RepositoryFormat;
 
 pub struct GenericHandler;
 
+/// The package and version in `<name>/<version>/<file...>`.
+pub(crate) fn path_coordinates(path: &str) -> Option<(&str, &str)> {
+    let (name, rest) = path.split_once('/')?;
+    let (version, _) = rest.split_once('/')?;
+    Some((name, version))
+}
+
 impl GenericHandler {
     pub fn new() -> Self {
         Self
@@ -39,7 +46,7 @@ pub struct GenericVirtualMember {
 /// Mirrors the runtime behaviour of `download_artifact`'s Virtual arm:
 /// members are tried in priority order and the first one that produces
 /// bytes wins. The `local_owns_path` flag is the exact-path shadowing
-/// guard (`virtual_non_remote_owns_path`): when a non-Remote member owns
+/// guard (`virtual_non_remote_owned_path`): when a non-Remote member owns
 /// the requested path, every Remote member is suppressed so it cannot
 /// shadow the local artifact with empty or unrelated bytes.
 ///

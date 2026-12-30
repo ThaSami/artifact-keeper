@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
 use crate::api::handlers::repositories::{
-    hide_write_denial_from_non_readers, require_repo_admin, require_repo_write_access,
-    require_visible,
+    hide_write_denial_from_non_readers, require_config_visible, require_repo_admin,
+    require_repo_write_access,
 };
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
@@ -111,7 +111,10 @@ async fn readable_repo(state: &SharedState, auth: &AuthExtension, key: &str) -> 
     auth.require_scope("read:repositories")?;
     let service = RepositoryService::new(state.db.clone());
     let model = service.get_by_key(key).await?;
-    require_visible(&model, &Some(auth.clone()), &service).await?;
+    // The catalog's documented read scope is `read:repositories`
+    // (docs/mcp-registry.md), so that scope sees the repository
+    // (GHSA-cq62-w9h8-9q63).
+    require_config_visible(&model, &Some(auth.clone()), &service).await?;
     remote_info(state, key).await
 }
 
@@ -548,7 +551,7 @@ pub async fn pending_summary(
         let Ok(model) = service.get_by_key(&key).await else {
             continue;
         };
-        if require_visible(&model, &Some(auth.clone()), &service)
+        if require_config_visible(&model, &Some(auth.clone()), &service)
             .await
             .is_ok()
         {
@@ -625,6 +628,17 @@ pub async fn request_approval(
 ) -> Result<Json<CatalogItem>> {
     let auth = require_auth(auth)?;
     let repo = readable_repo(&state, &auth, &key).await?;
+    // Filing a request writes the catalog row, so the token repository scope
+    // binds here even on a public registry, where `readable_repo` lets every
+    // signed-in caller read: a token scoped to another repository must not
+    // file requests outside its scope. Checked before the row is looked up.
+    // Only a caller who can read the registry gets here, so the `403` tells it
+    // nothing it could not read.
+    if !auth.can_access_repo(repo.id) {
+        return Err(AppError::Authorization(
+            "Token does not have access to this repository".to_string(),
+        ));
+    }
     let note = body.and_then(|b| b.0.note);
     let view = catalog_view(&state, &auth, &repo).await;
     Ok(Json(
@@ -1606,7 +1620,7 @@ mod tests {
             "com.other/c",
             "1.0.0",
             "review",
-            true,
+            crate::services::mcp_remote::ANY_STATUS,
             "content drift",
             &serde_json::json!({"kind": "mcp_version"}),
             None,
@@ -1809,6 +1823,138 @@ mod tests {
             .await
             .unwrap();
         assert!(!due.contains(&env.fx.repo_key));
+        env.teardown().await;
+    }
+
+    /// A sync does not undo an administrator's block. The block of a name is
+    /// held open while the sync, which read the name as pending, waits on that
+    /// row to auto-approve it; only then does it commit. The other name of the
+    /// namespace is the control: it is approved. A blocked version whose
+    /// upstream document changed stays blocked, with the drift recorded.
+    #[tokio::test]
+    async fn a_sync_does_not_overwrite_a_block() {
+        let Some(env) = Env::new().await else { return };
+        let pool = &env.fx.pool;
+        let repo_id = env.fx.repo_id;
+        env.config("mcp_remote_posture", "allow_with_gates").await;
+        let names = ["com.acme/one", "com.acme/three", "com.acme/two"];
+        let entries = |updated: &str, extra: serde_json::Value| {
+            names
+                .iter()
+                .map(|n| {
+                    let extra = if *n == "com.acme/three" {
+                        extra.clone()
+                    } else {
+                        serde_json::json!({})
+                    };
+                    entry(server(n, "1.0.0", extra), updated)
+                })
+                .collect::<Vec<_>>()
+        };
+        env.serve(
+            Mock::given(method("GET"))
+                .and(path("/v0.1/servers"))
+                .and(query_param_is_missing("updated_since")),
+            entries(T1, serde_json::json!({})),
+        )
+        .await;
+        env.sync().await;
+        let status = |name: &'static str, version: &'static str| async move {
+            sqlx::query_as::<_, (String, Option<Uuid>, bool)>(
+                "SELECT status, evaluated_by, metadata ? 'contentDrift' FROM curation_packages \
+                 WHERE staging_repo_id = $1 AND package_name = $2 AND version = $3",
+            )
+            .bind(repo_id)
+            .bind(name)
+            .bind(version)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        };
+        for name in names {
+            assert_eq!(status(name, "*").await.0, "pending", "{name}");
+        }
+        sqlx::query(
+            "INSERT INTO curation_packages (staging_repo_id, remote_repo_id, format, \
+                 package_name, version, upstream_path, status, metadata, evaluated_by) \
+             VALUES ($1, $1, 'mcp', 'com.acme/three', '1.0.0', 'x', 'blocked', '{}', $2)",
+        )
+        .bind(env.fx.repo_id)
+        .bind(env.fx.user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        env.config("mcp_auto_approve_namespaces", r#"["com.acme/*"]"#)
+            .await;
+        let changed = entries(T2, serde_json::json!({"title": "Edited"}));
+        for (name, entry) in names.into_iter().zip(&changed) {
+            env.serve_versions(name, vec![entry.clone()]).await;
+        }
+        env.serve(
+            Mock::given(method("GET"))
+                .and(path("/v0.1/servers"))
+                .and(query_param("updated_since", T1)),
+            changed,
+        )
+        .await;
+        let repo = proxy_helpers::resolve_repo_by_key(pool, &env.fx.repo_key, &["mcp"], "x")
+            .await
+            .ok()
+            .unwrap();
+
+        // The block, held open.
+        let mut block = pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *block)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE curation_packages SET status = 'blocked', evaluated_by = $2 \
+             WHERE staging_repo_id = $1 AND package_name = 'com.acme/one' AND version = '*'",
+        )
+        .bind(env.fx.repo_id)
+        .bind(env.fx.user_id)
+        .execute(&mut *block)
+        .await
+        .unwrap();
+        let commit_once_waited_for = async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut waited = false;
+            while !waited && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                waited = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(pid)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            }
+            block.commit().await.unwrap();
+            waited
+        };
+        let (synced, waited) = tokio::join!(
+            crate::services::mcp_remote::sync_repo(&env.state, &repo),
+            commit_once_waited_for
+        );
+        let synced = synced.unwrap();
+        assert!(waited, "precondition: the sync waited on the blocked row");
+
+        let admin = Some(env.fx.user_id);
+        assert_eq!(
+            status("com.acme/one", "*").await,
+            ("blocked".into(), admin, false),
+            "the block stands"
+        );
+        assert_eq!(status("com.acme/two", "*").await.0, "approved", "control");
+        assert_eq!(
+            status("com.acme/three", "1.0.0").await,
+            ("blocked".into(), admin, true),
+            "a drift leaves a blocked version blocked"
+        );
+        assert_eq!((synced.auto_approved, synced.drifted), (2, 1), "{synced:?}");
+        assert_eq!(env.listed().await, ["com.acme/two@1.0.0"]);
         env.teardown().await;
     }
 
@@ -2347,7 +2493,7 @@ mod tests {
                 .await
                 .unwrap();
             let repo = match created {
-                Ok(r) => r.0,
+                Ok((_, _, r)) => r.0,
                 Err(e) => {
                     assert_eq!(n, 0, "a refused create left a repository behind");
                     return Err(e);
